@@ -1,4 +1,4 @@
-ARG GO_VERSION=1.23
+ARG GO_VERSION=1.27
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS build
 WORKDIR /src
 ARG VERSION=dev
@@ -10,6 +10,7 @@ COPY go.mod ./
 COPY *.go ./
 COPY config.example.json ./
 COPY examples ./examples
+COPY tests ./tests
 RUN target_os="${TARGETOS:-$(go env GOOS)}"; \
     target_arch="${TARGETARCH:-$(go env GOARCH)}"; \
     go test ./... && \
@@ -17,7 +18,7 @@ RUN target_os="${TARGETOS:-$(go env GOOS)}"; \
       -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${DATE}" \
       -o /out/xrouter .
 
-FROM alpine:3.20
+FROM alpine:3.24
 WORKDIR /app
 ARG VERSION=dev
 ARG COMMIT=unknown

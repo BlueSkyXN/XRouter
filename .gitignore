@@ -1,4 +1,5 @@
 # Build outputs
+/XRouter
 /dist/
 *.test
 *.out

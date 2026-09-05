@@ -190,3 +190,36 @@ make release-snapshot VERSION=v0.0.0-local
 ```
 
 Do not create tags, GitHub Releases, GHCR pushes, or production deployments from a docs or config cleanup PR unless that release action is explicitly requested.
+
+## Runtime management runbook
+
+Build a fresh binary before running it; root-level `XRouter` binaries and old copied `local/` projects are not the maintained source. The current `Makefile` writes `dist/xrouter` for the host platform (use `.exe` on Windows).
+
+To enable runtime management, set `admin.enabled=true` in the startup file, keep `admin.listen=127.0.0.1:8081`, and populate the environment variable named by `admin.api_keys_env`. The service binds both required listeners before serving either one. An unavailable Admin port is a startup failure, not a warning followed by partial startup.
+
+```bash
+# A running service must already have the matching admin token.
+export XROUTER_ADMIN_URL=http://127.0.0.1:8081
+# Populate XROUTER_ADMIN_KEY from your local credential store.
+./dist/xrouter runtime status
+./dist/xrouter runtime export -output before-apply.local.json
+./dist/xrouter runtime apply -config candidate.local.json -expected-revision rev_<active-id>
+./dist/xrouter runtime status
+./dist/xrouter runtime rollback -expected-revision rev_<new-active-id>
+```
+
+Replace revision placeholders with actual status output. Non-2xx responses and unreachable Admin servers produce CLI errors and nonzero exits. A CLI message no longer substitutes for a request to the running service. Changing `server` or `admin` settings requires a restart; runtime apply cannot change the listener or Admin token settings.
+
+### Durable state and migration
+
+Set `server.state_dir` to an absolute writable directory outside the source tree. Use environment credential references, not literal API keys. Existing stored runtime state takes precedence over the original runtime section of the startup file. The startup file still supplies bootstrap listener/Admin settings.
+
+Before moving from an earlier revision-store format, stop the service and back up the entire old state directory and startup configuration. Legacy `rev_initial`/last-known-good layouts are not migrated automatically. Use a **new, empty state directory** with the intended full startup configuration, verify startup/status locally, and keep the old directory untouched for recovery. Do not delete state to resolve an unexplained restore error. A corrupt or mismatched revision file should fail startup rather than silently select a different configuration.
+
+Revision files and the current/previous pointer are private files created with temp-write/sync/rename. The strongest tested behavior is on a local Linux filesystem. Windows runtime and non-local filesystems still need platform-specific restart tests; do not assume rename/crash semantics are identical across filesystems. A directory-sync warning after rename means the update is visible but crash durability cannot be fully asserted.
+
+### Operating boundaries
+
+The event recorder is an in-memory bounded ring (4096 records by default); it is not a durable event database. Metrics expose admission, scheduler and dropped-event counters. Attempt events include request/revision/account/work-class information but do not implement a complete persistent per-plan-node trace. The counters and account limits are local to one process.
+
+Use a maintained Go toolchain for deployments. CI and release jobs select `stable`; the Docker build defaults to Go 1.27 and Alpine 3.24 as of this update. Changing the `GO_VERSION` build argument is supported. A successful cross-build is not proof that the binary has been run on that operating system; run the smoke/restart checks on the destination platform. Do not deploy old locally cached binaries merely because their filenames match a current release archive.

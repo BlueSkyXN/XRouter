@@ -25,7 +25,8 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: stable
+          check-latest: true
           cache-dependency-path: go.mod
       - name: Install actionlint
         run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
@@ -54,7 +55,8 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: stable
+          check-latest: true
           cache-dependency-path: go.mod
       - name: Format check
         run: |
@@ -88,7 +90,8 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: stable
+          check-latest: true
           cache-dependency-path: go.mod
       - name: Race tests
         run: go test -race -count=1 ./...
@@ -103,7 +106,8 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: stable
+          check-latest: true
           cache-dependency-path: go.mod
       - name: Build
         run: make build VERSION=ci-${{ github.sha }} COMMIT=${{ github.sha }} DATE=ci
@@ -120,7 +124,8 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: stable
+          check-latest: true
           cache-dependency-path: go.mod
       - name: Build release snapshot
         run: make release-snapshot VERSION=v0.0.0-ci COMMIT=${{ github.sha }} DATE=ci

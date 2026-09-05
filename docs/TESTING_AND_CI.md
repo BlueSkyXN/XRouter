@@ -178,3 +178,18 @@ curl http://127.0.0.1:8080/debug/prefix-cache
 docker build -t xrouter:go .
 docker run --rm -p 8080:8080 xrouter:go
 ```
+
+## Regression suite and fixture behavior
+
+The `review_*_test.go` files cover previously untested runtime restart/rollback, persistence failure, stale revision conflict, immutable request/auth state under concurrent apply, non-retryable fallback, preview side effects, scheduler counters, real HTTP account/target concurrency, stream cancellation, selected Judge targets, response framing, runtime CLI HTTP calls, Responses tools/schema/history, self-consistency voting, MoA partial failure and target-specific TPM bounds. They use local fake upstreams and do not call real providers.
+
+Golden tests are compare-only by default. Missing or changed expected files fail the test; a normal test run must not rewrite them. Deliberate updates require `UPDATE_GOLDEN=1` and review of the specific fixture diff. The auto-plan fixture now counts all four possible attempts in its sample candidate set instead of just the initial attempt. This is a core-call upper bound, not a promise to execute all four.
+
+For repeated concurrency checks:
+
+```bash
+go test -race -count=3 -shuffle=on ./...
+go test -coverprofile=/tmp/xrouter-coverage.out ./...
+```
+
+CI uses the maintained `stable` Go toolchain, while `go.mod` states the minimum language version. Docker copies `tests/` so compare-only fixtures are available during image builds. A source-tree run or a Docker-context simulation is not the same as a successful Docker image build; record separately which commands were actually run.

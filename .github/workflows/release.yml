@@ -45,7 +45,8 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: stable
+          check-latest: true
           cache-dependency-path: go.mod
       - name: Format check
         run: |
@@ -95,7 +96,8 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: stable
+          check-latest: true
           cache-dependency-path: go.mod
       - name: Build and package
         env:

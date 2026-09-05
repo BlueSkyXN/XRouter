@@ -84,3 +84,9 @@ Check a binary with:
 ```bash
 xrouter -version
 ```
+
+## Local snapshot failure behavior
+
+`make release-snapshot` stops at the first failed platform build; it must not print a successful checksum stage after an earlier failure. `make checksum` supports tar-only or zip-only package subsets and fails when no archives exist. Checksums replace their final file only after the entire calculation succeeds.
+
+CI and release jobs use `actions/setup-go` with `go-version: stable` and `check-latest: true`; `go.mod` is the minimum language contract, not a deployment compiler pin. Record the actual `go version` used for every local build. Docker defaults are Go 1.27 / Alpine 3.24 and include Golden fixtures in the build context. No change to these files itself executes remote CI, creates a tag, or publishes a release.

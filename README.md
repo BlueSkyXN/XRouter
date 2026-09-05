@@ -120,7 +120,7 @@ go run . serve -config config.local.json
 
 ## CLI 命令
 
-XRouter v1 提供完整的 CLI 子命令：
+XRouter 提供以下 CLI 子命令（`plan`/`preview` 为静态分析，`doctor` 检查本地配置）：
 
 ```bash
 xrouter serve -config config.example.json    # 启动服务器
@@ -128,7 +128,7 @@ xrouter validate -config config.example.json # 验证配置
 xrouter plan -model xrouter/auto             # 生成执行计划
 xrouter preview -model xrouter/auto          # 预览执行计划
 xrouter doctor                               # 系统健康检查
-xrouter runtime status                       # 运行时状态
+xrouter runtime status                       # 查询运行中的 Admin API
 xrouter version                              # 版本信息
 xrouter help                                 # 帮助
 ```
@@ -139,6 +139,21 @@ xrouter help                                 # 帮助
 xrouter -config config.example.json  # 等同于 xrouter serve
 xrouter -version                     # 等同于 xrouter version
 ```
+
+## 运行中配置管理
+
+Admin 默认关闭；在本地启动配置中设置 `admin.enabled=true`，并给服务器设置 `XROUTER_ADMIN_API_KEYS`。CLI 使用 `XROUTER_ADMIN_KEY` 中的一个 Admin token，不使用数据 API token。
+
+```bash
+export XROUTER_ADMIN_URL=http://127.0.0.1:8081
+# 设置 XROUTER_ADMIN_KEY 为运行中服务已配置的一个 Admin token，再执行：
+./dist/xrouter runtime status
+./dist/xrouter runtime apply -config config.local.json -expected-revision rev_<active-id>
+./dist/xrouter runtime export -output runtime-export.local.json
+./dist/xrouter runtime rollback -expected-revision rev_<active-id>
+```
+
+`rev_<active-id>` 要替换为 status 返回的当前版本号，不要直接复制占位符。CLI 将完整启动配置中的 `server`/`admin` 段排除后提交；监听地址和 Admin 设置仍需修改启动文件并重启。`server.state_dir` 非空才启用跨重启恢复，持久化配置应通过环境变量引用凭据。详细格式和迁移步骤见 `docs/CONFIGURATION.md` 与 `docs/OPERATIONS.md`。
 
 ## 六层资源模型
 
@@ -153,10 +168,9 @@ Pool            Model Pool / Deployment Pool
 Route           客户端可见 model ID 的策略入口
 ```
 
-这种分离使得：
-- 模型选择（Model Routing）和账号选择（Deployment Routing）可以独立优化
-- 多账号调度、并发控制、Cooldown 和故障域分散成为正式能力
-- 配置可以严格编译为不可变 Snapshot，支持原子发布和回滚
+当前可执行路径是 `Route → Target → Account`：Target 明确绑定 Account，实际请求受到账号、Target 和全局并发限制；失败账号具有冷却恢复行为。配置编译为不可变 Snapshot，支持应用、重启恢复和回滚。
+
+`Pool` 与 `failure_domain` 已有配置模型，但尚未形成可执行的 Pool 选择或跨故障域分散调度；不要把它们当作已完成的自动多账号故障转移功能。需要备用账号时，先定义不同账号的 Target，并在 Route 中明确配置 fallback/candidates。
 
 ## 测试和构建
 

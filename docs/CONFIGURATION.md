@@ -54,7 +54,8 @@ Route           客户端可见 model ID 的策略入口
 | Field | Meaning |
 |---|---|
 | `listen` | Go `net/http` listen address. |
-| `request_timeout_ms` | Non-streaming upstream client timeout and streaming response-header timeout. Streaming response bodies are not cut off by this global timeout. |
+| `state_dir` | Optional local directory for current/previous runtime revisions. Empty means file-managed startup with no durable apply/rollback history. |
+| `request_timeout_ms` | Whole public request deadline, including routing, upstream calls and streaming bodies. Also bounds upstream response-header waiting. A client cancellation ends the request earlier. |
 | `read_header_timeout_ms` | HTTP server read-header timeout. |
 | `max_request_body_bytes` | Maximum JSON request body size for API handlers. |
 | `max_upstream_body_bytes` | Maximum non-streaming upstream response body size. Exceeding this fails the attempt instead of buffering unbounded data. |
@@ -173,7 +174,7 @@ An account binds a provider to a specific endpoint with credentials and capacity
 | `max_inflight` | Concurrent request limit for this account. |
 | `rpm` / `tpm` | Rate limits (optional, Phase 5 Scheduler). |
 | `enabled` | Account enabled status (default true). |
-| `failure_domain` | Failure isolation: `provider`, `account`, `region`, `endpoint`. |
+| `failure_domain` | Reserved grouping metadata. It does not currently enforce cross-domain placement or failover. |
 
 ## Models
 
@@ -244,7 +245,7 @@ A target binds a model to an account, creating an executable deployment unit.
 | `tags` | Tags for keyword rule matching. |
 | `extra_body` | Provider-specific request extensions. |
 | `max_inflight` | Target-level concurrency override. |
-| `failure_domain` | Target-level failure domain override. |
+| `failure_domain` | Target-level grouping metadata; cross-domain placement is not implemented. |
 
 Target scores (quality, reliability, latency, cache_support_score) are inherited from the model. Pricing is specified at the target level.
 
@@ -517,3 +518,50 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 This is intentionally stricter than request-time routing: common deployment mistakes should fail fast during startup rather than on the first live request.
 
 `serial_listeners[].mode` currently supports only `serial`; unknown modes fail validation instead of being silently skipped.
+
+## Runtime apply, persistence and static plans
+
+Configuration files are JSON objects, limited to 32 MiB. Unknown or incorrectly cased schema fields, duplicate object keys, multiple JSON documents, invalid route kinds/policies, and negative timeout/capacity values are rejected. Object-map identifiers and arbitrary `extra_body` keys remain case-sensitive data. JSON integers in `extra_body` retain their original precision.
+
+The running Admin API accepts these operations:
+
+```text
+GET  /admin/v1/runtime/status
+POST /admin/v1/runtime/apply
+POST /admin/v1/runtime/rollback
+GET  /admin/v1/runtime/export
+POST /admin/v1/validate
+POST /admin/v1/plan
+POST /admin/v1/preview
+```
+
+`apply` accepts a runtime-only configuration object, or a wrapper:
+
+```json
+{
+  "manifest": {
+    "auth": {}, "providers": {}, "accounts": {}, "models": {},
+    "targets": {}, "pools": {}, "routes": {}, "routing": {},
+    "request_overrides": {}, "prefix_cache": {}
+  },
+  "expected_active_revision": "rev_<current-revision>"
+}
+```
+
+This illustrates the transport shape, **not a runnable configuration**. Supply the complete intended runtime configuration: apply is replacement, not a partial merge. Raw Admin manifests must omit both `server` and `admin`. The CLI accepts a full startup configuration and strips those bootstrap sections. File paths are not accepted as remote apply instructions. Bootstrap configuration is retained from the running process.
+
+A nonempty `expected_active_revision` is checked while serializing writers; a stale value returns HTTP 409 without changing the active revision. `rollback` accepts the same field in its JSON body. With no previous version, rollback returns 409. Reapplying an unchanged configuration refreshes captured environment credentials without changing its revision ID or inventing a previous version. Revision identity describes normalized configuration, not the current contents of environment variables. Changing the environment of an external shell does not change an already running server's environment; restart it after a normal external secret rotation.
+
+When `server.state_dir` is set, a successful apply first writes its revision and atomic current/previous pointer, then swaps the in-memory runtime. A persistence error leaves the running revision unchanged. Startup restores the active stored revision and its rollback predecessor, rather than replacing them with the original startup file. Each request keeps the runtime version it acquired at entry; it need not finish before apply can complete. Shared concurrency and rate counters survive runtime replacement; new limits also affect attempts from older in-flight requests.
+
+Persistent snapshots require environment references for account credentials and data API keys. Inline credentials and sensitive static headers are refused instead of written to the revision store. Export masks the defined credential fields, authentication headers and URL credentials; it is not a detector for arbitrary sensitive strings in user-defined `extra_body` values. Do not put secrets or customer content in those values. A redacted export is for inspection, not automatically a runnable replacement for the original configuration.
+
+`plan` and `preview` perform no provider calls and do not create state files. Admin input is `{ "model": "<route-or-target>", "kind": "chat|responses", "body": { ... } }`. The CLI currently plans from its model/config arguments, not an input-message file. Static plans share route resolution but exclude live Judge, sticky, latency and prefix-cache observations. `max_calls` describes the core strategy graph, including conditional fallbacks; Judge-router, shadow and serial-listener work may add calls. `est_cost` is currently a sum of configured per-target price scores, **not a currency estimate**. `est_latency` is a coarse target hint, not end-to-end latency.
+
+## Execution limits and recovery
+
+The current process-wide defaults are 100 admitted public requests, 50 queued requests, a 5-second admission wait, 200 active upstream attempts, and 32 total upstream attempts per public request. These global defaults are code constants, not new JSON fields. An attempt budget includes Judge, reference, aggregation, race, fallback, shadow and listener calls. A completed call releases concurrency but does not refund the total-call budget. Streaming holds its lease until completion or cancellation. Detached shadow work retains its parent request budget and has its own bounded timeout.
+
+`accounts.<id>.max_inflight` and `targets.<id>.max_inflight` are enforced across strategies. `rpm` and `tpm` use a per-account fixed 60-second window beginning with the first admitted attempt; they are not rolling windows and are not shared across gateway replicas. Zero leaves that particular limit unset. TPM reserves the prepared JSON payload's byte count plus an output-token bound and reconciles returned non-streaming `usage.total_tokens` when available. This is conservative local accounting, not provider billing or exact multimodal tokenization. Supply a reasonable explicit output bound for TPM-enabled accounts. Streaming does not parse SSE usage and retains its reservation.
+
+Five consecutive retryable failures open an account breaker for the cooldown period (60 seconds by default). After cooldown it becomes available again; this version does not implement a single-probe half-open stage. Health persists across reloads for unchanged endpoint/credential identity. A replaced endpoint starts fresh. `failure_domain` remains metadata, and executable Pool routing is rejected. Define explicit Targets/fallbacks for alternate accounts.

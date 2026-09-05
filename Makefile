@@ -71,7 +71,7 @@ package-current: build
 	fi
 
 release-snapshot: clean test
-	for platform in $(PLATFORMS); do \
+	set -e; for platform in $(PLATFORMS); do \
 		goos=$${platform%/*}; \
 		goarch=$${platform#*/}; \
 		$(MAKE) GOOS=$$goos GOARCH=$$goarch package-current; \
@@ -80,9 +80,15 @@ release-snapshot: clean test
 
 checksum:
 	cd $(PACKAGE_DIR) && { \
-		if command -v sha256sum >/dev/null 2>&1; then \
-			sha256sum *.tar.gz *.zip; \
-		else \
-			shasum -a 256 *.tar.gz *.zip; \
-		fi; \
-	} > SHA256SUMS
+		set -e; found=0; \
+		for archive in *.tar.gz *.zip; do \
+			[ -f "$$archive" ] || continue; \
+			found=1; \
+			if command -v sha256sum >/dev/null 2>&1; then \
+				sha256sum "$$archive"; \
+			else \
+				shasum -a 256 "$$archive"; \
+			fi; \
+		done; \
+		[ "$$found" -eq 1 ] || { echo "No release archives found" >&2; exit 1; }; \
+	} > SHA256SUMS.tmp && mv SHA256SUMS.tmp SHA256SUMS

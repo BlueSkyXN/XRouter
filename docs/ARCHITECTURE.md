@@ -90,3 +90,29 @@ For `/v1/responses`:
 The shim covers the common text path. It does not pretend to implement full server-side conversation state.
 
 Chat Completions `tool_calls` are preserved as Responses-style `function_call` output items when the shim is used.
+
+## Runtime ownership and actual execution boundary
+
+```text
+request -> pinned RuntimeState -> request admission -> resolver / optional Judge
+                                                    |
+                          +-------------------------+-----------------------+
+                          |                                                 |
+                 direct/auto TypedPlan                           MoA/MoV/race algorithms
+                          |                                                 |
+                          +------------ one upstream lease -----------------+
+                                       | global/account/target/call/RPM/TPM
+                                       v
+                                  provider HTTP
+                                       |
+                              settle + release + event
+
+apply -> compile -> persist revision/pointer -> atomic active RuntimeState
+            old requests keep old views; counters remain shared
+```
+
+A runtime view owns configuration, resolved endpoints, captured data keys, planner and clients. Request execution does not hold the configuration writer lock. Server writers serialize apply/rollback, enforce expected revision when supplied, and persist before activation. A same-manifest apply can refresh credentials but does not create a false predecessor.
+
+Direct/auto execution compiles the **already selected** target order, rather than rescoring it through another planner. Advanced flows still use their explicit strategy algorithms; TypedPlan is not a universal DAG interpreter. All actual upstream work goes through the same lease boundary, including streams and optional work. The static plan is a useful core-strategy description, not an execution replay incorporating live Judge/cache/health observations or every auxiliary call.
+
+`best_of_n_self_consistency_v1` groups canonical JSON or whitespace-normalized text and returns an original completion when a strict majority of usable samples agrees. With no majority it synthesizes through the configured aggregator, without calling the samples again. This is exact-form consistency, not a proof of semantic correctness. `allow_partial=false` rejects failed required MoA references or self-consistency samples; `true` still requires at least one usable sample. Judge-selected answers retain their original completion metadata.
