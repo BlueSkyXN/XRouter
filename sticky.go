@@ -47,7 +47,8 @@ func (s *StickyStore) Set(sessionID, target string, ttl time.Duration) {
 	defer s.mu.Unlock()
 	now := time.Now()
 	s.sweepExpiredLocked(now)
-	if s.max > 0 && len(s.items) >= s.max {
+	// Refreshing an existing session does not consume another slot.
+	if _, exists := s.items[sessionID]; !exists && s.max > 0 && len(s.items) >= s.max {
 		s.evictOldestLocked()
 	}
 	s.items[sessionID] = StickyItem{Target: target, ExpiresAt: now.Add(ttl), UpdatedAt: now}
