@@ -4,11 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 )
@@ -21,6 +22,9 @@ const (
 func (s *Server) targetByName(name string) (ResolvedTarget, bool) {
 	if t, ok := s.configuredTargetByName(name); ok {
 		return t, true
+	}
+	if _, configured := s.cfg.Targets[name]; configured {
+		return ResolvedTarget{}, false
 	}
 	switch normalizeUnknownModelPolicy(s.cfg.Routing.UnknownModelPolicy) {
 	case "passthrough_openrouter":
@@ -59,14 +63,14 @@ func (s *Server) passthroughTarget(model, providerName string) (ResolvedTarget, 
 	if _, ok := s.cfg.Runtime.Endpoints[accountID]; !ok {
 		return ResolvedTarget{}, false
 	}
-	caps := CapabilityConfig{Tools: true, Vision: true, JSON: true, Responses: providerName == "openai"}
+	caps := CapabilityConfig{Chat: true, Tools: true, Vision: true, JSON: true, Responses: providerName == "openai"}
 	return ResolvedTarget{
 		Name:              model,
 		Provider:          providerName,
 		Model:             model,
 		AccountID:         accountID,
 		ModelID:           model,
-		Protocol:          "chat",
+		Protocol:          "",
 		Quality:           0.5,
 		Reliability:       0.95,
 		LatencyMS:         1500,
@@ -107,138 +111,200 @@ func upstreamURL(endpoint ResolvedEndpoint, kind APIKind) (string, error) {
 	}
 }
 
-// callTargetWithLease acquires a Scheduler Lease before calling callTargetBytes.
-// FIX FIND-005: ensures all MoA/MoV/Race/Judge/Listener calls go through the Scheduler.
-// If the Scheduler is not available, falls through to callTargetBytes directly.
-func (s *Server) callTargetWithLease(ctx context.Context, targetName string, kind APIKind, body map[string]any, incoming *http.Request, workClass WorkClass) UpstreamResult {
-	if s.scheduler == nil {
-		return s.callTargetBytes(ctx, targetName, kind, body, incoming)
-	}
+type scheduleCtxKey struct{}
 
-	// Resolve account/provider for proper lease tracking.
-	accountID := ""
-	providerID := ""
+func scheduleID(ctx context.Context) string { id, _ := ctx.Value(scheduleCtxKey{}).(string); return id }
+
+// One scheduling boundary protects every HTTP attempt, including streaming.
+func (s *Server) acquireTargetLease(ctx context.Context, targetName string, kind APIKind, body map[string]any, class WorkClass) (*Lease, ResolvedTarget, error) {
 	target, ok := s.targetByName(targetName)
-	if ok {
-		accountID = target.AccountID
-		providerID = target.Provider
+	if !ok {
+		return nil, target, fmt.Errorf("unknown or disabled target %q", targetName)
 	}
-
-	requestID := ""
-	if incoming != nil {
-		requestID = requestIDFromContext(incoming)
+	endpoint, ok := s.endpointForTarget(target)
+	if !ok || !targetSupportsKind(target, endpoint, kind) {
+		return nil, target, fmt.Errorf("target %q does not support %s", targetName, kind)
 	}
-	attemptID := randomID("att_")
-
-	if workClass == "" {
-		workClass = WorkClassEssential
+	if s.scheduler == nil {
+		return nil, target, fmt.Errorf("upstream scheduler is not initialized")
 	}
-
-	lease, err := s.scheduler.AcquireLease(ctx, requestID, attemptID, targetName, accountID, providerID, workClass)
-	if err != nil {
-		// Background work drops silently when lease fails.
-		if workClass == WorkClassBackground {
-			return UpstreamResult{TargetName: targetName, Status: 0, Duration: 0, Err: err}
+	if class == "" {
+		class = WorkClassEssential
+	}
+	if s.deployment != nil {
+		s.deployment.mu.RLock()
+		h := s.deployment.health[target.AccountID]
+		s.deployment.mu.RUnlock()
+		if h != nil && !h.IsAvailable() {
+			return nil, target, fmt.Errorf("account temporarily unavailable")
 		}
-		return UpstreamResult{TargetName: targetName, Status: 0, Duration: 0, Err: err}
 	}
+	tokens := 0
+	if a, ok := s.cfg.Accounts[target.AccountID]; ok && a.TPM > 0 {
+		// Account for the actual target-specific payload, including extra_body.
+		prepared := prepareBodyForTarget(body, target, endpoint, kind)
+		payload, err := json.Marshal(prepared)
+		if err != nil {
+			return nil, target, err
+		}
+		output := 0
+		keys := []string{"max_completion_tokens", "max_tokens"}
+		if kind == APIResponses {
+			keys = []string{"max_output_tokens"}
+		}
+		for _, key := range keys {
+			value, exists := prepared[key]
+			if !exists {
+				continue
+			}
+			n := numberFromAny(value)
+			if n <= 0 || math.IsNaN(n) || math.IsInf(n, 0) || n != math.Trunc(n) || n > float64(a.TPM) {
+				return nil, target, fmt.Errorf("invalid or over-budget %s for TPM accounting", key)
+			}
+			output = int(n)
+			break
+		}
+		if output <= 0 {
+			output = s.cfg.Models[target.ModelID].MaxOutputTokens
+		}
+		if output <= 0 {
+			return nil, target, fmt.Errorf("TPM accounting requires an output-token bound on the request or model")
+		}
+		// UTF-8 bytes conservatively bound ordinary tokenizer input length. Upstream
+		// tokenization/hidden accounting is provider-specific; returned usage reconciles it.
+		if output > a.TPM || len(payload) > a.TPM-output {
+			return nil, target, ErrRateLimit
+		}
+		tokens = len(payload) + output
+	}
+	lease, err := s.scheduler.AcquireLeaseWithTokens(ctx, scheduleID(ctx), randomID("att_"), targetName, target.AccountID, target.Provider, class, tokens)
+	return lease, target, err
+}
+func (s *Server) finishTargetLease(ctx context.Context, lease *Lease, res UpstreamResult) {
 	defer s.scheduler.ReleaseLease(lease)
-
-	res := s.callTargetBytes(ctx, targetName, kind, body, incoming)
-
-	// Record health for the real account.
-	if accountID != "" && s.deployment != nil {
-		s.deployment.RecordResult(accountID, res.Err == nil && res.Status >= 200 && res.Status < 300, res.Duration, isRetryableStatus(res.Status))
+	if res.Err == nil {
+		var v struct {
+			Usage struct {
+				Total int `json:"total_tokens"`
+			} `json:"usage"`
+		}
+		if json.Unmarshal(res.Body, &v) == nil && v.Usage.Total > 0 {
+			s.scheduler.SettleTokens(lease, v.Usage.Total)
+		}
 	}
-
+	// A client cancellation is not evidence that an account is unhealthy.
+	if s.deployment != nil && !errors.Is(ctx.Err(), context.Canceled) {
+		s.deployment.RecordResult(lease.AccountID, res.Err == nil && res.Status >= 200 && res.Status < 300, res.Duration, res.Err != nil || retryableStatus(res.Status))
+	}
+}
+func (s *Server) callTargetWithLease(ctx context.Context, targetName string, kind APIKind, body map[string]any, incoming *http.Request, class WorkClass) UpstreamResult {
+	lease, target, err := s.acquireTargetLease(ctx, targetName, kind, body, class)
+	if err != nil {
+		return UpstreamResult{TargetName: targetName, Target: target, Err: err}
+	}
+	res := s.callTargetBytesUnleased(ctx, targetName, kind, body, incoming)
+	s.finishTargetLease(ctx, lease, res)
+	s.emitLeaseAttempt(incoming, lease, kind, res)
 	return res
 }
 
-func (s *Server) callTargetBytes(ctx context.Context, targetName string, kind APIKind, body map[string]any, incoming *http.Request) UpstreamResult {
+// Compatibility entry point for unit callers; still protected by the scheduler.
+func (s *Server) callTargetBytes(ctx context.Context, target string, kind APIKind, body map[string]any, r *http.Request) UpstreamResult {
+	return s.callTargetWithLease(ctx, target, kind, body, r, WorkClassEssential)
+}
+
+func (s *Server) callTargetBytesUnleased(ctx context.Context, targetName string, kind APIKind, body map[string]any, incoming *http.Request) UpstreamResult {
 	start := time.Now()
-	// Phase 2: 提取 request_id 用于 Attempt instrumentation
-	requestID := ""
-	if incoming != nil {
-		requestID = requestIDFromRequest(incoming)
-	}
-	attemptID := randomID("att_")
 
 	target, ok := s.targetByName(targetName)
 	if !ok {
 		res := UpstreamResult{TargetName: targetName, Status: 0, Duration: time.Since(start), Err: fmt.Errorf("unknown target %q", targetName)}
-		s.emitAttemptEvent(requestID, attemptID, "primary", targetName, "", "", "", res)
+
 		return res
 	}
 	endpoint, ok := s.endpointForTarget(target)
 	if !ok {
 		res := UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: fmt.Errorf("unknown endpoint for account %q", target.AccountID)}
-		s.emitAttemptEvent(requestID, attemptID, "primary", targetName, target.ModelID, target.AccountID, target.Provider, res)
+
 		return res
 	}
-	if !endpointSupportsKind(endpoint, kind) {
+	if !targetSupportsKind(target, endpoint, kind) {
 		res := UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: fmt.Errorf("provider %q does not support %s", target.Provider, kind)}
-		s.emitAttemptEvent(requestID, attemptID, "primary", targetName, target.ModelID, target.AccountID, target.Provider, res)
+
 		return res
 	}
 	url, err := upstreamURL(endpoint, kind)
 	if err != nil {
 		res := UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
-		s.emitAttemptEvent(requestID, attemptID, "primary", targetName, target.ModelID, target.AccountID, target.Provider, res)
+
 		return res
 	}
 	upBody := prepareBodyForTarget(body, target, endpoint, kind)
 	payload, err := json.Marshal(upBody)
 	if err != nil {
 		res := UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
-		s.emitAttemptEvent(requestID, attemptID, "primary", targetName, target.ModelID, target.AccountID, target.Provider, res)
+
 		return res
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
 		res := UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
-		s.emitAttemptEvent(requestID, attemptID, "primary", targetName, target.ModelID, target.AccountID, target.Provider, res)
+
 		return res
 	}
 	applyProviderHeaders(req, endpoint, target, incoming, body, s.cfg.RequestOverrides.Enabled && s.cfg.RequestOverrides.AllowProviderKeyOverride)
 	resp, err := s.client.Do(req)
 	if err != nil {
 		res := UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
-		s.emitAttemptEvent(requestID, attemptID, "primary", targetName, target.ModelID, target.AccountID, target.Provider, res)
+
 		return res
 	}
 	defer resp.Body.Close()
 	data, readErr := readLimitedResponseBody(resp.Body, s.cfg.Server.MaxUpstreamBodyBytes)
 	if readErr != nil {
 		res := UpstreamResult{TargetName: targetName, Target: target, Status: 0, Headers: flattenHeaders(resp.Header), Duration: time.Since(start), Err: readErr}
-		s.emitAttemptEvent(requestID, attemptID, "primary", targetName, target.ModelID, target.AccountID, target.Provider, res)
+
 		return res
 	}
 	res := UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), Body: data, Duration: time.Since(start)}
-	s.emitAttemptEvent(requestID, attemptID, "primary", targetName, target.ModelID, target.AccountID, target.Provider, res)
+
 	return res
 }
 
-// emitAttemptEvent 发出 AttemptEvent（Phase 2）
-func (s *Server) emitAttemptEvent(requestID, attemptID, attemptType, targetID, modelID, accountID, providerID string, res UpstreamResult) {
-	if requestID == "" {
-		return // 没有 request_id 时不发出事件
+// Emit one terminal event for the same attempt ID tracked by its lease.
+func (s *Server) emitLeaseAttempt(r *http.Request, lease *Lease, kind APIKind, res UpstreamResult) {
+	id := requestIDFromContext(r)
+	if id == "" || lease == nil {
+		return
 	}
-	evt := NewAttemptEvent(requestID, attemptID, attemptType, targetID)
-	evt.ModelID = modelID
-	evt.AccountID = accountID
-	evt.ProviderID = providerID
+	evt := NewAttemptEvent(id, lease.AttemptID, "upstream", lease.TargetID)
+	evt.ModelID = res.Target.ModelID
+	evt.AccountID = lease.AccountID
+	evt.ProviderID = lease.ProviderID
+	evt.Protocol = string(kind)
+	evt.WorkClass = string(lease.WorkClass)
 	evt.Status = res.Status
 	evt.Duration = res.Duration
-	if res.Err != nil {
+	evt.UpstreamMS = res.Duration.Milliseconds()
+	evt.Phase = "completed"
+	if res.Err != nil || res.Status < 200 || res.Status >= 300 {
 		evt.Phase = "failed"
-		evt.Error = &TypedError{Code: "upstream_error", Message: res.Err.Error(), Type: "upstream"}
-	} else {
-		evt.Phase = "completed"
+		evt.Error = &TypedError{Code: "upstream_error", Message: "upstream attempt failed", Type: "upstream", Retry: res.Err != nil || retryableStatus(res.Status)}
 	}
 	s.emitEvent(evt)
 }
 
 func (s *Server) streamTarget(ctx context.Context, w http.ResponseWriter, targetName string, kind APIKind, body map[string]any, incoming *http.Request) UpstreamResult {
+	lease, target, err := s.acquireTargetLease(ctx, targetName, kind, body, WorkClassEssential)
+	if err != nil {
+		return UpstreamResult{TargetName: targetName, Target: target, Err: err}
+	}
+	res := s.streamTargetUnleased(ctx, w, targetName, kind, body, incoming)
+	s.finishTargetLease(ctx, lease, res)
+	s.emitLeaseAttempt(incoming, lease, kind, res)
+	return res
+}
+func (s *Server) streamTargetUnleased(ctx context.Context, w http.ResponseWriter, targetName string, kind APIKind, body map[string]any, incoming *http.Request) UpstreamResult {
 	start := time.Now()
 	target, ok := s.targetByName(targetName)
 	if !ok {
@@ -248,7 +314,7 @@ func (s *Server) streamTarget(ctx context.Context, w http.ResponseWriter, target
 	if !ok {
 		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: fmt.Errorf("unknown endpoint for account %q", target.AccountID)}
 	}
-	if !endpointSupportsKind(endpoint, kind) {
+	if !targetSupportsKind(target, endpoint, kind) {
 		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: fmt.Errorf("provider %q does not support %s", target.Provider, kind)}
 	}
 	url, err := upstreamURL(endpoint, kind)
@@ -271,8 +337,8 @@ func (s *Server) streamTarget(ctx context.Context, w http.ResponseWriter, target
 	}
 	defer resp.Body.Close()
 	if retryableStatus(resp.StatusCode) {
-		data, _ := readLimitedResponseBody(resp.Body, s.cfg.Server.MaxUpstreamBodyBytes)
-		return UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), Body: data, Duration: time.Since(start)}
+		data, readErr := readLimitedResponseBody(resp.Body, s.cfg.Server.MaxUpstreamBodyBytes)
+		return UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), Body: data, Duration: time.Since(start), Err: readErr}
 	}
 	copyResponseHeaders(w, resp.Header)
 	w.Header().Set("x-xrouter-target", targetName)
@@ -364,9 +430,6 @@ func (fw flushWriter) Write(p []byte) (int, error) {
 func applyProviderHeaders(req *http.Request, endpoint ResolvedEndpoint, target ResolvedTarget, incoming *http.Request, body map[string]any, allowKeyOverride bool) {
 	req.Header.Set("Content-Type", "application/json")
 	key := strings.TrimSpace(endpoint.APIKey)
-	if key == "" && endpoint.APIKeyEnv != "" {
-		key = strings.TrimSpace(os.Getenv(endpoint.APIKeyEnv))
-	}
 	if allowKeyOverride {
 		if override := providerAPIKeyOverride(incoming, body, target.Provider); override != "" {
 			key = override
@@ -462,4 +525,21 @@ func providerAPIKeyOverride(incoming *http.Request, body map[string]any, provide
 		}
 	}
 	return ""
+}
+
+func targetAllowsKind(target ResolvedTarget, kind APIKind) bool {
+	if target.Protocol != "" && target.Protocol != string(kind) {
+		return false
+	}
+	switch kind {
+	case APIChat:
+		return target.Capabilities.Chat
+	case APIResponses:
+		return target.Capabilities.Responses
+	default:
+		return false
+	}
+}
+func targetSupportsKind(target ResolvedTarget, endpoint ResolvedEndpoint, kind APIKind) bool {
+	return targetAllowsKind(target, kind) && endpointSupportsKind(endpoint, kind)
 }

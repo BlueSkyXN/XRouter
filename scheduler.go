@@ -2,654 +2,339 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
-// ========== Phase 5: Admission + Account Scheduler ==========
-
-// WorkClass 工作优先级
 type WorkClass string
 
 const (
-	WorkClassEssential   WorkClass = "essential"   // Primary, Acting Model, Required Reducer/Verifier, Required Fallback
-	WorkClassEnhancement WorkClass = "enhancement" // Semantic Probe, Router Judge, Extra Reference/Critic, Hedge Attempt
-	WorkClassBackground  WorkClass = "background"  // Shadow, Posthoc Evaluation
+	WorkClassEssential   WorkClass = "essential"
+	WorkClassEnhancement WorkClass = "enhancement"
+	WorkClassBackground  WorkClass = "background"
 )
 
-// AdmissionDecision 准入决策
 type AdmissionDecision struct {
-	Admitted      bool
-	Reason        string
-	QueueWait     time.Duration
-	RequestID     string
-	AccessProfile string
-	Route         string
+	Admitted                        bool
+	Reason                          string
+	QueueWait                       time.Duration
+	RequestID, AccessProfile, Route string
 }
-
-// RequestAdmission 请求准入控制
-type RequestAdmission struct {
-	mu sync.RWMutex
-
-	// 全局并发限制
-	globalSem      chan struct{}
-	globalInflight int64
-
-	// AccessProfile 并发限制
-	profileSems     map[string]chan struct{}
-	profileInflight map[string]*int64
-
-	// Route 并发限制
-	routeSems     map[string]chan struct{}
-	routeInflight map[string]*int64
-
-	// 队列配置
-	queueSize    int
-	queueTimeout time.Duration
-
-	// 统计
-	admitted int64
-	rejected int64
-	queued   int64
-}
-
-// AdmissionConfig 准入配置
 type AdmissionConfig struct {
-	GlobalConcurrency  int
-	ProfileConcurrency map[string]int
-	RouteConcurrency   map[string]int
-	QueueSize          int
-	QueueTimeoutMS     int
+	GlobalConcurrency                    int
+	ProfileConcurrency, RouteConcurrency map[string]int
+	QueueSize, QueueTimeoutMS            int
+}
+type RequestAdmission struct {
+	mu                 sync.Mutex
+	cfg                AdmissionConfig
+	inflight, waiting  int
+	profiles, routes   map[string]int
+	changed            chan struct{}
+	admitted, rejected int64
 }
 
-// NewRequestAdmission 创建请求准入控制器
-func NewRequestAdmission(cfg AdmissionConfig) *RequestAdmission {
-	if cfg.GlobalConcurrency <= 0 {
-		cfg.GlobalConcurrency = 100
+func NewRequestAdmission(c AdmissionConfig) *RequestAdmission {
+	if c.GlobalConcurrency <= 0 {
+		c.GlobalConcurrency = 100
 	}
-	if cfg.QueueSize <= 0 {
-		cfg.QueueSize = 50
+	if c.QueueSize <= 0 {
+		c.QueueSize = 50
 	}
-	if cfg.QueueTimeoutMS <= 0 {
-		cfg.QueueTimeoutMS = 5000
+	if c.QueueTimeoutMS <= 0 {
+		c.QueueTimeoutMS = 5000
 	}
-
-	ra := &RequestAdmission{
-		globalSem:       make(chan struct{}, cfg.GlobalConcurrency),
-		profileSems:     make(map[string]chan struct{}),
-		profileInflight: make(map[string]*int64),
-		routeSems:       make(map[string]chan struct{}),
-		routeInflight:   make(map[string]*int64),
-		queueSize:       cfg.QueueSize,
-		queueTimeout:    time.Duration(cfg.QueueTimeoutMS) * time.Millisecond,
-	}
-
-	// 初始化 AccessProfile 信号量
-	for profile, limit := range cfg.ProfileConcurrency {
-		if limit > 0 {
-			ra.profileSems[profile] = make(chan struct{}, limit)
-			zero := int64(0)
-			ra.profileInflight[profile] = &zero
-		}
-	}
-
-	// 初始化 Route 信号量
-	for route, limit := range cfg.RouteConcurrency {
-		if limit > 0 {
-			ra.routeSems[route] = make(chan struct{}, limit)
-			zero := int64(0)
-			ra.routeInflight[route] = &zero
-		}
-	}
-
-	return ra
+	return &RequestAdmission{cfg: c, profiles: map[string]int{}, routes: map[string]int{}, changed: make(chan struct{})}
 }
-
-// Acquire 尝试获取准入
-func (ra *RequestAdmission) Acquire(ctx context.Context, requestID, profile, route string) (*AdmissionDecision, error) {
+func (ra *RequestAdmission) Acquire(ctx context.Context, id, profile, route string) (*AdmissionDecision, error) {
 	start := time.Now()
-	decision := &AdmissionDecision{
-		RequestID:     requestID,
-		AccessProfile: profile,
-		Route:         route,
-	}
-
-	// 创建超时上下文
-	timeoutCtx, cancel := context.WithTimeout(ctx, ra.queueTimeout)
+	d := &AdmissionDecision{RequestID: id, AccessProfile: profile, Route: route}
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(ra.cfg.QueueTimeoutMS)*time.Millisecond)
 	defer cancel()
-
-	// 1. 尝试获取全局信号量
-	select {
-	case ra.globalSem <- struct{}{}:
-		atomic.AddInt64(&ra.globalInflight, 1)
-	case <-timeoutCtx.Done():
-		decision.Admitted = false
-		decision.Reason = "global_queue_timeout"
-		atomic.AddInt64(&ra.rejected, 1)
-		return decision, fmt.Errorf("admission timeout: global queue full")
-	}
-
-	// 2. 尝试获取 AccessProfile 信号量
-	if sem, ok := ra.profileSems[profile]; ok {
-		select {
-		case sem <- struct{}{}:
-			atomic.AddInt64(ra.profileInflight[profile], 1)
-		case <-timeoutCtx.Done():
-			// 释放全局信号量
-			<-ra.globalSem
-			atomic.AddInt64(&ra.globalInflight, -1)
-			decision.Admitted = false
-			decision.Reason = "profile_queue_timeout"
-			atomic.AddInt64(&ra.rejected, 1)
-			return decision, fmt.Errorf("admission timeout: profile %s queue full", profile)
+	queued := false
+	ra.mu.Lock()
+	defer ra.mu.Unlock()
+	defer func() {
+		if queued {
+			ra.waiting--
 		}
-	}
-
-	// 3. 尝试获取 Route 信号量
-	if sem, ok := ra.routeSems[route]; ok {
-		select {
-		case sem <- struct{}{}:
-			atomic.AddInt64(ra.routeInflight[route], 1)
-		case <-timeoutCtx.Done():
-			// 释放已获取的信号量
-			if profileSem, ok := ra.profileSems[profile]; ok {
-				<-profileSem
-				atomic.AddInt64(ra.profileInflight[profile], -1)
+	}()
+	for {
+		if err := ctx.Err(); err != nil {
+			ra.rejected++
+			d.Reason = "queue_timeout"
+			return d, err
+		}
+		if below(ra.inflight, ra.cfg.GlobalConcurrency) && below(ra.profiles[profile], ra.cfg.ProfileConcurrency[profile]) && below(ra.routes[route], ra.cfg.RouteConcurrency[route]) {
+			ra.inflight++
+			if ra.cfg.ProfileConcurrency[profile] > 0 {
+				ra.profiles[profile]++
 			}
-			<-ra.globalSem
-			atomic.AddInt64(&ra.globalInflight, -1)
-			decision.Admitted = false
-			decision.Reason = "route_queue_timeout"
-			atomic.AddInt64(&ra.rejected, 1)
-			return decision, fmt.Errorf("admission timeout: route %s queue full", route)
+			if ra.cfg.RouteConcurrency[route] > 0 {
+				ra.routes[route]++
+			}
+			ra.admitted++
+			d.Admitted = true
+			d.QueueWait = time.Since(start)
+			return d, nil
 		}
+		if !queued {
+			if ra.waiting >= ra.cfg.QueueSize {
+				ra.rejected++
+				d.Reason = "queue_full"
+				return d, fmt.Errorf("request admission queue is full")
+			}
+			ra.waiting++
+			queued = true
+		}
+		ch := ra.changed
+		ra.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-ch:
+		}
+		ra.mu.Lock()
 	}
-
-	decision.Admitted = true
-	decision.QueueWait = time.Since(start)
-	atomic.AddInt64(&ra.admitted, 1)
-
-	return decision, nil
 }
-
-// Release 释放准入
 func (ra *RequestAdmission) Release(profile, route string) {
-	// 释放 Route 信号量
-	if sem, ok := ra.routeSems[route]; ok {
-		select {
-		case <-sem:
-			atomic.AddInt64(ra.routeInflight[route], -1)
-		default:
-		}
+	ra.mu.Lock()
+	defer ra.mu.Unlock()
+	if ra.inflight > 0 {
+		ra.inflight--
 	}
-
-	// 释放 AccessProfile 信号量
-	if sem, ok := ra.profileSems[profile]; ok {
-		select {
-		case <-sem:
-			atomic.AddInt64(ra.profileInflight[profile], -1)
-		default:
-		}
+	if ra.profiles[profile] > 0 {
+		ra.profiles[profile]--
 	}
-
-	// 释放全局信号量
-	select {
-	case <-ra.globalSem:
-		atomic.AddInt64(&ra.globalInflight, -1)
-	default:
+	if ra.routes[route] > 0 {
+		ra.routes[route]--
 	}
+	close(ra.changed)
+	ra.changed = make(chan struct{})
 }
-
-// Stats 返回统计信息
 func (ra *RequestAdmission) Stats() map[string]int64 {
-	return map[string]int64{
-		"global_inflight": atomic.LoadInt64(&ra.globalInflight),
-		"admitted":        atomic.LoadInt64(&ra.admitted),
-		"rejected":        atomic.LoadInt64(&ra.rejected),
-	}
+	ra.mu.Lock()
+	defer ra.mu.Unlock()
+	return map[string]int64{"global_inflight": int64(ra.inflight), "queued": int64(ra.waiting), "admitted": ra.admitted, "rejected": ra.rejected}
 }
+func below(n, limit int) bool { return limit <= 0 || n < limit }
 
-// ========== Upstream Call Scheduler ==========
+var ErrRequestBudget = errors.New("request upstream-call budget exhausted")
+var ErrRateLimit = errors.New("account rate budget exhausted")
+var ErrUpstreamCapacity = errors.New("upstream capacity unavailable")
 
-// Lease 上游调用租约
 type Lease struct {
-	ID         string
-	RequestID  string
-	AttemptID  string
-	TargetID   string
-	AccountID  string
-	ProviderID string
-	WorkClass  WorkClass
-	AcquiredAt time.Time
-	Released   bool
+	ID, RequestID, AttemptID, TargetID, AccountID, ProviderID string
+	WorkClass                                                 WorkClass
+	AcquiredAt                                                time.Time
+	Released                                                  bool
+	budget                                                    *requestBudget
+	reservedTokens                                            int
+	rateWindow                                                time.Time
 }
-
-// UpstreamScheduler 上游调用调度器
-type UpstreamScheduler struct {
-	mu sync.RWMutex
-
-	// 全局并发限制
-	globalSem      chan struct{}
-	globalInflight int64
-
-	// Provider 并发限制
-	providerSems     map[string]chan struct{}
-	providerInflight map[string]*int64
-
-	// Account 并发限制
-	accountSems     map[string]chan struct{}
-	accountInflight map[string]*int64
-
-	// Target 并发限制
-	targetSems     map[string]chan struct{}
-	targetInflight map[string]*int64
-
-	// Request 级限制
-	requestSems     map[string]chan struct{}
-	requestInflight map[string]*int64
-
-	// 活跃租约
-	leases map[string]*Lease
-
-	// 统计
-	acquired int64
-	rejected int64
-	released int64
+type requestBudget struct{ maxCalls, maxParallel, calls, inflight, refs int }
+type rateWindow struct {
+	start         time.Time
+	calls, tokens int
 }
-
-// SchedulerConfig 调度器配置
 type SchedulerConfig struct {
-	GlobalConcurrency   int
-	ProviderConcurrency map[string]int
-	AccountConcurrency  map[string]int
-	TargetConcurrency   map[string]int
-	RequestMaxCalls     int
+	GlobalConcurrency                                          int
+	ProviderConcurrency, AccountConcurrency, TargetConcurrency map[string]int
+	RequestMaxCalls                                            int
+	AccountRPM, AccountTPM                                     map[string]int
+}
+type UpstreamScheduler struct {
+	mu                           sync.RWMutex
+	cfg                          SchedulerConfig
+	global                       int
+	providers, accounts, targets map[string]int
+	requests                     map[string]*requestBudget
+	leases                       map[string]*Lease
+	rates                        map[string]*rateWindow
+	changed                      chan struct{}
+	acquired, rejected, released int64
 }
 
-// NewUpstreamScheduler 创建上游调度器
-func NewUpstreamScheduler(cfg SchedulerConfig) *UpstreamScheduler {
-	if cfg.GlobalConcurrency <= 0 {
-		cfg.GlobalConcurrency = 200
+func NewUpstreamScheduler(c SchedulerConfig) *UpstreamScheduler {
+	if c.GlobalConcurrency <= 0 {
+		c.GlobalConcurrency = 200
 	}
-	if cfg.RequestMaxCalls <= 0 {
-		cfg.RequestMaxCalls = 32
+	if c.RequestMaxCalls <= 0 {
+		c.RequestMaxCalls = 32
 	}
-
-	us := &UpstreamScheduler{
-		globalSem:        make(chan struct{}, cfg.GlobalConcurrency),
-		providerSems:     make(map[string]chan struct{}),
-		providerInflight: make(map[string]*int64),
-		accountSems:      make(map[string]chan struct{}),
-		accountInflight:  make(map[string]*int64),
-		targetSems:       make(map[string]chan struct{}),
-		targetInflight:   make(map[string]*int64),
-		requestSems:      make(map[string]chan struct{}),
-		requestInflight:  make(map[string]*int64),
-		leases:           make(map[string]*Lease),
-	}
-
-	// 初始化 Provider 信号量
-	for provider, limit := range cfg.ProviderConcurrency {
-		if limit > 0 {
-			us.providerSems[provider] = make(chan struct{}, limit)
-			zero := int64(0)
-			us.providerInflight[provider] = &zero
-		}
-	}
-
-	// 初始化 Account 信号量
-	for account, limit := range cfg.AccountConcurrency {
-		if limit > 0 {
-			us.accountSems[account] = make(chan struct{}, limit)
-			zero := int64(0)
-			us.accountInflight[account] = &zero
-		}
-	}
-
-	// 初始化 Target 信号量
-	for target, limit := range cfg.TargetConcurrency {
-		if limit > 0 {
-			us.targetSems[target] = make(chan struct{}, limit)
-			zero := int64(0)
-			us.targetInflight[target] = &zero
-		}
-	}
-
-	return us
+	return &UpstreamScheduler{cfg: c, providers: map[string]int{}, accounts: map[string]int{}, targets: map[string]int{}, requests: map[string]*requestBudget{}, leases: map[string]*Lease{}, rates: map[string]*rateWindow{}, changed: make(chan struct{})}
 }
 
-// AcquireRequest 为请求创建信号量
-func (us *UpstreamScheduler) AcquireRequest(requestID string, maxCalls int) {
+// Configuration changes preserve counters, outstanding leases and fixed-window usage.
+func (us *UpstreamScheduler) Configure(c Config) {
 	us.mu.Lock()
 	defer us.mu.Unlock()
-
-	if maxCalls <= 0 {
-		maxCalls = 32
+	us.cfg.AccountConcurrency = map[string]int{}
+	us.cfg.TargetConcurrency = map[string]int{}
+	us.cfg.AccountRPM = map[string]int{}
+	us.cfg.AccountTPM = map[string]int{}
+	for id, a := range c.Accounts {
+		us.cfg.AccountConcurrency[id] = a.MaxInflight
+		us.cfg.AccountRPM[id] = a.RPM
+		us.cfg.AccountTPM[id] = a.TPM
 	}
-	us.requestSems[requestID] = make(chan struct{}, maxCalls)
-	zero := int64(0)
-	us.requestInflight[requestID] = &zero
+	for id, t := range c.Targets {
+		us.cfg.TargetConcurrency[id] = t.MaxInflight
+	}
+	close(us.changed)
+	us.changed = make(chan struct{})
 }
-
-// ReleaseRequest 释放请求信号量
-func (us *UpstreamScheduler) ReleaseRequest(requestID string) {
+func (us *UpstreamScheduler) AcquireRequest(id string, maxCalls int) {
 	us.mu.Lock()
 	defer us.mu.Unlock()
-
-	delete(us.requestSems, requestID)
-	delete(us.requestInflight, requestID)
-}
-
-// AcquireLease 获取上游调用租约
-func (us *UpstreamScheduler) AcquireLease(ctx context.Context, requestID, attemptID, targetID, accountID, providerID string, workClass WorkClass) (*Lease, error) {
-	// Background 工作使用 TryAcquire，不排队
-	if workClass == WorkClassBackground {
-		return us.tryAcquireLease(requestID, attemptID, targetID, accountID, providerID, workClass)
-	}
-
-	// Essential 和 Enhancement 排队等待
-	return us.acquireLeaseWithWait(ctx, requestID, attemptID, targetID, accountID, providerID, workClass)
-}
-
-// tryAcquireLease 尝试获取租约（不排队）
-func (us *UpstreamScheduler) tryAcquireLease(requestID, attemptID, targetID, accountID, providerID string, workClass WorkClass) (*Lease, error) {
-	// 尝试全局
-	select {
-	case us.globalSem <- struct{}{}:
-		atomic.AddInt64(&us.globalInflight, 1)
-	default:
-		atomic.AddInt64(&us.rejected, 1)
-		return nil, fmt.Errorf("global capacity full")
-	}
-
-	// 尝试 Provider
-	if sem, ok := us.providerSems[providerID]; ok {
-		select {
-		case sem <- struct{}{}:
-			atomic.AddInt64(us.providerInflight[providerID], 1)
-		default:
-			<-us.globalSem
-			atomic.AddInt64(&us.globalInflight, -1)
-			atomic.AddInt64(&us.rejected, 1)
-			return nil, fmt.Errorf("provider %s capacity full", providerID)
-		}
-	}
-
-	// 尝试 Account
-	if sem, ok := us.accountSems[accountID]; ok {
-		select {
-		case sem <- struct{}{}:
-			atomic.AddInt64(us.accountInflight[accountID], 1)
-		default:
-			// 释放已获取的
-			if providerSem, ok := us.providerSems[providerID]; ok {
-				<-providerSem
-				atomic.AddInt64(us.providerInflight[providerID], -1)
-			}
-			<-us.globalSem
-			atomic.AddInt64(&us.globalInflight, -1)
-			atomic.AddInt64(&us.rejected, 1)
-			return nil, fmt.Errorf("account %s capacity full", accountID)
-		}
-	}
-
-	// 尝试 Target
-	if sem, ok := us.targetSems[targetID]; ok {
-		select {
-		case sem <- struct{}{}:
-			atomic.AddInt64(us.targetInflight[targetID], 1)
-		default:
-			// 释放已获取的
-			if accountSem, ok := us.accountSems[accountID]; ok {
-				<-accountSem
-				atomic.AddInt64(us.accountInflight[accountID], -1)
-			}
-			if providerSem, ok := us.providerSems[providerID]; ok {
-				<-providerSem
-				atomic.AddInt64(us.providerInflight[providerID], -1)
-			}
-			<-us.globalSem
-			atomic.AddInt64(&us.globalInflight, -1)
-			atomic.AddInt64(&us.rejected, 1)
-			return nil, fmt.Errorf("target %s capacity full", targetID)
-		}
-	}
-
-	// 尝试 Request
-	us.mu.RLock()
-	requestSem, hasRequestSem := us.requestSems[requestID]
-	us.mu.RUnlock()
-
-	if hasRequestSem {
-		select {
-		case requestSem <- struct{}{}:
-			atomic.AddInt64(us.requestInflight[requestID], 1)
-		default:
-			// 释放已获取的
-			if targetSem, ok := us.targetSems[targetID]; ok {
-				<-targetSem
-				atomic.AddInt64(us.targetInflight[targetID], -1)
-			}
-			if accountSem, ok := us.accountSems[accountID]; ok {
-				<-accountSem
-				atomic.AddInt64(us.accountInflight[accountID], -1)
-			}
-			if providerSem, ok := us.providerSems[providerID]; ok {
-				<-providerSem
-				atomic.AddInt64(us.providerInflight[providerID], -1)
-			}
-			<-us.globalSem
-			atomic.AddInt64(&us.globalInflight, -1)
-			atomic.AddInt64(&us.rejected, 1)
-			return nil, fmt.Errorf("request %s max calls reached", requestID)
-		}
-	}
-
-	lease := &Lease{
-		ID:         attemptID,
-		RequestID:  requestID,
-		AttemptID:  attemptID,
-		TargetID:   targetID,
-		AccountID:  accountID,
-		ProviderID: providerID,
-		WorkClass:  workClass,
-		AcquiredAt: time.Now(),
-	}
-
-	us.mu.Lock()
-	us.leases[attemptID] = lease
-	us.mu.Unlock()
-
-	atomic.AddInt64(&us.acquired, 1)
-	return lease, nil
-}
-
-// acquireLeaseWithWait 排队等待获取租约
-func (us *UpstreamScheduler) acquireLeaseWithWait(ctx context.Context, requestID, attemptID, targetID, accountID, providerID string, workClass WorkClass) (*Lease, error) {
-	// 等待全局
-	select {
-	case us.globalSem <- struct{}{}:
-		atomic.AddInt64(&us.globalInflight, 1)
-	case <-ctx.Done():
-		atomic.AddInt64(&us.rejected, 1)
-		return nil, ctx.Err()
-	}
-
-	// 等待 Provider
-	if sem, ok := us.providerSems[providerID]; ok {
-		select {
-		case sem <- struct{}{}:
-			atomic.AddInt64(us.providerInflight[providerID], 1)
-		case <-ctx.Done():
-			<-us.globalSem
-			atomic.AddInt64(&us.globalInflight, -1)
-			atomic.AddInt64(&us.rejected, 1)
-			return nil, ctx.Err()
-		}
-	}
-
-	// 等待 Account
-	if sem, ok := us.accountSems[accountID]; ok {
-		select {
-		case sem <- struct{}{}:
-			atomic.AddInt64(us.accountInflight[accountID], 1)
-		case <-ctx.Done():
-			if providerSem, ok := us.providerSems[providerID]; ok {
-				<-providerSem
-				atomic.AddInt64(us.providerInflight[providerID], -1)
-			}
-			<-us.globalSem
-			atomic.AddInt64(&us.globalInflight, -1)
-			atomic.AddInt64(&us.rejected, 1)
-			return nil, ctx.Err()
-		}
-	}
-
-	// 等待 Target
-	if sem, ok := us.targetSems[targetID]; ok {
-		select {
-		case sem <- struct{}{}:
-			atomic.AddInt64(us.targetInflight[targetID], 1)
-		case <-ctx.Done():
-			if accountSem, ok := us.accountSems[accountID]; ok {
-				<-accountSem
-				atomic.AddInt64(us.accountInflight[accountID], -1)
-			}
-			if providerSem, ok := us.providerSems[providerID]; ok {
-				<-providerSem
-				atomic.AddInt64(us.providerInflight[providerID], -1)
-			}
-			<-us.globalSem
-			atomic.AddInt64(&us.globalInflight, -1)
-			atomic.AddInt64(&us.rejected, 1)
-			return nil, ctx.Err()
-		}
-	}
-
-	// 等待 Request
-	us.mu.RLock()
-	requestSem, hasRequestSem := us.requestSems[requestID]
-	us.mu.RUnlock()
-
-	if hasRequestSem {
-		select {
-		case requestSem <- struct{}{}:
-			atomic.AddInt64(us.requestInflight[requestID], 1)
-		case <-ctx.Done():
-			if targetSem, ok := us.targetSems[targetID]; ok {
-				<-targetSem
-				atomic.AddInt64(us.targetInflight[targetID], -1)
-			}
-			if accountSem, ok := us.accountSems[accountID]; ok {
-				<-accountSem
-				atomic.AddInt64(us.accountInflight[accountID], -1)
-			}
-			if providerSem, ok := us.providerSems[providerID]; ok {
-				<-providerSem
-				atomic.AddInt64(us.providerInflight[providerID], -1)
-			}
-			<-us.globalSem
-			atomic.AddInt64(&us.globalInflight, -1)
-			atomic.AddInt64(&us.rejected, 1)
-			return nil, ctx.Err()
-		}
-	}
-
-	lease := &Lease{
-		ID:         attemptID,
-		RequestID:  requestID,
-		AttemptID:  attemptID,
-		TargetID:   targetID,
-		AccountID:  accountID,
-		ProviderID: providerID,
-		WorkClass:  workClass,
-		AcquiredAt: time.Now(),
-	}
-
-	us.mu.Lock()
-	us.leases[attemptID] = lease
-	us.mu.Unlock()
-
-	atomic.AddInt64(&us.acquired, 1)
-	return lease, nil
-}
-
-// ReleaseLease 释放租约
-func (us *UpstreamScheduler) ReleaseLease(lease *Lease) {
-	if lease == nil || lease.Released {
+	if id == "" {
 		return
 	}
-
+	if _, ok := us.requests[id]; ok {
+		return
+	}
+	if maxCalls <= 0 {
+		maxCalls = us.cfg.RequestMaxCalls
+	}
+	us.requests[id] = &requestBudget{maxCalls: maxCalls, maxParallel: maxCalls, refs: 1}
+}
+func (us *UpstreamScheduler) RetainRequest(id string) bool {
 	us.mu.Lock()
-	delete(us.leases, lease.ID)
-	us.mu.Unlock()
-
-	// 释放 Request
-	us.mu.RLock()
-	requestSem, hasRequestSem := us.requestSems[lease.RequestID]
-	us.mu.RUnlock()
-
-	if hasRequestSem {
-		select {
-		case <-requestSem:
-			atomic.AddInt64(us.requestInflight[lease.RequestID], -1)
-		default:
+	defer us.mu.Unlock()
+	b := us.requests[id]
+	if b == nil || b.refs == 0 {
+		return false
+	}
+	b.refs++
+	return true
+}
+func (us *UpstreamScheduler) ReleaseRequest(id string) {
+	us.mu.Lock()
+	defer us.mu.Unlock()
+	if b := us.requests[id]; b != nil {
+		if b.refs > 0 {
+			b.refs--
+		}
+		if b.refs == 0 && b.inflight == 0 {
+			delete(us.requests, id)
 		}
 	}
-
-	// 释放 Target
-	if sem, ok := us.targetSems[lease.TargetID]; ok {
-		select {
-		case <-sem:
-			atomic.AddInt64(us.targetInflight[lease.TargetID], -1)
-		default:
+	close(us.changed)
+	us.changed = make(chan struct{})
+}
+func (us *UpstreamScheduler) AcquireLease(ctx context.Context, id, attempt, target, account, provider string, class WorkClass) (*Lease, error) {
+	return us.AcquireLeaseWithTokens(ctx, id, attempt, target, account, provider, class, 0)
+}
+func (us *UpstreamScheduler) AcquireLeaseWithTokens(ctx context.Context, id, attempt, target, account, provider string, class WorkClass, tokens int) (*Lease, error) {
+	us.mu.Lock()
+	defer us.mu.Unlock()
+	reject := func(err error) (*Lease, error) { us.rejected++; return nil, err }
+	for {
+		if err := ctx.Err(); err != nil {
+			return reject(err)
 		}
-	}
-
-	// 释放 Account
-	if sem, ok := us.accountSems[lease.AccountID]; ok {
-		select {
-		case <-sem:
-			atomic.AddInt64(us.accountInflight[lease.AccountID], -1)
-		default:
+		if _, ok := us.leases[attempt]; ok {
+			return reject(fmt.Errorf("duplicate attempt ID"))
 		}
-	}
-
-	// 释放 Provider
-	if sem, ok := us.providerSems[lease.ProviderID]; ok {
-		select {
-		case <-sem:
-			atomic.AddInt64(us.providerInflight[lease.ProviderID], -1)
-		default:
+		b := us.requests[id]
+		if id != "" && b == nil {
+			return reject(ErrRequestBudget)
 		}
+		if b != nil && (b.refs == 0 || b.calls >= b.maxCalls) {
+			return reject(ErrRequestBudget)
+		}
+		now := time.Now()
+		rw := us.rates[account]
+		if rw == nil || now.Sub(rw.start) >= time.Minute {
+			rw = &rateWindow{start: now}
+			us.rates[account] = rw
+		}
+		if (us.cfg.AccountRPM[account] > 0 && rw.calls >= us.cfg.AccountRPM[account]) || (us.cfg.AccountTPM[account] > 0 && (tokens <= 0 || tokens > us.cfg.AccountTPM[account]-rw.tokens)) {
+			return reject(ErrRateLimit)
+		}
+		ready := below(us.global, us.cfg.GlobalConcurrency) && below(us.providers[provider], us.cfg.ProviderConcurrency[provider]) && below(us.accounts[account], us.cfg.AccountConcurrency[account]) && below(us.targets[target], us.cfg.TargetConcurrency[target]) && (b == nil || below(b.inflight, b.maxParallel))
+		if ready {
+			lease := &Lease{ID: attempt, RequestID: id, AttemptID: attempt, TargetID: target, AccountID: account, ProviderID: provider, WorkClass: class, AcquiredAt: now, budget: b, reservedTokens: tokens, rateWindow: rw.start}
+			us.global++
+			us.providers[provider]++
+			us.accounts[account]++
+			us.targets[target]++
+			rw.calls++
+			rw.tokens += tokens
+			if b != nil {
+				b.calls++
+				b.inflight++
+			}
+			us.leases[attempt] = lease
+			us.acquired++
+			return lease, nil
+		}
+		if class == WorkClassBackground || class == WorkClassEnhancement {
+			return reject(ErrUpstreamCapacity)
+		}
+		changed := us.changed
+		us.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		}
+		us.mu.Lock()
 	}
-
-	// 释放全局
-	select {
-	case <-us.globalSem:
-		atomic.AddInt64(&us.globalInflight, -1)
-	default:
-	}
-
-	lease.Released = true
-	atomic.AddInt64(&us.released, 1)
 }
 
-// Stats 返回统计信息
+// Reconcile only when the provider returned actual token usage in the same window.
+func (us *UpstreamScheduler) SettleTokens(lease *Lease, actual int) {
+	if lease == nil || actual < 0 {
+		return
+	}
+	us.mu.Lock()
+	defer us.mu.Unlock()
+	if lease.Released {
+		return
+	}
+	if rw := us.rates[lease.AccountID]; rw != nil && rw.start.Equal(lease.rateWindow) {
+		rw.tokens += actual - lease.reservedTokens
+		lease.reservedTokens = actual
+	}
+}
+func (us *UpstreamScheduler) ReleaseLease(lease *Lease) {
+	if lease == nil {
+		return
+	}
+	us.mu.Lock()
+	defer us.mu.Unlock()
+	if lease.Released || us.leases[lease.ID] != lease {
+		return
+	}
+	lease.Released = true
+	delete(us.leases, lease.ID)
+	us.global--
+	decrementCounter(us.providers, lease.ProviderID)
+	decrementCounter(us.accounts, lease.AccountID)
+	decrementCounter(us.targets, lease.TargetID)
+	if b := lease.budget; b != nil {
+		b.inflight--
+		if b.refs == 0 && b.inflight == 0 {
+			delete(us.requests, lease.RequestID)
+		}
+	}
+	us.released++
+	close(us.changed)
+	us.changed = make(chan struct{})
+}
+func decrementCounter(m map[string]int, key string) {
+	if m[key] <= 1 {
+		delete(m, key)
+	} else {
+		m[key]--
+	}
+}
 func (us *UpstreamScheduler) Stats() map[string]int64 {
 	us.mu.RLock()
-	activeLeases := int64(len(us.leases))
-	us.mu.RUnlock()
-	return map[string]int64{
-		"global_inflight": atomic.LoadInt64(&us.globalInflight),
-		"acquired":        atomic.LoadInt64(&us.acquired),
-		"rejected":        atomic.LoadInt64(&us.rejected),
-		"released":        atomic.LoadInt64(&us.released),
-		"active_leases":   activeLeases,
-	}
+	defer us.mu.RUnlock()
+	return map[string]int64{"global_inflight": int64(us.global), "acquired": us.acquired, "rejected": us.rejected, "released": us.released, "active_leases": int64(len(us.leases)), "active_requests": int64(len(us.requests))}
 }
 
 // ========== Health/Breaker/Cooldown 状态机 ==========
@@ -736,7 +421,11 @@ func (ah *AccountHealth) RecordFailure(isRetryable bool) {
 	ah.mu.Lock()
 	defer ah.mu.Unlock()
 
-	ah.FailureCount++
+	if isRetryable {
+		ah.FailureCount++
+	} else {
+		ah.FailureCount = 0
+	}
 	ah.TotalFailures++
 	ah.TotalRequests++
 
@@ -760,8 +449,9 @@ func (ah *AccountHealth) CheckCooldown() {
 
 	if ah.InCooldown && time.Now().After(ah.CooldownUntil) {
 		ah.InCooldown = false
+		ah.BreakerOpen = false
 		ah.FailureCount = 0
-		ah.IsHealthy = !ah.BreakerOpen
+		ah.IsHealthy = true
 	}
 }
 

@@ -165,7 +165,7 @@ func (s *Server) movParallelSynthesize(ctx context.Context, r *http.Request, bod
 
 func (s *Server) movParallelJudgeSelect(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
 	route := decision.Route
-	candidates := uniqueStrings(append(route.Candidates, route.References...))
+	candidates := uniqueStrings(append(append([]string{}, route.Candidates...), route.References...))
 	if len(candidates) == 0 {
 		return UpstreamResult{}, fmt.Errorf("parallel_judge_select requires candidates or references")
 	}
@@ -185,6 +185,9 @@ func (s *Server) movParallelJudgeSelect(ctx context.Context, r *http.Request, bo
 	}
 	if selected.Target == "" {
 		return UpstreamResult{}, fmt.Errorf("all candidate calls failed")
+	}
+	if selected.Result != nil {
+		return *selected.Result, nil
 	}
 	return syntheticChatResult(selected.Target, selected.Model, selected.Text, decision.RouteName), nil
 }
@@ -207,13 +210,43 @@ func (s *Server) movBestOfN(ctx context.Context, r *http.Request, body map[strin
 			route.References = append(route.References, target)
 		}
 	}
+	refs := s.collectReferences(ctx, r, body, route, decision.RouteName+"/self-consistency")
+	counts := map[string]int{}
+	best := -1
+	bestCount := 0
+	usable := 0
+	for i, ref := range refs {
+		if ref.Err != "" || strings.TrimSpace(ref.Text) == "" {
+			continue
+		}
+		usable++
+		key := consistencyKey(ref.Text)
+		counts[key]++
+		if counts[key] > bestCount {
+			best = i
+			bestCount = counts[key]
+		}
+	}
+	if usable == 0 {
+		return UpstreamResult{}, fmt.Errorf("all self-consistency samples failed")
+	}
+	if usable < len(refs) && !route.AllowPartial {
+		return UpstreamResult{}, fmt.Errorf("self-consistency samples failed and allow_partial=false")
+	}
+	if bestCount*2 > usable {
+		// Return one original completion, preserving its actual usage and finish_reason.
+		return *refs[best].Result, nil
+	}
+	// No strict majority: explicitly escalate/synthesize, never label the first
+	// sample as a consensus. The fallback target is deterministic when omitted.
 	if route.Aggregator == "" {
 		route.Aggregator = route.References[0]
 	}
-	moaDecision := decision
-	moaDecision.Route = route
-	moaDecision.Route.Type = "moa"
-	return s.executeMoAChat(ctx, r, body, moaDecision)
+	agg := buildAggregatorBody(body, route, refs)
+	d := decision
+	d.TargetNames = uniqueStrings(append([]string{route.Aggregator}, route.Fallbacks...))
+	return s.callWithFallback(ctx, agg, d, APIChat, r), nil
+
 }
 
 func (s *Server) movProposeCritiqueRevise(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
@@ -239,7 +272,7 @@ func (s *Server) movProposeCritiqueRevise(ctx context.Context, r *http.Request, 
 }
 
 func (s *Server) movSerialChainRelay(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
-	chain := uniqueStrings(append(decision.Route.Candidates, decision.Route.References...))
+	chain := uniqueStrings(append(append([]string{}, decision.Route.Candidates...), decision.Route.References...))
 	if decision.Route.Target != "" {
 		chain = append([]string{decision.Route.Target}, chain...)
 	}
@@ -294,7 +327,7 @@ func (s *Server) movVerifyThenEscalate(ctx context.Context, r *http.Request, bod
 }
 
 func (s *Server) movCascadeBudget(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
-	chain := uniqueStrings(append(decision.Route.Candidates, decision.Route.Fallbacks...))
+	chain := uniqueStrings(append(append([]string{}, decision.Route.Candidates...), decision.Route.Fallbacks...))
 	if decision.Route.Target != "" {
 		chain = append([]string{decision.Route.Target}, chain...)
 	}
@@ -498,4 +531,17 @@ func nthAvailable(n int, lists ...[]string) string {
 		return flat[n]
 	}
 	return ""
+}
+
+// Exact JSON structural equality or whitespace-normalized text, not semantic
+// equivalence. Numeric strings and differently worded answers remain distinct.
+func consistencyKey(text string) string {
+	var value any
+	dec := json.NewDecoder(strings.NewReader(strings.TrimSpace(text)))
+	dec.UseNumber()
+	if json.Valid([]byte(text)) && dec.Decode(&value) == nil {
+		raw, _ := json.Marshal(value)
+		return "json:" + string(raw)
+	}
+	return "text:" + strings.Join(strings.Fields(text), " ")
 }

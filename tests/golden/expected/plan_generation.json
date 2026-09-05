@@ -8,11 +8,11 @@
     "plan_type": "direct"
   },
   "xrouter/auto": {
-    "est_cost": 2,
+    "est_cost": 48,
     "flow_id": "",
-    "max_calls": 1,
+    "max_calls": 4,
     "max_parallel": 1,
-    "node_count": 1,
+    "node_count": 4,
     "plan_type": "auto"
   },
   "xrouter/mov/best-of-n": {

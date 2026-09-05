@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
 )
@@ -93,6 +94,7 @@ type DeploymentRoutingResult struct {
 
 // TypedPlan 类型化执行计划
 type TypedPlan struct {
+	Route         *RouteConfig `json:"-"`
 	PlanID        string
 	RouteID       string
 	FlowID        string
@@ -216,6 +218,9 @@ func extractMessages(body map[string]any, kind APIKind) []CanonicalMessage {
 
 	if kind == APIResponses {
 		// Responses API: 从 input 提取
+		if text, ok := body["input"].(string); ok {
+			messages = append(messages, CanonicalMessage{Role: "user", Content: text})
+		}
 		if input, ok := body["input"].([]any); ok {
 			for _, item := range input {
 				if m, ok := item.(map[string]any); ok {
@@ -280,7 +285,7 @@ func (p *PurePlanner) ExtractFeatures(cr *CanonicalRequest) *RequestFeatures {
 	features.NeedsVision = features.HasImages
 
 	// 检测 JSON 需求
-	features.NeedsJSON = cr.ResponseFormat == "json_object"
+	features.NeedsJSON = cr.ResponseFormat == "json_object" || cr.ResponseFormat == "json_schema"
 
 	// 检测推理需求
 	features.NeedsReasoning = cr.Reasoning != nil && cr.Reasoning.Effort != ""
@@ -427,9 +432,9 @@ func (p *PurePlanner) CheckHardEligibility(candidates []string, features *Reques
 			continue
 		}
 
-		// 检查协议支持
-		if kind == APIResponses && !target.Capabilities.Responses {
-			// Responses 可以通过 shim 支持，不硬过滤
+		if !targetAllowsKind(target, kind) && !(kind == APIResponses && targetAllowsKind(target, APIChat)) {
+			result.Filtered = append(result.Filtered, FilteredCandidate{Target: targetID, Reason: "protocol_or_capability_not_supported"})
+			continue
 		}
 
 		// 检查工具支持
@@ -702,6 +707,7 @@ func (p *PurePlanner) keywordRuleScore(rules []KeywordRule, target ResolvedTarge
 func (p *PurePlanner) CompileTypedPlan(route RouteConfig, modelResult *ModelRoutingResult, mode PlannerMode) *TypedPlan {
 	plan := &TypedPlan{
 		PlanID:      randomID("plan_"),
+		Route:       &route,
 		RouteID:     route.Kind,
 		PlanType:    route.Type,
 		Nodes:       make([]PlanNode, 0),
@@ -761,33 +767,15 @@ func (p *PurePlanner) compileDirectPlan(plan *TypedPlan, route RouteConfig, mode
 }
 
 func (p *PurePlanner) compileAutoPlan(plan *TypedPlan, route RouteConfig, modelResult *ModelRoutingResult) {
+	targets := uniqueStrings(append(append([]string{}, modelResult.SelectedModels...), route.Fallbacks...))
+	route.Target = ""
+	route.Fallbacks = nil
+	if len(targets) > 0 {
+		route.Target = targets[0]
+		route.Fallbacks = targets[1:]
+	}
+	p.compileDirectPlan(plan, route, modelResult)
 	plan.PlanType = "auto"
-	selectedTarget := ""
-	if len(modelResult.SelectedModels) > 0 {
-		selectedTarget = modelResult.SelectedModels[0]
-	}
-
-	plan.MaxCalls = 1 + len(route.Fallbacks)
-	plan.MaxParallel = 1
-
-	if selectedTarget != "" {
-		plan.Nodes = append(plan.Nodes, PlanNode{
-			NodeID:    "primary",
-			NodeType:  "invoke",
-			TargetID:  selectedTarget,
-			WorkClass: "essential",
-		})
-	}
-
-	for i, fb := range route.Fallbacks {
-		plan.Nodes = append(plan.Nodes, PlanNode{
-			NodeID:    fmt.Sprintf("fallback_%d", i),
-			NodeType:  "fallback",
-			TargetID:  fb,
-			WorkClass: "essential",
-			DependsOn: []string{"primary"},
-		})
-	}
 }
 
 func (p *PurePlanner) compileMoAPlan(plan *TypedPlan, route RouteConfig, modelResult *ModelRoutingResult) {
@@ -821,242 +809,117 @@ func (p *PurePlanner) compileMoAPlan(plan *TypedPlan, route RouteConfig, modelRe
 			DependsOn: refNodeIDs,
 		})
 	}
+	for i, target := range uniqueStrings(route.Fallbacks) {
+		if target != aggregator {
+			plan.Nodes = append(plan.Nodes, PlanNode{NodeID: fmt.Sprintf("fallback_%d", i), NodeType: "fallback", TargetID: target, WorkClass: "essential", DependsOn: []string{"aggregate"}})
+		}
+	}
+	plan.MaxCalls = len(plan.Nodes)
+
 }
 
-func (p *PurePlanner) compileMoVPlan(plan *TypedPlan, route RouteConfig, modelResult *ModelRoutingResult, mode PlannerMode) {
+func (p *PurePlanner) compileMoVPlan(plan *TypedPlan, route RouteConfig, models *ModelRoutingResult, mode PlannerMode) {
 	plan.PlanType = "mov"
-	plan.FlowID = route.Flow
-
-	switch route.Flow {
-	case "parallel_synthesize_v1":
-		p.compileParallelSynthesizePlan(plan, route)
+	plan.FlowID = firstNonEmpty(route.Flow, "parallel_synthesize_v1")
+	plan.MaxParallel = 1
+	add := func(id, kind, target, class string, deps []string) {
+		if target != "" {
+			plan.Nodes = append(plan.Nodes, PlanNode{NodeID: id, NodeType: kind, TargetID: target, WorkClass: class, DependsOn: deps})
+		}
+	}
+	sequence := func(targets []string) {
+		prev := ""
+		for i, target := range uniqueStrings(targets) {
+			deps := []string{}
+			if prev != "" {
+				deps = []string{prev}
+			}
+			id := fmt.Sprintf("stage_%d", i)
+			add(id, "invoke", target, "essential", deps)
+			prev = id
+		}
+	}
+	switch plan.FlowID {
+	case "parallel_synthesize_v1", "moa_parallel_synthesize_v1", "map_reduce_specialists_v1":
+		if len(route.References) == 0 {
+			route.References = route.Candidates
+		}
+		if route.Aggregator == "" {
+			route.Aggregator = firstAvailable("", route.Fallbacks, route.Candidates)
+		}
+		p.compileMoAPlan(plan, route, models)
+		plan.PlanType = "mov"
 	case "parallel_judge_select_v1":
-		p.compileParallelJudgeSelectPlan(plan, route)
+		refs := uniqueStrings(append(append([]string{}, route.Candidates...), route.References...))
+		ids := []string{}
+		for i, target := range refs {
+			id := fmt.Sprintf("candidate_%d", i)
+			ids = append(ids, id)
+			add(id, "invoke", target, "essential", nil)
+		}
+		add("judge", "judge", firstNonEmpty(route.Judge.Target, route.Aggregator), "enhancement", ids)
+		plan.MaxParallel = effectiveParallelism(route.Parallelism, len(refs))
 	case "best_of_n_self_consistency_v1":
-		p.compileBestOfNPlan(plan, route)
+		refs := append([]string{}, route.References...)
+		if len(refs) == 0 {
+			target := firstAvailable(firstNonEmpty(route.Target, route.Aggregator), route.Candidates)
+			n := route.Parallelism
+			if n <= 0 {
+				n = 3
+			}
+			for i := 0; i < n; i++ {
+				refs = append(refs, target)
+			}
+		}
+		ids := []string{}
+		for i, target := range refs {
+			id := fmt.Sprintf("sample_%d", i)
+			ids = append(ids, id)
+			add(id, "invoke", target, "essential", nil)
+		}
+		aggregator := route.Aggregator
+		if aggregator == "" && len(refs) > 0 {
+			aggregator = refs[0]
+		}
+		add("disagreement_escalation", "reduce", aggregator, "essential", ids)
+		for i, target := range uniqueStrings(route.Fallbacks) {
+			if target != aggregator {
+				add(fmt.Sprintf("fallback_%d", i), "fallback", target, "essential", []string{"disagreement_escalation"})
+			}
+		}
+		plan.MaxParallel = effectiveParallelism(route.Parallelism, len(refs))
 	case "propose_critique_revise_v1":
-		p.compileProposeCritiqueRevisePlan(plan, route)
+		primary := firstAvailable(route.Target, route.Candidates, route.References, []string{route.Aggregator})
+		add("propose", "invoke", primary, "essential", nil)
+		add("critique", "verify", nthAvailable(1, route.Candidates, route.References), "enhancement", []string{"propose"})
+		add("revise", "invoke", firstNonEmpty(route.Aggregator, nthAvailable(2, route.Candidates, route.References), primary), "essential", []string{"critique"})
 	case "serial_chain_relay_v1":
-		p.compileSerialChainPlan(plan, route)
-	case "map_reduce_specialists_v1":
-		p.compileMapReducePlan(plan, route)
+		sequence(append(append(append([]string{route.Target}, route.Candidates...), route.References...), route.Aggregator))
 	case "verify_then_escalate_v1":
-		p.compileVerifyEscalatePlan(plan, route)
+		primary := firstAvailable(route.Target, route.Candidates, route.References)
+		add("primary", "invoke", primary, "essential", nil)
+		verifier := firstNonEmpty(route.Judge.Target, nthAvailable(1, route.Candidates, route.References))
+		if verifier != "" {
+			add("verify", "verify", verifier, "enhancement", []string{"primary"})
+			add("escalate", "invoke", firstNonEmpty(route.Aggregator, nthAvailable(2, route.Candidates, route.References), primary), "essential", []string{"verify"})
+		}
 	case "cascade_budget_v1":
-		p.compileCascadeBudgetPlan(plan, route)
-	case "dual_path_tool_acting_v1":
-		p.compileDualPathPlan(plan, route)
-	case "shadow_evaluation_v1":
-		p.compileShadowEvaluationPlan(plan, route, mode)
-	default:
-		p.compileParallelSynthesizePlan(plan, route)
-	}
-}
-
-func (p *PurePlanner) compileParallelSynthesizePlan(plan *TypedPlan, route RouteConfig) {
-	references := route.References
-	aggregator := route.Aggregator
-	plan.MaxCalls = len(references) + 1
-	plan.MaxParallel = effectiveParallelism(route.Parallelism, len(references))
-
-	refNodeIDs := make([]string, 0, len(references))
-	for i, ref := range references {
-		nodeID := fmt.Sprintf("ref_%d", i)
-		refNodeIDs = append(refNodeIDs, nodeID)
-		plan.Nodes = append(plan.Nodes, PlanNode{NodeID: nodeID, NodeType: "invoke", TargetID: ref, WorkClass: "essential"})
-	}
-	if aggregator != "" {
-		plan.Nodes = append(plan.Nodes, PlanNode{NodeID: "synthesize", NodeType: "reduce", TargetID: aggregator, WorkClass: "essential", DependsOn: refNodeIDs})
-	}
-}
-
-func (p *PurePlanner) compileParallelJudgeSelectPlan(plan *TypedPlan, route RouteConfig) {
-	candidates := route.Candidates
-	aggregator := route.Aggregator
-	plan.MaxCalls = len(candidates) + 1
-	plan.MaxParallel = effectiveParallelism(route.Parallelism, len(candidates))
-
-	candNodeIDs := make([]string, 0, len(candidates))
-	for i, cand := range candidates {
-		nodeID := fmt.Sprintf("cand_%d", i)
-		candNodeIDs = append(candNodeIDs, nodeID)
-		plan.Nodes = append(plan.Nodes, PlanNode{NodeID: nodeID, NodeType: "invoke", TargetID: cand, WorkClass: "essential"})
-	}
-	if aggregator != "" {
-		plan.Nodes = append(plan.Nodes, PlanNode{NodeID: "judge", NodeType: "judge", TargetID: aggregator, WorkClass: "essential", DependsOn: candNodeIDs})
-	}
-}
-
-func (p *PurePlanner) compileBestOfNPlan(plan *TypedPlan, route RouteConfig) {
-	target := route.Target
-	if target == "" && len(route.Candidates) > 0 {
-		target = route.Candidates[0]
-	}
-	n := route.Parallelism
-	if n <= 0 {
-		n = 3
-	}
-	plan.MaxCalls = n + 1
-	plan.MaxParallel = n
-
-	sampleNodeIDs := make([]string, 0, n)
-	for i := 0; i < n; i++ {
-		nodeID := fmt.Sprintf("sample_%d", i)
-		sampleNodeIDs = append(sampleNodeIDs, nodeID)
-		plan.Nodes = append(plan.Nodes, PlanNode{NodeID: nodeID, NodeType: "invoke", TargetID: target, WorkClass: "essential"})
-	}
-	aggregator := route.Aggregator
-	if aggregator == "" {
-		aggregator = target
-	}
-	plan.Nodes = append(plan.Nodes, PlanNode{NodeID: "select", NodeType: "select", TargetID: aggregator, WorkClass: "essential", DependsOn: sampleNodeIDs})
-}
-
-func (p *PurePlanner) compileProposeCritiqueRevisePlan(plan *TypedPlan, route RouteConfig) {
-	candidates := route.Candidates
-	aggregator := route.Aggregator
-	proposer, critic := "", ""
-	if len(candidates) > 0 {
-		proposer = candidates[0]
-	}
-	if len(candidates) > 1 {
-		critic = candidates[1]
-	} else if aggregator != "" {
-		critic = aggregator
-	}
-	plan.MaxCalls = 3
-	plan.MaxParallel = 1
-
-	if proposer != "" {
-		plan.Nodes = append(plan.Nodes, PlanNode{NodeID: "propose", NodeType: "invoke", TargetID: proposer, WorkClass: "essential"})
-	}
-	if critic != "" {
-		plan.Nodes = append(plan.Nodes, PlanNode{NodeID: "critique", NodeType: "verify", TargetID: critic, WorkClass: "essential", DependsOn: []string{"propose"}})
-	}
-	reviser := aggregator
-	if reviser == "" {
-		reviser = proposer
-	}
-	if reviser != "" {
-		plan.Nodes = append(plan.Nodes, PlanNode{NodeID: "revise", NodeType: "invoke", TargetID: reviser, WorkClass: "essential", DependsOn: []string{"critique"}})
-	}
-}
-
-func (p *PurePlanner) compileSerialChainPlan(plan *TypedPlan, route RouteConfig) {
-	candidates := route.Candidates
-	plan.MaxCalls = len(candidates)
-	plan.MaxParallel = 1
-
-	prevNodeID := ""
-	for i, cand := range candidates {
-		nodeID := fmt.Sprintf("stage_%d", i)
-		node := PlanNode{NodeID: nodeID, NodeType: "invoke", TargetID: cand, WorkClass: "essential"}
-		if prevNodeID != "" {
-			node.DependsOn = []string{prevNodeID}
+		sequence(append(append([]string{route.Target}, route.Candidates...), route.Fallbacks...))
+	case "dual_path_tool_acting_v1", "shadow_evaluation_v1":
+		add("primary", "invoke", firstAvailable(route.Target, route.Candidates, []string{route.Aggregator}), "essential", nil)
+	case "parallel_race_max_output_v1", "race_max_output_v1", "max_output_race_v1", "boundary_guard_race_v1", "parallel_boundary_guard_race_v1", "degradation_guard_race_v1", "effort_ladder_race_v1", "reasoning_effort_ladder_race_v1":
+		if (plan.FlowID == "effort_ladder_race_v1" || plan.FlowID == "reasoning_effort_ladder_race_v1") && len(route.Race.Efforts) == 0 {
+			route.Race.Efforts = []string{"medium", "high"}
 		}
-		plan.Nodes = append(plan.Nodes, node)
-		prevNodeID = nodeID
-	}
-}
-
-func (p *PurePlanner) compileMapReducePlan(plan *TypedPlan, route RouteConfig) {
-	references := route.References
-	aggregator := route.Aggregator
-	plan.MaxCalls = len(references) + 1
-	plan.MaxParallel = effectiveParallelism(route.Parallelism, len(references))
-
-	refNodeIDs := make([]string, 0, len(references))
-	for i, ref := range references {
-		nodeID := fmt.Sprintf("specialist_%d", i)
-		refNodeIDs = append(refNodeIDs, nodeID)
-		plan.Nodes = append(plan.Nodes, PlanNode{NodeID: nodeID, NodeType: "invoke", TargetID: ref, WorkClass: "essential"})
-	}
-	if aggregator != "" {
-		plan.Nodes = append(plan.Nodes, PlanNode{NodeID: "reduce", NodeType: "reduce", TargetID: aggregator, WorkClass: "essential", DependsOn: refNodeIDs})
-	}
-}
-
-func (p *PurePlanner) compileVerifyEscalatePlan(plan *TypedPlan, route RouteConfig) {
-	candidates := route.Candidates
-	judgeTarget := route.Judge.Target
-	aggregator := route.Aggregator
-	primary, verifier, escalation := "", "", ""
-
-	if len(candidates) > 0 {
-		primary = candidates[0]
-	}
-	if judgeTarget != "" {
-		verifier = judgeTarget
-	} else if len(candidates) > 1 {
-		verifier = candidates[1]
-	}
-	if aggregator != "" {
-		escalation = aggregator
-	} else if len(candidates) > 2 {
-		escalation = candidates[2]
-	}
-	plan.MaxCalls = 3
-	plan.MaxParallel = 1
-
-	if primary != "" {
-		plan.Nodes = append(plan.Nodes, PlanNode{NodeID: "primary", NodeType: "invoke", TargetID: primary, WorkClass: "essential"})
-	}
-	if verifier != "" {
-		plan.Nodes = append(plan.Nodes, PlanNode{NodeID: "verify", NodeType: "verify", TargetID: verifier, WorkClass: "essential", DependsOn: []string{"primary"}})
-	}
-	if escalation != "" {
-		plan.Nodes = append(plan.Nodes, PlanNode{NodeID: "escalate", NodeType: "invoke", TargetID: escalation, WorkClass: "essential", DependsOn: []string{"verify"}})
-	}
-}
-
-func (p *PurePlanner) compileCascadeBudgetPlan(plan *TypedPlan, route RouteConfig) {
-	candidates := route.Candidates
-	plan.MaxCalls = len(candidates)
-	plan.MaxParallel = 1
-
-	prevNodeID := ""
-	for i, cand := range candidates {
-		nodeID := fmt.Sprintf("tier_%d", i)
-		node := PlanNode{NodeID: nodeID, NodeType: "invoke", TargetID: cand, WorkClass: "essential"}
-		if prevNodeID != "" {
-			node.DependsOn = []string{prevNodeID}
+		attempts := buildRacePlans(route)
+		for i, attempt := range attempts {
+			add(fmt.Sprintf("race_%d", i), "race", attempt.Target, "essential", nil)
 		}
-		plan.Nodes = append(plan.Nodes, node)
-		prevNodeID = nodeID
+		plan.MaxParallel = effectiveParallelism(route.Parallelism, len(attempts))
+	case "serial_boundary_escalate_v1", "boundary_guard_escalate_v1":
+		sequence(append(append([]string{firstAvailable(route.Target, route.Candidates, route.References), route.Aggregator}, route.Fallbacks...), route.References...))
 	}
-}
-
-func (p *PurePlanner) compileDualPathPlan(plan *TypedPlan, route RouteConfig) {
-	target := route.Target
-	if target == "" && len(route.Candidates) > 0 {
-		target = route.Candidates[0]
-	}
-	plan.MaxCalls = 2
-	plan.MaxParallel = 1
-
-	if target != "" {
-		plan.Nodes = append(plan.Nodes, PlanNode{NodeID: "reasoning", NodeType: "invoke", TargetID: target, WorkClass: "essential"})
-		plan.Nodes = append(plan.Nodes, PlanNode{NodeID: "acting", NodeType: "invoke", TargetID: target, WorkClass: "essential", DependsOn: []string{"reasoning"}})
-	}
-}
-
-func (p *PurePlanner) compileShadowEvaluationPlan(plan *TypedPlan, route RouteConfig, mode PlannerMode) {
-	target := route.Target
-	if target == "" && len(route.Candidates) > 0 {
-		target = route.Candidates[0]
-	}
-	shadowTargets := route.ShadowTargets
-	plan.MaxCalls = 1 + len(shadowTargets)
-	plan.MaxParallel = 1
-
-	if target != "" {
-		plan.Nodes = append(plan.Nodes, PlanNode{NodeID: "primary", NodeType: "invoke", TargetID: target, WorkClass: "essential"})
-	}
-	if mode == ModeExecute {
-		for i, shadow := range shadowTargets {
-			plan.Nodes = append(plan.Nodes, PlanNode{NodeID: fmt.Sprintf("shadow_%d", i), NodeType: "shadow", TargetID: shadow, WorkClass: "background", DependsOn: []string{"primary"}})
-		}
-	}
+	plan.MaxCalls = len(plan.Nodes)
 }
 
 func (p *PurePlanner) estimatePlanCostLatency(plan *TypedPlan) {
@@ -1102,11 +965,18 @@ func (p *PurePlanner) Plan(req PlanRequest, route RouteConfig, sticky string) Pl
 	result.CanonicalRequest = p.BuildCanonicalRequest(req.RequestID, req.ModelID, req.Body, req.APIKind, route.Kind)
 	result.Features = p.ExtractFeatures(result.CanonicalRequest)
 
-	candidates := route.Candidates
+	candidates := append([]string(nil), route.Candidates...)
+	switch route.Type {
+	case "direct":
+		candidates = uniqueStrings(append(append([]string{route.Target}, route.Candidates...), route.Fallbacks...))
+	case "moa", "mov":
+		candidates = movPrimaryTargets(route)
+	}
 	if len(candidates) == 0 {
-		for targetID := range p.catalog.Targets {
-			candidates = append(candidates, targetID)
+		for name := range p.catalog.Targets {
+			candidates = append(candidates, name)
 		}
+		sort.Strings(candidates)
 	}
 
 	result.Eligibility = p.CheckHardEligibility(candidates, result.Features, req.APIKind)
@@ -1116,6 +986,14 @@ func (p *PurePlanner) Plan(req PlanRequest, route RouteConfig, sticky string) Pl
 	}
 
 	result.ModelRouting = p.ModelRouting(result.Eligibility.Eligible, route, result.Features, sticky)
+	if route.Type == "direct" {
+		primary := firstAvailable(route.Target, route.Candidates)
+		if !stringInSlice(primary, result.Eligibility.Eligible) {
+			result.Err = fmt.Errorf("direct primary target %q is ineligible", primary)
+			return result
+		}
+		result.ModelRouting.SelectedModels = append([]string{primary}, result.ModelRouting.SelectedModels...)
+	}
 	result.Plan = p.CompileTypedPlan(route, result.ModelRouting, req.Mode)
 	result.Decision = p.buildDecisionEvent(req, route, result)
 	result.PlanEvent = p.buildPlanEvent(req, result.Plan)
@@ -1151,4 +1029,58 @@ func (p *PurePlanner) buildPlanEvent(req PlanRequest, plan *TypedPlan) *PlanEven
 		evt.Nodes = append(evt.Nodes, node.NodeID)
 	}
 	return evt
+}
+
+// CompileResolvedPlan preserves the actual request decision (judge, keyword
+// requirements, sticky choice and explicit target overrides). Never score twice.
+func (p *PurePlanner) CompileResolvedPlan(d RouteDecision) *TypedPlan {
+	route := d.Route
+	route.Type = "direct"
+	route.Target = ""
+	route.Candidates = nil
+	route.Fallbacks = nil
+	if len(d.TargetNames) > 0 {
+		route.Target = d.TargetNames[0]
+		route.Fallbacks = append([]string(nil), d.TargetNames[1:]...)
+	}
+	plan := p.CompileTypedPlan(route, &ModelRoutingResult{}, ModeExecute)
+	plan.RouteID = d.RouteName
+	if d.Route.Type == "auto" {
+		plan.PlanType = "auto"
+	}
+	return plan
+}
+
+// StaticPlan uses the same route resolution and candidate ordering as live HTTP,
+// but with isolated empty observations and forced dry-run. It does not construct
+// a live Server, write state_dir, call a judge, launch shadows or emit events.
+func StaticPlan(cfg Config, req PlanRequest) (PlanResult, string) {
+	cfg.Runtime = cfg.Resolve()
+	view := &Server{cfg: cfg, metrics: NewMetrics(), sticky: NewStickyStore(), planner: NewPurePlanner(&cfg.Runtime, cfg.Routes)}
+	body := cloneJSONMap(req.Body)
+	body["model"] = req.ModelID
+	request, _ := http.NewRequest("POST", "http://xrouter.invalid/v1/chat/completions", nil)
+	controls, err := view.controlsFromRequest(request, body)
+	if err != nil {
+		return PlanResult{Err: err}, ""
+	}
+	controls.DryRun = true
+	decision, err := view.resolveWithControls(req.ModelID, body, req.APIKind, request, controls)
+	if err != nil {
+		return PlanResult{Err: err}, ""
+	}
+	planner := view.planner
+	canonical := planner.BuildCanonicalRequest(req.RequestID, req.ModelID, body, req.APIKind, decision.RouteName)
+	result := PlanResult{CanonicalRequest: canonical, Features: planner.ExtractFeatures(canonical)}
+	if decision.Route.Type == "direct" || decision.Route.Type == "auto" {
+		result.Plan = planner.CompileResolvedPlan(decision)
+	} else {
+		result.Plan = planner.CompileTypedPlan(decision.Route, &ModelRoutingResult{}, ModePlan)
+	}
+	result.Plan.RouteID = decision.RouteName
+	if len(result.Plan.Nodes) == 0 {
+		result.Err = fmt.Errorf("route has no executable plan nodes")
+	}
+	result.PlanEvent = planner.buildPlanEvent(req, result.Plan)
+	return result, decision.RouteName
 }

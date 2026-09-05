@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"reflect"
+	"sort"
 	"strings"
 )
 
@@ -17,12 +19,28 @@ import (
 // FIX FIND-006: LoadConfig previously used lenient json.Unmarshal.
 func StrictDecodeConfig(data []byte) (Config, error) {
 	var cfg Config
+	if len(data) > maxConfigBytes {
+		return cfg, fmt.Errorf("config exceeds %d bytes", maxConfigBytes)
+	}
+	if err := checkJSONObject(data); err != nil {
+		return cfg, err
+	}
 	if len(bytes.TrimSpace(data)) == 0 {
 		return cfg, fmt.Errorf("config is empty")
 	}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
+	decoder.UseNumber()
+	var schemaValue any
+	schemaDecoder := json.NewDecoder(bytes.NewReader(data))
+	schemaDecoder.UseNumber()
+	if err := schemaDecoder.Decode(&schemaValue); err != nil {
+		return cfg, err
+	}
+	if err := checkExactSchema(schemaValue, reflect.TypeOf(cfg), "config"); err != nil {
+		return cfg, err
+	}
 
 	if err := decoder.Decode(&cfg); err != nil {
 		return cfg, fmt.Errorf("strict decode: %w", err)
@@ -42,24 +60,30 @@ func StrictDecodeConfig(data []byte) (Config, error) {
 }
 
 func LoadConfig(path string) (Config, error) {
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		return Config{}, fmt.Errorf("read config: %w", err)
 	}
-	cfg, err := StrictDecodeConfig(data)
-	if err != nil {
-		return Config{}, err
+	result := NewManifestCompiler().Compile(data, path)
+	if result.Err != nil {
+		return Config{}, result.Err
 	}
-	cfg.applyDefaults()
-	cfg.Runtime = cfg.Resolve()
-	if err := cfg.Validate(); err != nil {
-		return cfg, err
-	}
-	return cfg, nil
+	return result.Snapshot.Config, nil
 }
 
 func (c Config) Validate() error {
 	var problems []string
+	if err := c.validateRawValues(); err != nil {
+		problems = append(problems, err.Error())
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Routing.UnknownModelPolicy)) {
+	case "", "reject", "passthrough_openai", "passthrough_openrouter", "openai", "openrouter", "passthrough":
+	default:
+		problems = append(problems, "routing.unknown_model_policy has an unsupported value")
+	}
+	if c.Admin.Enabled && c.Admin.APIKeysEnv != "" && c.Admin.APIKeysEnv == c.Auth.APIKeysEnv {
+		problems = append(problems, "admin.api_keys_env must differ from auth.api_keys_env")
+	}
 
 	// 1. Provider 校验
 	if len(c.Providers) == 0 {
@@ -78,6 +102,9 @@ func (c Config) Validate() error {
 			hasChat := false
 			hasResponses := false
 			for _, p := range provider.Protocols {
+				if p != "chat" && p != "responses" {
+					problems = append(problems, fmt.Sprintf("provider %q unsupported protocol %q", name, p))
+				}
 				if p == "chat" {
 					hasChat = true
 				}
@@ -104,7 +131,7 @@ func (c Config) Validate() error {
 		base := strings.TrimSpace(account.BaseURL)
 		if base == "" {
 			problems = append(problems, fmt.Sprintf("account %q base_url is empty", name))
-		} else if u, err := url.Parse(base); err != nil || u.Scheme == "" || u.Host == "" {
+		} else if u, err := url.Parse(base); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
 			problems = append(problems, fmt.Sprintf("account %q base_url is invalid", name))
 		}
 		// FIX FIND-006: credential_ref must have exactly one source.
@@ -308,6 +335,7 @@ func (c Config) Validate() error {
 	}
 
 	if len(problems) > 0 {
+		sort.Strings(problems)
 		return fmt.Errorf("invalid config: %s", strings.Join(problems, "; "))
 	}
 	return nil
@@ -429,4 +457,189 @@ func configuredAdminKeys(admin AdminConfig) map[string]struct{} {
 		}
 	}
 	return keys
+}
+
+// A shared bounded reader is used by CLI and runtime configuration entry points.
+const maxConfigBytes = 32 << 20
+
+func readConfigFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxConfigBytes {
+		return nil, fmt.Errorf("config exceeds %d bytes", maxConfigBytes)
+	}
+	return b, nil
+}
+
+// encoding/json accepts duplicate keys by default; manifests deliberately do not.
+func checkJSONObject(data []byte) error {
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.UseNumber()
+	t, err := d.Token()
+	if err != nil {
+		return fmt.Errorf("config JSON: %w", err)
+	}
+	if t != json.Delim('{') {
+		return fmt.Errorf("config must be a JSON object")
+	}
+	if err := checkJSONMembers(d, '{', 0); err != nil {
+		return err
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return fmt.Errorf("config must contain exactly one JSON object")
+	}
+	return nil
+}
+func checkJSONMembers(d *json.Decoder, open json.Delim, depth int) error {
+	if depth > 128 {
+		return fmt.Errorf("config nesting exceeds 128 levels")
+	}
+	seen := map[string]bool{}
+	for d.More() {
+		if open == '{' {
+			key, err := d.Token()
+			if err != nil {
+				return err
+			}
+			k, ok := key.(string)
+			if !ok {
+				return fmt.Errorf("invalid object key")
+			}
+			if seen[k] {
+				return fmt.Errorf("duplicate JSON field %q", k)
+			}
+			seen[k] = true
+		}
+		t, err := d.Token()
+		if err != nil {
+			return err
+		}
+		if delim, ok := t.(json.Delim); ok {
+			if delim != '{' && delim != '[' {
+				return fmt.Errorf("invalid JSON delimiter")
+			}
+			if err := checkJSONMembers(d, delim, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	_, err := d.Token()
+	return err
+}
+
+// Reject negative limits before defaulting: a typo must not silently remove a limit.
+func (c Config) validateRawValues() error {
+	var problems []string
+	nonnegative := func(name string, n int64) {
+		if n < 0 {
+			problems = append(problems, name+" must be non-negative")
+		}
+	}
+	nonnegative("server.request_timeout_ms", int64(c.Server.RequestTimeoutMS))
+	nonnegative("server.read_header_timeout_ms", int64(c.Server.ReadHeaderTimeoutMS))
+	nonnegative("server.max_request_body_bytes", c.Server.MaxRequestBodyBytes)
+	nonnegative("server.max_upstream_body_bytes", c.Server.MaxUpstreamBodyBytes)
+	nonnegative("admin.max_request_body_bytes", c.Admin.MaxRequestBodyBytes)
+	nonnegative("request_overrides.max_routing_targets", int64(c.RequestOverrides.MaxRoutingTargets))
+	nonnegative("request_overrides.max_shadow_targets", int64(c.RequestOverrides.MaxShadowTargets))
+	nonnegative("request_overrides.max_listener_targets", int64(c.RequestOverrides.MaxListenerTargets))
+	for name, a := range c.Accounts {
+		nonnegative("account "+name+" rpm", int64(a.RPM))
+		nonnegative("account "+name+" tpm", int64(a.TPM))
+	}
+	for name, t := range c.Targets {
+		nonnegative("target "+name+" max_inflight", int64(t.MaxInflight))
+		if t.Pricing.CostIn < 0 || t.Pricing.CostOut < 0 {
+			problems = append(problems, "target "+name+" pricing must be non-negative")
+		}
+	}
+	for name, m := range c.Models {
+		nonnegative("model "+name+" max_output_tokens", int64(m.MaxOutputTokens))
+		if m.LatencyMS < 0 {
+			problems = append(problems, "model "+name+" cost/latency must be non-negative")
+		}
+	}
+	for name, r := range c.Routes {
+		nonnegative("route "+name+" parallelism", int64(r.Parallelism))
+		nonnegative("route "+name+" judge.timeout_ms", int64(r.Judge.TimeoutMS))
+		if r.Type != "" && r.Kind != "" && normalizeRouteKind(r.Type) != normalizeRouteKind(r.Kind) {
+			problems = append(problems, "route "+name+" kind and type conflict")
+		}
+	}
+	sort.Strings(problems)
+	if len(problems) > 0 {
+		return fmt.Errorf("%s", strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// encoding/json matches struct fields case-insensitively. Configuration uses
+// exact JSON names; maps (target IDs, header names, extra_body) remain case-sensitive data.
+func checkExactSchema(value any, t reflect.Type, path string) error {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if value == nil {
+		return nil
+	}
+	switch t.Kind() {
+	case reflect.Struct:
+		object, ok := value.(map[string]any)
+		if !ok {
+			return nil
+		}
+		fields := map[string]reflect.Type{}
+		for i := 0; i < t.NumField(); i++ {
+			f := t.Field(i)
+			if f.PkgPath != "" {
+				continue
+			}
+			name := strings.Split(f.Tag.Get("json"), ",")[0]
+			if name == "-" {
+				continue
+			}
+			if name == "" {
+				name = f.Name
+			}
+			fields[name] = f.Type
+		}
+		names := make([]string, 0, len(object))
+		for name := range object {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			ft, ok := fields[name]
+			if !ok {
+				return fmt.Errorf("unknown field %s.%s (JSON field names are exact)", path, name)
+			}
+			if err := checkExactSchema(object[name], ft, path+"."+name); err != nil {
+				return err
+			}
+		}
+	case reflect.Map:
+		if object, ok := value.(map[string]any); ok {
+			for name, v := range object {
+				if err := checkExactSchema(v, t.Elem(), path+"."+name); err != nil {
+					return err
+				}
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		if array, ok := value.([]any); ok {
+			for i, v := range array {
+				if err := checkExactSchema(v, t.Elem(), fmt.Sprintf("%s[%d]", path, i)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }

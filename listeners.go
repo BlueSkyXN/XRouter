@@ -43,8 +43,13 @@ func (s *Server) launchShadowCalls(r *http.Request, body map[string]any, decisio
 		target := target
 		shadowBody := cloneTopLevelJSONMap(body)
 		shadowBody["stream"] = false
+		key := scheduleID(asyncReq.Context())
+		retained := s.scheduler.RetainRequest(key)
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			if retained {
+				defer s.scheduler.ReleaseRequest(key)
+			}
+			ctx, cancel := context.WithTimeout(asyncReq.Context(), 20*time.Second)
 			defer cancel()
 			res := s.callTargetWithLease(ctx, target, kind, shadowBody, asyncReq, WorkClassBackground)
 			s.metrics.Record(decision.RouteName+"/shadow", target, res.Status, res.Duration)
@@ -56,7 +61,7 @@ func cloneIncomingRequest(r *http.Request) *http.Request {
 	if r == nil {
 		return &http.Request{Header: http.Header{}}
 	}
-	return &http.Request{Header: r.Header.Clone()}
+	return r.Clone(context.WithoutCancel(r.Context()))
 }
 
 func (s *Server) runSerialListeners(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision, kind APIKind, primary UpstreamResult) UpstreamResult {

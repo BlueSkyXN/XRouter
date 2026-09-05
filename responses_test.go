@@ -109,7 +109,7 @@ func TestResponsesNativeRetryableFailureFallsThroughToChatShimOnly(t *testing.T)
 			"shim-model":   {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
 		},
 		Targets: map[string]TargetSpec{
-			"native": {Model: "native-model", Account: "p-main", UpstreamModel: "native-model", Protocol: "chat"},
+			"native": {Model: "native-model", Account: "p-main", UpstreamModel: "native-model", Protocol: "responses"},
 			"shim":   {Model: "shim-model", Account: "p-main", UpstreamModel: "shim-model", Protocol: "chat"},
 		},
 		Pools: make(map[string]PoolSpec),
@@ -176,7 +176,7 @@ func TestResponsesNativeRetryableFailureWithStateDoesNotFallThroughToShim(t *tes
 			"shim-model":   {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
 		},
 		Targets: map[string]TargetSpec{
-			"native": {Model: "native-model", Account: "p-main", UpstreamModel: "native-model", Protocol: "chat"},
+			"native": {Model: "native-model", Account: "p-main", UpstreamModel: "native-model", Protocol: "responses"},
 			"shim":   {Model: "shim-model", Account: "p-main", UpstreamModel: "shim-model", Protocol: "chat"},
 		},
 		Pools: make(map[string]PoolSpec),

@@ -20,9 +20,9 @@ func (s *Server) handleResponsesDirectLike(w http.ResponseWriter, r *http.Reques
 			continue
 		}
 		e, ok := s.endpointForTarget(t)
-		if ok && endpointSupportsKind(e, APIResponses) && t.Capabilities.Responses {
+		if ok && targetSupportsKind(t, e, APIResponses) {
 			nativeTargets = append(nativeTargets, name)
-		} else {
+		} else if ok && targetSupportsKind(t, e, APIChat) {
 			shimTargets = append(shimTargets, name)
 		}
 	}
@@ -69,7 +69,8 @@ func (s *Server) handleResponsesDirectLike(w http.ResponseWriter, r *http.Reques
 	shimDecision := decision
 	shimDecision.TargetNames = shimTargets
 	if len(shimDecision.TargetNames) == 0 {
-		shimDecision.TargetNames = decision.TargetNames
+		writeError(w, http.StatusBadGateway, "no_shim_target", "no compatible Chat target is available for the Responses shim")
+		return
 	}
 	res := s.callWithFallback(r.Context(), chatBody, shimDecision, APIChat, r)
 	if res.Err != nil && res.Status == 0 {
@@ -119,7 +120,20 @@ func (s *Server) writeResponsesNativeFailure(w http.ResponseWriter, decision Rou
 
 func responsesToChatBody(body map[string]any) (map[string]any, error) {
 	chat := map[string]any{}
-	copyKeys := []string{"model", "temperature", "top_p", "presence_penalty", "frequency_penalty", "tools", "tool_choice", "parallel_tool_calls", "metadata", "stream", "response_format", "seed", "stop"}
+	if responsesRequiresNativeState(body) {
+		return nil, fmt.Errorf("stateful Responses input requires a native Responses target")
+	}
+	for _, key := range []string{"background", "store"} {
+		if getBool(body, key) {
+			return nil, fmt.Errorf("%s=true requires a native Responses target", key)
+		}
+	}
+	for _, key := range []string{"prompt", "include", "max_tool_calls", "context_management"} {
+		if body[key] != nil {
+			return nil, fmt.Errorf("%s is not supported by the Responses shim", key)
+		}
+	}
+	copyKeys := []string{"model", "temperature", "top_p", "presence_penalty", "frequency_penalty", "parallel_tool_calls", "metadata", "stream", "response_format", "seed", "stop"}
 	for _, k := range copyKeys {
 		if v, ok := body[k]; ok {
 			chat[k] = v
@@ -136,9 +150,66 @@ func responsesToChatBody(body map[string]any) (map[string]any, error) {
 	}
 	if text, ok := body["text"].(map[string]any); ok {
 		if format, ok := text["format"].(map[string]any); ok {
-			chat["response_format"] = format
+			switch stringFromAny(format["type"]) {
+			case "json_schema":
+				schema := cloneTopLevelJSONMap(format)
+				delete(schema, "type")
+				chat["response_format"] = map[string]any{"type": "json_schema", "json_schema": schema}
+			case "json_object", "text":
+				chat["response_format"] = cloneTopLevelJSONMap(format)
+			default:
+				return nil, fmt.Errorf("unsupported text.format for Responses shim")
+			}
 		}
 	}
+	if reasoning, ok := body["reasoning"].(map[string]any); ok {
+		for key, value := range reasoning {
+			if key != "effort" && value != nil {
+				return nil, fmt.Errorf("reasoning.%s requires a native Responses target", key)
+			}
+		}
+		if effort := stringFromAny(reasoning["effort"]); effort != "" {
+			chat["reasoning_effort"] = effort
+		}
+	}
+	if raw, ok := body["tools"]; ok && raw != nil {
+		tools, ok := raw.([]any)
+		if !ok {
+			return nil, fmt.Errorf("tools must be an array")
+		}
+		converted := make([]any, 0, len(tools))
+		for _, item := range tools {
+			tool, ok := item.(map[string]any)
+			if !ok || stringFromAny(tool["type"]) != "function" {
+				return nil, fmt.Errorf("only function tools are supported by the Responses shim; use a native target for built-in tools")
+			}
+			function := cloneTopLevelJSONMap(tool)
+			delete(function, "type")
+			if nested, ok := tool["function"].(map[string]any); ok {
+				function = cloneTopLevelJSONMap(nested)
+			}
+			if stringFromAny(function["name"]) == "" {
+				return nil, fmt.Errorf("function tool requires name")
+			}
+			converted = append(converted, map[string]any{"type": "function", "function": function})
+		}
+		chat["tools"] = converted
+	}
+	if choice, ok := body["tool_choice"].(map[string]any); ok {
+		if stringFromAny(choice["type"]) != "function" {
+			return nil, fmt.Errorf("this tool_choice requires a native Responses target")
+		}
+		if name := stringFromAny(choice["name"]); name != "" {
+			chat["tool_choice"] = map[string]any{"type": "function", "function": map[string]any{"name": name}}
+		} else if fn, ok := choice["function"].(map[string]any); ok {
+			chat["tool_choice"] = map[string]any{"type": "function", "function": fn}
+		} else {
+			return nil, fmt.Errorf("function tool_choice requires name")
+		}
+	} else if choice, ok := body["tool_choice"]; ok {
+		chat["tool_choice"] = choice
+	}
+
 	messages := make([]any, 0)
 	if inst, ok := body["instructions"].(string); ok && strings.TrimSpace(inst) != "" {
 		messages = append(messages, map[string]any{"role": "system", "content": inst})
@@ -165,27 +236,85 @@ func responseInputToMessages(input any) ([]any, error) {
 		for _, item := range v {
 			m, ok := item.(map[string]any)
 			if !ok {
-				out = append(out, map[string]any{"role": "user", "content": contentToText(item)})
-				continue
+				return nil, fmt.Errorf("Responses input items must be objects")
 			}
-			role, _ := m["role"].(string)
-			if role == "" {
-				role = "user"
+			typ := stringFromAny(m["type"])
+			switch typ {
+			case "function_call":
+				id, name := stringFromAny(m["call_id"]), stringFromAny(m["name"])
+				arguments, ok := m["arguments"].(string)
+				if id == "" || name == "" || !ok {
+					return nil, fmt.Errorf("function_call requires call_id, name and string arguments")
+				}
+				call := map[string]any{"id": id, "type": "function", "function": map[string]any{"name": name, "arguments": arguments}}
+				if len(out) > 0 {
+					last, _ := out[len(out)-1].(map[string]any)
+					if last["role"] == "assistant" && last["tool_calls"] != nil {
+						last["tool_calls"] = append(last["tool_calls"].([]any), call)
+						continue
+					}
+				}
+				out = append(out, map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{call}})
+			case "function_call_output":
+				id := stringFromAny(m["call_id"])
+				text, ok := m["output"].(string)
+				if id == "" || !ok {
+					return nil, fmt.Errorf("shim function_call_output requires call_id and string output")
+				}
+				out = append(out, map[string]any{"role": "tool", "tool_call_id": id, "content": text})
+			case "", "message":
+				role := stringFromAny(m["role"])
+				if role == "" {
+					role = "user"
+				}
+				switch role {
+				case "system", "developer", "user", "assistant":
+				default:
+					return nil, fmt.Errorf("unsupported Responses message role %q", role)
+				}
+				if err := validateResponsesShimContent(m["content"]); err != nil {
+					return nil, err
+				}
+				out = append(out, map[string]any{"role": role, "content": normalizeResponsesContent(m["content"])})
+			default:
+				return nil, fmt.Errorf("input type %q requires a native Responses target", typ)
 			}
-			if typ, _ := m["type"].(string); typ != "" && typ != "message" {
-				out = append(out, map[string]any{"role": role, "content": contentToText(m)})
-				continue
-			}
-			content := normalizeResponsesContent(m["content"])
-			out = append(out, map[string]any{"role": role, "content": content})
 		}
 		if len(out) == 0 {
 			return nil, fmt.Errorf("responses input array is empty")
 		}
 		return out, nil
 	default:
-		return []any{map[string]any{"role": "user", "content": contentToText(input)}}, nil
+		return nil, fmt.Errorf("responses input must be a string or array")
 	}
+}
+func validateResponsesShimContent(content any) error {
+	if _, ok := content.(string); ok {
+		return nil
+	}
+	parts, ok := content.([]any)
+	if !ok {
+		return fmt.Errorf("shim message content must be text or a content array")
+	}
+	for _, item := range parts {
+		part, ok := item.(map[string]any)
+		if !ok {
+			return fmt.Errorf("message content parts must be objects")
+		}
+		switch stringFromAny(part["type"]) {
+		case "input_text", "output_text", "text":
+			if _, ok := part["text"].(string); !ok {
+				return fmt.Errorf("text content requires a string")
+			}
+		case "input_image", "image_url":
+			if part["image_url"] == nil {
+				return fmt.Errorf("file-based images require a native Responses target")
+			}
+		default:
+			return fmt.Errorf("content type %q requires a native Responses target", stringFromAny(part["type"]))
+		}
+	}
+	return nil
 }
 
 func normalizeResponsesContent(v any) any {
@@ -207,7 +336,11 @@ func normalizeResponsesContent(v any) any {
 				out = append(out, map[string]any{"type": "text", "text": text})
 			case "input_image", "image_url":
 				if u, ok := pm["image_url"].(string); ok {
-					out = append(out, map[string]any{"type": "image_url", "image_url": map[string]any{"url": u}})
+					image := map[string]any{"url": u}
+					if detail, ok := pm["detail"]; ok {
+						image["detail"] = detail
+					}
+					out = append(out, map[string]any{"type": "image_url", "image_url": image})
 				} else {
 					out = append(out, pm)
 				}
@@ -232,6 +365,23 @@ func chatCompletionToResponse(raw []byte, original map[string]any, upstreamModel
 	var chat map[string]any
 	if err := json.Unmarshal(raw, &chat); err != nil {
 		return nil, err
+	}
+	choice, ok := firstChatChoice(chat)
+	if !ok {
+		return nil, fmt.Errorf("upstream Chat response has no choices")
+	}
+	if _, ok := firstChatMessage(chat); !ok {
+		return nil, fmt.Errorf("upstream Chat response has no message")
+	}
+	status := "completed"
+	var incomplete any
+	if finish := stringFromAny(choice["finish_reason"]); finish == "length" || finish == "content_filter" {
+		status = "incomplete"
+		reason := finish
+		if finish == "length" {
+			reason = "max_output_tokens"
+		}
+		incomplete = map[string]any{"reason": reason}
 	}
 	text := extractChatText(chat)
 	created := time.Now().Unix()
@@ -260,7 +410,7 @@ func chatCompletionToResponse(raw []byte, original map[string]any, upstreamModel
 		output = append(output, map[string]any{
 			"type":   "message",
 			"id":     randomID("msg_xrouter"),
-			"status": "completed",
+			"status": status,
 			"role":   "assistant",
 			"content": []any{
 				map[string]any{"type": "output_text", "text": text, "annotations": []any{}},
@@ -272,7 +422,8 @@ func chatCompletionToResponse(raw []byte, original map[string]any, upstreamModel
 		"id":                  randomID("resp_xrouter"),
 		"object":              "response",
 		"created_at":          created,
-		"status":              "completed",
+		"status":              status,
+		"incomplete_details":  incomplete,
 		"model":               model,
 		"output_text":         text,
 		"parallel_tool_calls": true,
@@ -285,6 +436,9 @@ func chatCompletionToResponse(raw []byte, original map[string]any, upstreamModel
 			"target":         target,
 			"upstream_model": model,
 		},
+	}
+	if v, ok := original["parallel_tool_calls"]; ok {
+		resp["parallel_tool_calls"] = v
 	}
 	if v, ok := original["metadata"]; ok {
 		resp["metadata"] = v

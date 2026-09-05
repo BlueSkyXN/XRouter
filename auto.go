@@ -23,11 +23,12 @@ type requestFeatures struct {
 
 func (s *Server) routeCandidates(route RouteConfig, body map[string]any, kind APIKind, sessionID string, r *http.Request, controls XRouterControls) []string {
 	features := analyzeRequest(body, kind)
-	candidates := route.Candidates
+	candidates := append([]string(nil), route.Candidates...)
 	if len(candidates) == 0 {
 		for name := range s.cfg.Targets {
 			candidates = append(candidates, name)
 		}
+		sort.Strings(candidates)
 	}
 	candidates = uniqueStrings(candidates)
 	filtered := make([]string, 0, len(candidates))
@@ -44,8 +45,17 @@ func (s *Server) routeCandidates(route RouteConfig, body map[string]any, kind AP
 		}
 		filtered = append(filtered, name)
 	}
+	// Explicit fallbacks are eligible alternatives, not scoring candidates. Keep
+	// their configured order after the dynamically ranked primary candidates.
+	fallbacks := make([]string, 0, len(route.Fallbacks))
+	for _, name := range uniqueStrings(route.Fallbacks) {
+		t, ok := s.targetByName(name)
+		if ok && targetCompatibleWithFeatures(t, features, kind) && targetSatisfiesRequiredKeywordRules(route.KeywordRules, t, name, features.Text) {
+			fallbacks = append(fallbacks, name)
+		}
+	}
 	if len(filtered) == 0 {
-		return nil
+		return fallbacks
 	}
 	stickyName := ""
 	if sticky, ok := s.sticky.Get(sessionID); ok && stringInSlice(sticky, filtered) {
@@ -91,7 +101,7 @@ func (s *Server) routeCandidates(route RouteConfig, body map[string]any, kind AP
 	for _, st := range scored {
 		out = append(out, st.Name)
 	}
-	return out
+	return uniqueStrings(append(out, fallbacks...))
 }
 
 func maxCostAndLatency(s *Server, candidates []string) (float64, float64) {
@@ -117,12 +127,10 @@ func maxCostAndLatency(s *Server, candidates []string) (float64, float64) {
 }
 
 func targetCompatibleWithFeatures(t ResolvedTarget, features requestFeatures, kind APIKind) bool {
-	if kind == APIResponses && !t.Capabilities.Responses {
-		// Chat-only targets can still be used through XRouter's Responses shim.
-		if t.Provider == "" {
-			return false
-		}
+	if !targetAllowsKind(t, kind) && !(kind == APIResponses && targetAllowsKind(t, APIChat)) {
+		return false
 	}
+
 	if features.NeedsTools && !t.Capabilities.Tools {
 		return false
 	}

@@ -14,6 +14,7 @@ type referenceOutput struct {
 	Model  string
 	Text   string
 	Err    string
+	Result *UpstreamResult
 }
 
 func (s *Server) handleMoAChat(w http.ResponseWriter, r *http.Request, body map[string]any, decision RouteDecision) {
@@ -87,8 +88,11 @@ func (s *Server) executeMoAChat(ctx context.Context, r *http.Request, body map[s
 			successes++
 		}
 	}
-	if successes == 0 && !route.AllowPartial {
+	if successes == 0 {
 		return UpstreamResult{}, fmt.Errorf("all MoA reference calls failed")
+	}
+	if successes < len(refs) && !route.AllowPartial {
+		return UpstreamResult{}, fmt.Errorf("%d of %d MoA references failed and allow_partial=false", len(refs)-successes, len(refs))
 	}
 	aggBody := buildAggregatorBody(body, route, refs)
 	aggTargets := uniqueStrings(append([]string{route.Aggregator}, route.Fallbacks...))
@@ -108,25 +112,35 @@ func (s *Server) collectReferences(ctx context.Context, r *http.Request, body ma
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				out[i] = referenceOutput{Target: targetName, Err: "request canceled"}
+				return
+			}
 			defer func() { <-sem }()
 			refBody := buildReferenceBody(body, route, i)
-			res := s.callTargetWithLease(ctx, targetName, APIChat, refBody, r, WorkClassEnhancement)
+			res := s.callTargetWithLease(ctx, targetName, APIChat, refBody, r, WorkClassEssential)
 			s.metrics.Record(routeName+"/reference", targetName, res.Status, res.Duration)
 			ref := referenceOutput{Target: targetName}
 			if target, ok := s.targetByName(targetName); ok {
 				ref.Model = target.Model
 			}
 			if res.Err != nil {
-				ref.Err = res.Err.Error()
+				ref.Err = "upstream reference failed"
 			} else if res.Status < 200 || res.Status >= 300 {
-				ref.Err = fmt.Sprintf("upstream status %d: %s", res.Status, strings.TrimSpace(string(res.Body)))
+				ref.Err = fmt.Sprintf("upstream status %d", res.Status)
 			} else {
 				var obj map[string]any
 				if err := json.Unmarshal(res.Body, &obj); err != nil {
 					ref.Err = err.Error()
 				} else {
 					ref.Text = extractChatText(obj)
+					if strings.TrimSpace(ref.Text) == "" {
+						ref.Err = "reference returned no text"
+					} else {
+						ref.Result = &res
+					}
 				}
 			}
 			out[i] = ref

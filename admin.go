@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"time"
 )
 
@@ -19,8 +23,8 @@ type AdminAPI struct {
 
 // NewAdminAPI creates the Admin API handler.
 func NewAdminAPI(server *Server) *AdminAPI {
-	adminKeys := configuredAdminKeys(server.cfg.Admin)
-	maxBody := server.cfg.Admin.MaxRequestBodyBytes
+	adminKeys := configuredAdminKeys(server.runtime().Config.Admin)
+	maxBody := server.runtime().Config.Admin.MaxRequestBodyBytes
 	if maxBody <= 0 {
 		maxBody = 32 * 1024 * 1024 // 32 MB default
 	}
@@ -71,7 +75,7 @@ func (a *AdminAPI) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 		// Check admin keys.
 		if !a.validAdminKey(token) {
 			// Check if it's a data key (403 forbidden, not 401).
-			if a.server.validAPIKey(token) {
+			if keyMatches(token, a.server.runtime().DataKeys) {
 				writeError(w, http.StatusForbidden, "forbidden", "data key does not grant admin access")
 				return
 			}
@@ -113,9 +117,7 @@ func (a *AdminAPI) handleRuntimeStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.server.cfgMu.RLock()
-	cfg := a.server.cfg
-	a.server.cfgMu.RUnlock()
+	cfg := snapshot.Config
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"revision_id":     snapshot.RevisionID,
@@ -142,89 +144,134 @@ func (a *AdminAPI) handleRuntimeApply(w http.ResponseWriter, r *http.Request) {
 
 	body, err := a.readAdminBody(r)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "read_error", err.Error())
+		writeError(w, 400, "read_error", err.Error())
 		return
 	}
+	if err = checkJSONObject(body); err != nil {
+		writeError(w, 400, "invalid_json", err.Error())
+		return
+	}
+	var raw map[string]json.RawMessage
+	if err = json.Unmarshal(body, &raw); err != nil {
+		writeError(w, 400, "invalid_json", err.Error())
+		return
+	}
+	manifest := body
+	expected := ""
+	if wrapped, ok := raw["manifest"]; ok {
+		for key := range raw {
+			if key != "manifest" && key != "expected_active_revision" {
+				writeError(w, 400, "invalid_request", "unsupported apply field: "+key)
+				return
+			}
+		}
+		manifest = wrapped
+		if value, ok := raw["expected_active_revision"]; ok {
+			if err = json.Unmarshal(value, &expected); err != nil {
+				writeError(w, 400, "invalid_request", "expected_active_revision must be a string")
+				return
+			}
+		}
+	} else if _, ok := raw["path"]; ok {
+		writeError(w, 400, "invalid_request", "path field is not allowed; send inline manifest")
+		return
+	}
+	manifest, err = a.runtimeManifestBytes(manifest)
+	if err != nil {
+		writeError(w, 400, "invalid_manifest", err.Error())
+		return
+	}
+	snapshot, unchanged, err := a.server.applyManifestExpected(manifest, "inline", expected)
+	if err != nil {
+		status := 400
+		code := "apply_failed"
+		if errors.Is(err, ErrRevisionConflict) {
+			status = 409
+			code = "revision_conflict"
+		}
+		writeError(w, status, code, err.Error())
+		return
+	}
+	status := "applied"
+	if unchanged {
+		status = "unchanged"
+	}
+	writeJSON(w, 200, map[string]any{"status": status, "revision_id": snapshot.RevisionID, "revision_digest": snapshot.RevisionDigest})
+}
 
+// Runtime manifests cannot replace process bootstrap fields. Merge the actual
+// startup values before the common compiler, rather than letting defaults reset them.
+func (a *AdminAPI) runtimeManifestBytes(data []byte) ([]byte, error) {
+	if err := checkJSONObject(data); err != nil {
+		return nil, err
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, err
+	}
+	for _, key := range []string{"admin", "server"} {
+		if _, ok := raw[key]; ok {
+			return nil, fmt.Errorf("manifest must not contain bootstrap-owned fields (%s)", key)
+		}
+	}
+	cfg := a.server.runtime().Config
+	raw["admin"], _ = json.Marshal(cfg.Admin)
+	raw["server"], _ = json.Marshal(cfg.Server)
+	return json.Marshal(raw)
+}
+
+func (a *AdminAPI) handleRuntimeRollback(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, 405, "method_not_allowed", "use POST")
+		return
+	}
+	data, err := a.readAdminBody(r)
+	if err != nil {
+		writeError(w, 400, "read_error", err.Error())
+		return
+	}
 	var req struct {
-		Manifest               json.RawMessage `json:"manifest"`
-		ExpectedActiveRevision string          `json:"expected_active_revision"`
-		// Reject path field and bootstrap fields.
-		Path  string          `json:"path"`
-		Admin json.RawMessage `json:"admin"`
+		Expected string `json:"expected_active_revision"`
 	}
-
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
-		return
-	}
-
-	// Reject path field (server-side file read removed).
-	if req.Path != "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "path field is not allowed; send inline manifest")
-		return
-	}
-
-	// Reject bootstrap-owned fields BEFORE compile.
-	if len(req.Admin) > 0 && string(req.Admin) != "null" {
-		writeError(w, http.StatusBadRequest, "invalid_manifest", "manifest must not contain bootstrap-owned fields (admin)")
-		return
-	}
-
-	manifestBytes := req.Manifest
-	if manifestBytes == nil {
-		// Try treating the entire body as the manifest.
-		manifestBytes = body
-	}
-
-	// Check the manifest itself for bootstrap fields.
-	var rawManifest map[string]json.RawMessage
-	if err := json.Unmarshal(manifestBytes, &rawManifest); err == nil {
-		if _, hasAdmin := rawManifest["admin"]; hasAdmin {
-			writeError(w, http.StatusBadRequest, "invalid_manifest", "manifest must not contain bootstrap-owned fields (admin)")
+	if len(bytes.TrimSpace(data)) > 0 {
+		if err := decodeAdminJSON(data, &req); err != nil {
+			writeError(w, 400, "invalid_json", err.Error())
 			return
 		}
 	}
-
-	if err := a.server.ApplyManifest(manifestBytes, "inline"); err != nil {
-		writeError(w, http.StatusBadRequest, "apply_failed", err.Error())
+	snap, err := a.server.rollbackExpected(req.Expected)
+	if err != nil {
+		status := 400
+		code := "rollback_failed"
+		if errors.Is(err, ErrNoPreviousRevision) {
+			status = 409
+			code = "no_previous_revision"
+		}
+		if errors.Is(err, ErrRevisionConflict) {
+			status = 409
+			code = "revision_conflict"
+		}
+		writeError(w, status, code, err.Error())
 		return
 	}
-
-	snapshot := a.server.CurrentRevision()
-	if snapshot == nil {
-		writeError(w, http.StatusInternalServerError, "no_revision", "no active revision after apply")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":          "applied",
-		"revision_id":     snapshot.RevisionID,
-		"revision_digest": snapshot.RevisionDigest,
-	})
+	writeJSON(w, 200, map[string]any{"status": "rolled_back", "revision_id": snap.RevisionID, "revision_digest": snap.RevisionDigest})
 }
 
-// handleRuntimeRollback rolls back to the previous revision.
-func (a *AdminAPI) handleRuntimeRollback(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "use POST")
-		return
+func decodeAdminJSON(data []byte, v any) error {
+	if err := checkJSONObject(data); err != nil {
+		return err
 	}
-
-	if err := a.server.RollbackToLastKnownGood(); err != nil {
-		writeError(w, http.StatusBadRequest, "rollback_failed", err.Error())
-		return
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields()
+	d.UseNumber()
+	if err := d.Decode(v); err != nil {
+		return err
 	}
-
-	snapshot := a.server.CurrentRevision()
-	if snapshot == nil {
-		writeError(w, http.StatusInternalServerError, "no_revision", "no active revision after rollback")
-		return
+	var extra any
+	if err := d.Decode(&extra); err != io.EOF {
+		return fmt.Errorf("expected one JSON object")
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":          "rolled_back",
-		"revision_id":     snapshot.RevisionID,
-		"revision_digest": snapshot.RevisionDigest,
-	})
+	return nil
 }
 
 // handleRuntimeExport exports the current config with secrets redacted.
@@ -241,9 +288,7 @@ func (a *AdminAPI) handleRuntimeExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.server.cfgMu.RLock()
-	cfg := a.server.cfg
-	a.server.cfgMu.RUnlock()
+	cfg := snapshot.Config
 
 	// Build redacted export: strip credential values and API keys.
 	export := redactedConfigExport(cfg)
@@ -258,53 +303,37 @@ func (a *AdminAPI) handleRuntimeExport(w http.ResponseWriter, r *http.Request) {
 // redactedConfigExport creates a safe copy of the config for export.
 // All credential values and API keys are replaced with redaction markers.
 func redactedConfigExport(cfg Config) map[string]any {
-	// Copy accounts with redacted credentials.
-	accounts := make(map[string]any)
-	for id, acc := range cfg.Accounts {
-		cred := map[string]any{}
-		if acc.Credential.Env != "" {
-			cred["env"] = acc.Credential.Env
-		}
-		if acc.Credential.Value != "" {
+	b, _ := json.Marshal(cfg)
+	var out map[string]any
+	_ = json.Unmarshal(b, &out)
+	if len(cfg.Auth.APIKeys) > 0 {
+		out["auth"].(map[string]any)["api_keys"] = []string{"**REDACTED**"}
+	}
+	for id, a := range cfg.Accounts {
+		m := out["accounts"].(map[string]any)[id].(map[string]any)
+		cred := m["credential_ref"].(map[string]any)
+		if a.Credential.Value != "" {
 			cred["value"] = "**REDACTED**"
 		}
-		if acc.Credential.File != "" {
-			cred["file"] = "**UNSUPPORTED**"
+		headers := make(map[string]string, len(a.Headers))
+		for h, v := range a.Headers {
+			if sensitiveHeader(h) {
+				v = "**REDACTED**"
+			}
+			headers[h] = v
 		}
-		accounts[id] = map[string]any{
-			"provider":       acc.Provider,
-			"base_url":       acc.BaseURL,
-			"credential_ref": cred,
-			"priority":       acc.Priority,
-			"weight":         acc.Weight,
-			"max_inflight":   acc.MaxInflight,
-			"enabled":        acc.Enabled,
+		m["headers"] = headers
+		if u, err := url.Parse(a.BaseURL); err == nil {
+			if u.User != nil {
+				u.User = url.User("REDACTED")
+			}
+			if u.RawQuery != "" {
+				u.RawQuery = "REDACTED"
+			}
+			m["base_url"] = u.String()
 		}
 	}
-
-	// Redact auth API keys.
-	auth := map[string]any{
-		"api_keys_env": cfg.Auth.APIKeysEnv,
-		"api_keys":     []string{},
-	}
-	if len(cfg.Auth.APIKeys) > 0 {
-		auth["api_keys"] = []string{"**REDACTED**"}
-	}
-
-	return map[string]any{
-		"server":            cfg.Server,
-		"admin":             map[string]any{"enabled": cfg.Admin.Enabled, "listen": cfg.Admin.Listen, "api_keys_env": cfg.Admin.APIKeysEnv},
-		"auth":              auth,
-		"request_overrides": cfg.RequestOverrides,
-		"routing":           cfg.Routing,
-		"prefix_cache":      cfg.PrefixCache,
-		"providers":         cfg.Providers,
-		"accounts":          accounts,
-		"models":            cfg.Models,
-		"targets":           cfg.Targets,
-		"pools":             cfg.Pools,
-		"routes":            cfg.Routes,
-	}
+	return out
 }
 
 // handleValidate validates a config without applying it.
@@ -354,7 +383,12 @@ func (a *AdminAPI) handlePlan(w http.ResponseWriter, r *http.Request) {
 		Kind  string         `json:"kind"`
 	}
 
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	data, err := a.readAdminBody(r)
+	if err != nil {
+		writeError(w, 400, "read_error", err.Error())
+		return
+	}
+	if err := decodeAdminJSON(data, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
@@ -365,35 +399,16 @@ func (a *AdminAPI) handlePlan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	kind := APIChat
+	if req.Kind != "" && req.Kind != "chat" && req.Kind != "responses" {
+		writeError(w, 400, "invalid_kind", "kind must be chat or responses")
+		return
+	}
 	if req.Kind == "responses" {
 		kind = APIResponses
 	}
 
-	a.server.cfgMu.RLock()
-	route, routeName, ok := a.server.resolveRouteByModelID(req.Model)
-	a.server.cfgMu.RUnlock()
-
-	if !ok {
-		writeError(w, http.StatusNotFound, "route_not_found", fmt.Sprintf("no route for model %q", req.Model))
-		return
-	}
-
-	body := req.Body
-	if body == nil {
-		body = map[string]any{"model": req.Model}
-	}
-
-	planReq := PlanRequest{
-		RequestID: randomID("req_"),
-		ModelID:   req.Model,
-		Body:      body,
-		APIKind:   kind,
-		Mode:      ModePlan,
-	}
-
-	a.server.cfgMu.RLock()
-	result := a.server.planner.Plan(planReq, route, "")
-	a.server.cfgMu.RUnlock()
+	view := a.server.requestView()
+	result, routeName := StaticPlan(view.cfg, PlanRequest{RequestID: randomID("req_"), ModelID: req.Model, Body: req.Body, APIKind: kind, Mode: ModePlan})
 
 	if result.Err != nil {
 		writeError(w, http.StatusBadRequest, "plan_failed", result.Err.Error())
@@ -428,11 +443,10 @@ func (a *AdminAPI) handleProviders(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.server.cfgMu.RLock()
-	defer a.server.cfgMu.RUnlock()
+	cfg := a.server.runtime().Config
 
 	providers := make([]map[string]any, 0)
-	for id, p := range a.server.cfg.Providers {
+	for id, p := range cfg.Providers {
 		providers = append(providers, map[string]any{
 			"id":        id,
 			"kind":      p.Kind,
@@ -451,11 +465,10 @@ func (a *AdminAPI) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.server.cfgMu.RLock()
-	defer a.server.cfgMu.RUnlock()
+	cfg := a.server.runtime().Config
 
 	accounts := make([]map[string]any, 0)
-	for id, acc := range a.server.cfg.Accounts {
+	for id, acc := range cfg.Accounts {
 		accounts = append(accounts, map[string]any{
 			"id":             id,
 			"provider":       acc.Provider,
@@ -478,11 +491,10 @@ func (a *AdminAPI) handleModelsList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.server.cfgMu.RLock()
-	defer a.server.cfgMu.RUnlock()
+	cfg := a.server.runtime().Config
 
 	models := make([]map[string]any, 0)
-	for id, m := range a.server.cfg.Models {
+	for id, m := range cfg.Models {
 		models = append(models, map[string]any{
 			"id":                id,
 			"family":            m.Family,
@@ -505,11 +517,10 @@ func (a *AdminAPI) handleTargets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.server.cfgMu.RLock()
-	defer a.server.cfgMu.RUnlock()
+	cfg := a.server.runtime().Config
 
 	targets := make([]map[string]any, 0)
-	for id, t := range a.server.cfg.Targets {
+	for id, t := range cfg.Targets {
 		targets = append(targets, map[string]any{
 			"id":             id,
 			"model":          t.Model,
@@ -531,11 +542,10 @@ func (a *AdminAPI) handlePools(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.server.cfgMu.RLock()
-	defer a.server.cfgMu.RUnlock()
+	cfg := a.server.runtime().Config
 
 	pools := make([]map[string]any, 0)
-	for id, p := range a.server.cfg.Pools {
+	for id, p := range cfg.Pools {
 		pools = append(pools, map[string]any{
 			"id":             id,
 			"kind":           p.Kind,
@@ -555,11 +565,10 @@ func (a *AdminAPI) handleRoutes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.server.cfgMu.RLock()
-	defer a.server.cfgMu.RUnlock()
+	cfg := a.server.runtime().Config
 
 	routes := make([]map[string]any, 0)
-	for id, route := range a.server.cfg.Routes {
+	for id, route := range cfg.Routes {
 		routes = append(routes, map[string]any{
 			"id":         id,
 			"type":       route.Type,
@@ -580,7 +589,7 @@ func (a *AdminAPI) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	healthSnapshot := a.server.deployment.HealthSnapshot()
+	healthSnapshot := a.server.runtime().Deployment.HealthSnapshot()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":   "healthy",
@@ -596,7 +605,7 @@ func (a *AdminAPI) handleSchedulerStats(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	writeJSON(w, http.StatusOK, a.server.scheduler.Stats())
+	writeJSON(w, http.StatusOK, a.server.runtime().Scheduler.Stats())
 }
 
 // handleAdmissionStats returns admission statistics.
@@ -606,5 +615,17 @@ func (a *AdminAPI) handleAdmissionStats(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	writeJSON(w, http.StatusOK, a.server.admission.Stats())
+	writeJSON(w, http.StatusOK, a.server.runtime().Admission.Stats())
+}
+
+func keyMatches(token string, keys map[string]struct{}) bool {
+	if token == "" {
+		return false
+	}
+	for key := range keys {
+		if subtle.ConstantTimeCompare([]byte(token), []byte(key)) == 1 {
+			return true
+		}
+	}
+	return false
 }

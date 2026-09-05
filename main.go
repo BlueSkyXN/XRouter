@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -98,70 +99,76 @@ func runServeWithConfig(configPath string) {
 
 	warnIfUnauthenticatedProviderCredentials(cfg, configuredAPIKeys(cfg.Auth))
 
-	srv := NewServer(cfg)
-
-	// Public data-plane server.
-	handler := srv.routes()
-	httpServer := &http.Server{
-		Addr:              cfg.Server.Listen,
-		Handler:           handler,
-		ReadHeaderTimeout: time.Duration(cfg.Server.ReadHeaderTimeoutMS) * time.Millisecond,
-		IdleTimeout:       90 * time.Second,
+	srv, err := NewServerChecked(cfg)
+	if err != nil {
+		log.Fatalf("initialize server: %v", err)
 	}
 
-	log.Printf("xrouter listening on %s", cfg.Server.Listen)
-
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- httpServer.ListenAndServe()
-	}()
-
-	// FIX FIND-003: Independent admin listener (disabled by default).
+	// Bind both listeners before serving either, so a failed admin bind is not
+	// reported as a usable partially started instance.
+	publicListener, err := net.Listen("tcp", cfg.Server.Listen)
+	if err != nil {
+		log.Fatalf("bind public listener: %v", err)
+	}
+	defer publicListener.Close()
+	httpServer := &http.Server{Addr: cfg.Server.Listen, Handler: srv.routes(),
+		ReadHeaderTimeout: time.Duration(cfg.Server.ReadHeaderTimeoutMS) * time.Millisecond, IdleTimeout: 90 * time.Second}
 	var adminServer *http.Server
+	var adminListener net.Listener
 	if cfg.Admin.Enabled {
-		adminListen := cfg.Admin.Listen
-		if adminListen == "" {
-			adminListen = "127.0.0.1:8081"
+		if len(configuredAdminKeys(cfg.Admin)) == 0 {
+			log.Fatal("admin.enabled=true but no admin keys configured")
 		}
-		adminKeys := configuredAdminKeys(cfg.Admin)
-		if len(adminKeys) == 0 {
-			log.Fatalf("admin.enabled=true but no admin keys configured (admin.api_keys_env)")
+		address := cfg.Admin.Listen
+		if address == "" {
+			address = "127.0.0.1:8081"
 		}
-		adminServer = &http.Server{
-			Addr:              adminListen,
-			Handler:           srv.adminRoutes(),
-			ReadHeaderTimeout: 10 * time.Second,
-			IdleTimeout:       90 * time.Second,
+		adminListener, err = net.Listen("tcp", address)
+		if err != nil {
+			log.Fatalf("bind admin listener: %v", err)
 		}
-		log.Printf("xrouter admin listening on %s", adminListen)
-		go func() {
-			if err := adminServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				log.Printf("admin server error: %v", err)
-			}
-		}()
+		defer adminListener.Close()
+		adminServer = &http.Server{Addr: address, Handler: srv.adminRoutes(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second}
 	}
-
+	errCh := make(chan error, 2)
+	go func() { errCh <- httpServer.Serve(publicListener) }()
+	log.Printf("xrouter listening on %s", publicListener.Addr())
+	if adminServer != nil {
+		go func() { errCh <- adminServer.Serve(adminListener) }()
+		log.Printf("xrouter admin listening on %s", adminListener.Addr())
+	}
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
-
+	defer signal.Stop(stop)
+	var serveErr error
 	select {
-	case err := <-errCh:
-		if err != nil && err != http.ErrServerClosed {
-			log.Fatal(err)
-		}
+	case serveErr = <-errCh:
 	case sig := <-stop:
 		log.Printf("xrouter shutting down after %s", sig)
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := httpServer.Shutdown(ctx); err != nil {
-			log.Fatal(err)
-		}
-		if adminServer != nil {
-			if err := adminServer.Shutdown(ctx); err != nil {
-				log.Printf("admin shutdown error: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	// Shutdown concurrently; a public streaming client must not prevent admin shutdown.
+	done := make(chan error, 2)
+	go func() { done <- httpServer.Shutdown(ctx) }()
+	count := 1
+	if adminServer != nil {
+		count++
+		go func() { done <- adminServer.Shutdown(ctx) }()
+	}
+	for i := 0; i < count; i++ {
+		if err := <-done; err != nil {
+			log.Printf("shutdown: %v", err)
+			_ = httpServer.Close()
+			if adminServer != nil {
+				_ = adminServer.Close()
 			}
 		}
 	}
+	if serveErr != nil && serveErr != http.ErrServerClosed {
+		log.Fatalf("serve: %v", serveErr)
+	}
+
 }
 
 // runValidate 验证配置文件
@@ -178,7 +185,7 @@ func runValidate(args []string) {
 		path = getenvDefault("XROUTER_CONFIG", "config.example.json")
 	}
 
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		fmt.Printf("ERROR: cannot read config file: %v\n", err)
 		os.Exit(1)
@@ -239,24 +246,7 @@ func runPlan(args []string) {
 		os.Exit(1)
 	}
 
-	// Use the unified deterministic resolver (FIX FIND-009).
-	route, routeName, ok := ResolveRouteFromConfig(cfg.Routes, *model)
-	if !ok {
-		fmt.Printf("ERROR: no route found for model %q\n", *model)
-		os.Exit(1)
-	}
-
-	// 使用 PurePlanner 生成计划
-	planner := NewPurePlanner(&cfg.Runtime, cfg.Routes)
-	planReq := PlanRequest{
-		RequestID: randomID("req_"),
-		ModelID:   *model,
-		Body:      map[string]any{"model": *model},
-		APIKind:   APIChat,
-		Mode:      ModePlan,
-	}
-
-	result := planner.Plan(planReq, route, "")
+	result, routeName := StaticPlan(cfg, PlanRequest{RequestID: randomID("req_"), ModelID: *model, Body: map[string]any{"model": *model}, APIKind: APIChat, Mode: ModePlan})
 
 	if result.Err != nil {
 		fmt.Printf("ERROR: plan failed: %v\n", result.Err)
@@ -325,9 +315,9 @@ func runDoctor(args []string) {
 	fmt.Printf("\n3. Credentials:\n")
 	accounts := unauthenticatedProviderCredentialNames(cfg)
 	if len(accounts) > 0 {
-		fmt.Printf("   WARNING: credentials loaded for: %s\n", strings.Join(accounts, ", "))
+		fmt.Printf("   INFO: credentials loaded for: %s\n", strings.Join(accounts, ", "))
 	} else {
-		fmt.Println("   OK: no credentials loaded (or all missing)")
+		fmt.Println("   WARNING: no upstream credentials loaded; configure account credential environment variables before real requests")
 	}
 
 	// 检查 API keys
@@ -379,97 +369,14 @@ func runRuntime(args []string) {
 	}
 }
 
-// runRuntimeStatus 显示运行时状态
-func runRuntimeStatus(args []string) {
-	fs := flag.NewFlagSet("runtime status", flag.ExitOnError)
-	configPath := fs.String("config", getenvDefault("XROUTER_CONFIG", "config.example.json"), "path to XRouter JSON config")
-	fs.Parse(args)
-
-	cfg, err := LoadConfig(*configPath)
-	if err != nil {
-		fmt.Printf("ERROR: load config: %v\n", err)
+func runRuntimeStatus(args []string)   { runRuntimeCommand("status", args) }
+func runRuntimeApply(args []string)    { runRuntimeCommand("apply", args) }
+func runRuntimeRollback(args []string) { runRuntimeCommand("rollback", args) }
+func runRuntimeExport(args []string)   { runRuntimeCommand("export", args) }
+func runRuntimeCommand(command string, args []string) {
+	if err := executeRuntimeCommand(command, args, os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, "ERROR:", err)
 		os.Exit(1)
-	}
-
-	fmt.Println("Runtime Status")
-	fmt.Println("==============")
-	fmt.Printf("Config: %s\n", *configPath)
-	fmt.Printf("Providers: %d\n", len(cfg.Providers))
-	fmt.Printf("Accounts:  %d\n", len(cfg.Accounts))
-	fmt.Printf("Models:    %d\n", len(cfg.Models))
-	fmt.Printf("Targets:   %d\n", len(cfg.Targets))
-	fmt.Printf("Routes:    %d\n", len(cfg.Routes))
-}
-
-// runRuntimeApply 应用新配置
-func runRuntimeApply(args []string) {
-	fs := flag.NewFlagSet("runtime apply", flag.ExitOnError)
-	configPath := fs.String("config", "", "path to new config to apply")
-	fs.Parse(args)
-
-	path := *configPath
-	if path == "" && fs.NArg() > 0 {
-		path = fs.Arg(0)
-	}
-
-	if path == "" {
-		fmt.Println("ERROR: config path is required")
-		os.Exit(1)
-	}
-
-	// 验证新配置
-	data, err := os.ReadFile(path)
-	if err != nil {
-		fmt.Printf("ERROR: cannot read config: %v\n", err)
-		os.Exit(1)
-	}
-
-	compiler := NewManifestCompiler()
-	result := compiler.Compile(data, path)
-
-	if result.Err != nil {
-		fmt.Printf("ERROR: invalid config: %v\n", result.Err)
-		os.Exit(1)
-	}
-
-	fmt.Printf("Config validated: %s\n", result.Snapshot.RevisionID)
-	fmt.Println("Note: Runtime apply requires a running server with Admin API enabled")
-	fmt.Println("Use: curl -X POST http://localhost:8080/admin/v1/runtime/apply -d '{\"path\":\"" + path + "\"}'")
-}
-
-// runRuntimeRollback 回滚配置
-func runRuntimeRollback(args []string) {
-	fmt.Println("Note: Runtime rollback requires a running server with Admin API enabled")
-	fmt.Println("Use: curl -X POST http://localhost:8080/admin/v1/runtime/rollback")
-}
-
-// runRuntimeExport 导出配置
-func runRuntimeExport(args []string) {
-	fs := flag.NewFlagSet("runtime export", flag.ExitOnError)
-	configPath := fs.String("config", getenvDefault("XROUTER_CONFIG", "config.example.json"), "path to XRouter JSON config")
-	output := fs.String("output", "", "output file path (default: stdout)")
-	fs.Parse(args)
-
-	cfg, err := LoadConfig(*configPath)
-	if err != nil {
-		fmt.Printf("ERROR: load config: %v\n", err)
-		os.Exit(1)
-	}
-
-	data, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		fmt.Printf("ERROR: marshal config: %v\n", err)
-		os.Exit(1)
-	}
-
-	if *output != "" {
-		if err := os.WriteFile(*output, data, 0644); err != nil {
-			fmt.Printf("ERROR: write output: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Printf("Config exported to: %s\n", *output)
-	} else {
-		fmt.Println(string(data))
 	}
 }
 
@@ -503,7 +410,9 @@ Legacy usage (backward compatible):
 
 Environment variables:
   XROUTER_CONFIG    Default config file path
-  XROUTER_API_KEYS  Comma-separated API keys for authentication`)
+  XROUTER_API_KEYS  Comma-separated data-plane API keys
+  XROUTER_ADMIN_URL Admin API origin (default http://127.0.0.1:8081)
+  XROUTER_ADMIN_KEY Admin API client token (never passed on command line)`)
 }
 
 func getenvDefault(k, d string) string {

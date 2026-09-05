@@ -718,7 +718,10 @@ func (c Config) Resolve() RuntimeCatalog {
 			if ei.Priority != ej.Priority {
 				return ei.Priority > ej.Priority
 			}
-			return ei.Weight > ej.Weight
+			if ei.Weight != ej.Weight {
+				return ei.Weight > ej.Weight
+			}
+			return accounts[i] < accounts[j]
 		})
 	}
 

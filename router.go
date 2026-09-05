@@ -12,16 +12,31 @@ import (
 // statusRecorder captures the HTTP status code written by a handler.
 type statusRecorder struct {
 	http.ResponseWriter
-	status int
+	status      int
+	wroteHeader bool
 }
 
 func (r *statusRecorder) WriteHeader(code int) {
+	if r.wroteHeader {
+		return
+	}
+	r.wroteHeader = true
 	r.status = code
 	r.ResponseWriter.WriteHeader(code)
 }
 
+func (r *statusRecorder) Write(p []byte) (int, error) {
+	if !r.wroteHeader {
+		r.WriteHeader(http.StatusOK)
+	}
+	return r.ResponseWriter.Write(p)
+}
+
 // Flush forwards http.Flusher to the underlying ResponseWriter for SSE streaming.
 func (r *statusRecorder) Flush() {
+	if !r.wroteHeader {
+		r.WriteHeader(http.StatusOK)
+	}
 	if f, ok := r.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
@@ -49,6 +64,18 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Admission and a private scheduling ID cover judge, answer, retry and listeners.
+	if _, err := s.admission.Acquire(r.Context(), requestID, "", model); err != nil {
+		writeError(rec, 429, "admission_rejected", err.Error())
+		return
+	}
+	defer s.admission.Release("", model)
+	scheduleKey := randomID("sched_")
+	s.scheduler.AcquireRequest(scheduleKey, 32)
+	defer s.scheduler.ReleaseRequest(scheduleKey)
+	r = r.WithContext(context.WithValue(r.Context(), scheduleCtxKey{}, scheduleKey))
+	rec.Header().Set("x-request-id", requestID)
+
 	// Phase 2: 发出 RequestEvent.started
 	s.emitEvent(NewRequestEvent(requestID, "started", "", model))
 
@@ -57,6 +84,11 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		completed := NewRequestEvent(requestID, "completed", "", model)
 		completed.RequestTotalMS = time.Since(startTime).Milliseconds()
 		completed.FinalStatus = rec.status
+		completed.FinalTarget = rec.Header().Get("x-xrouter-target")
+		completed.RouteID = rec.Header().Get("x-xrouter-route")
+		if rec.status >= 400 {
+			completed.Phase = "failed"
+		}
 		s.emitEvent(completed)
 	}()
 
@@ -70,6 +102,15 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	decision.RequestID = requestID
+	rec.Header().Set("x-xrouter-route", decision.RouteName)
+	event := NewDecisionEvent(requestID, decision.RouteName, model)
+	event.CandidatesOut = append([]string(nil), decision.TargetNames...)
+	if len(decision.TargetNames) > 0 {
+		event.SelectedTarget = decision.TargetNames[0]
+	}
+	event.Complexity = decision.Complexity
+	event.JudgeEnabled = decision.Route.Judge.Enabled
+	s.emitEvent(event)
 
 	if decision.Controls.DryRun {
 		s.writeDryRun(rec, decision)
@@ -108,6 +149,18 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Admission and a private scheduling ID cover judge, answer, retry and listeners.
+	if _, err := s.admission.Acquire(r.Context(), requestID, "", model); err != nil {
+		writeError(rec, 429, "admission_rejected", err.Error())
+		return
+	}
+	defer s.admission.Release("", model)
+	scheduleKey := randomID("sched_")
+	s.scheduler.AcquireRequest(scheduleKey, 32)
+	defer s.scheduler.ReleaseRequest(scheduleKey)
+	r = r.WithContext(context.WithValue(r.Context(), scheduleCtxKey{}, scheduleKey))
+	rec.Header().Set("x-request-id", requestID)
+
 	// Phase 2: 发出 RequestEvent.started
 	s.emitEvent(NewRequestEvent(requestID, "started", "", model))
 
@@ -116,6 +169,11 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		completed := NewRequestEvent(requestID, "completed", "", model)
 		completed.RequestTotalMS = time.Since(startTime).Milliseconds()
 		completed.FinalStatus = rec.status
+		completed.FinalTarget = rec.Header().Get("x-xrouter-target")
+		completed.RouteID = rec.Header().Get("x-xrouter-route")
+		if rec.status >= 400 {
+			completed.Phase = "failed"
+		}
 		s.emitEvent(completed)
 	}()
 
@@ -129,6 +187,15 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	decision.RequestID = requestID
+	rec.Header().Set("x-xrouter-route", decision.RouteName)
+	event := NewDecisionEvent(requestID, decision.RouteName, model)
+	event.CandidatesOut = append([]string(nil), decision.TargetNames...)
+	if len(decision.TargetNames) > 0 {
+		event.SelectedTarget = decision.TargetNames[0]
+	}
+	event.Complexity = decision.Complexity
+	event.JudgeEnabled = decision.Route.Judge.Enabled
+	s.emitEvent(event)
 
 	if decision.Controls.DryRun {
 		s.writeDryRun(rec, decision)
@@ -150,6 +217,9 @@ func (s *Server) resolve(model string, body map[string]any, kind APIKind, r *htt
 	if err != nil {
 		return RouteDecision{}, err
 	}
+	return s.resolveWithControls(model, body, kind, r, controls)
+}
+func (s *Server) resolveWithControls(model string, body map[string]any, kind APIKind, r *http.Request, controls XRouterControls) (RouteDecision, error) {
 	lookup := model
 	if controls.Route != "" {
 		lookup = controls.Route
@@ -185,6 +255,10 @@ func (s *Server) resolve(model string, body map[string]any, kind APIKind, r *htt
 			Controls:    controls,
 			Complexity:  complexity,
 		}, nil
+	}
+
+	if _, configured := s.cfg.Targets[lookup]; configured {
+		return RouteDecision{}, fmt.Errorf("target %q is disabled or unavailable", lookup)
 	}
 
 	if s.cfg.Routing.DefaultRoute != "" {
@@ -465,70 +539,7 @@ func (s *Server) handleDirectLike(w http.ResponseWriter, r *http.Request, body m
 		return
 	}
 
-	// FIX FIND-005: wire through Planner + Executor for non-streaming direct/auto.
-	if s.executor != nil && (decision.Route.Type == "direct" || decision.Route.Type == "auto") {
-		s.executeDirectOrAuto(w, r, body, decision, kind, sid)
-		return
-	}
-
-	// Legacy fallback for other route types.
-	result := s.callWithFallback(r.Context(), body, decision, kind, r)
-	if result.Err != nil && result.Status == 0 {
-		writeError(w, http.StatusBadGateway, "upstream_error", result.Err.Error())
-		return
-	}
-	if result.Status >= 200 && result.Status < 300 {
-		s.launchShadowCalls(r, body, decision, kind, result.TargetName)
-		result = s.runSerialListeners(r.Context(), r, body, decision, kind, result)
-		if sid != "" && strings.HasPrefix(decision.Route.Type, "auto") {
-			s.sticky.Set(sid, result.TargetName, time.Duration(decision.Route.StickyTTLSeconds)*time.Second)
-		}
-	}
-	s.writeUpstreamResult(w, decision, result)
-}
-
-// executeDirectOrAuto routes direct/auto requests through Planner + Executor.
-func (s *Server) executeDirectOrAuto(w http.ResponseWriter, r *http.Request, body map[string]any, decision RouteDecision, kind APIKind, sid string) {
-	// Generate plan from route decision.
-	route := decision.Route
-	planReq := PlanRequest{
-		RequestID: decision.RequestID,
-		ModelID:   decision.PublicModel,
-		Body:      body,
-		APIKind:   kind,
-		Mode:      ModeExecute,
-	}
-
-	planResult := s.planner.Plan(planReq, route, decision.RouteName)
-	if planResult.Err != nil {
-		// Fall back to legacy path if planning fails.
-		result := s.callWithFallback(r.Context(), body, decision, kind, r)
-		if result.Err != nil && result.Status == 0 {
-			writeError(w, http.StatusBadGateway, "upstream_error", result.Err.Error())
-			return
-		}
-		s.writeUpstreamResult(w, decision, result)
-		return
-	}
-
-	// Execute through the PlanExecutor (which uses Scheduler Lease).
-	execResult := s.executor.Execute(r.Context(), planResult.Plan, body, kind, r, ExecModeNormal)
-
-	if execResult.FinalResult != nil {
-		result := *execResult.FinalResult
-		if result.Status >= 200 && result.Status < 300 {
-			s.launchShadowCalls(r, body, decision, kind, result.TargetName)
-			result = s.runSerialListeners(r.Context(), r, body, decision, kind, result)
-			if sid != "" && strings.HasPrefix(decision.Route.Type, "auto") {
-				s.sticky.Set(sid, result.TargetName, time.Duration(decision.Route.StickyTTLSeconds)*time.Second)
-			}
-			s.updatePrefixCache(body, decision, kind, result)
-		}
-		s.writeUpstreamResult(w, decision, result)
-		return
-	}
-
-	// Executor produced no result — fall back to legacy path.
+	// Execute the already-resolved order without a second routing decision.
 	result := s.callWithFallback(r.Context(), body, decision, kind, r)
 	if result.Err != nil && result.Status == 0 {
 		writeError(w, http.StatusBadGateway, "upstream_error", result.Err.Error())
@@ -580,26 +591,27 @@ func (s *Server) handleStreamWithFallback(w http.ResponseWriter, r *http.Request
 	writeError(w, http.StatusBadGateway, "upstream_error", "all upstreams failed")
 }
 
-func (s *Server) callWithFallback(ctx context.Context, body map[string]any, decision RouteDecision, kind APIKind, incoming *http.Request) UpstreamResult {
-	var last UpstreamResult
-	for _, targetName := range decision.TargetNames {
-		res := s.callTargetWithLease(ctx, targetName, kind, body, incoming, WorkClassEssential)
-		s.metrics.Record(decision.RouteName, targetName, res.Status, res.Duration)
-		last = res
-		if res.Err == nil && res.Status >= 200 && res.Status < 300 {
-			s.updatePrefixCache(body, decision, kind, res)
-			return res
-		}
-		if res.Status > 0 && !retryableStatus(res.Status) {
-			return res
-		}
+func (s *Server) callWithFallback(ctx context.Context, body map[string]any, d RouteDecision, kind APIKind, incoming *http.Request) UpstreamResult {
+	plan := s.planner.CompileResolvedPlan(d)
+	s.emitEvent(s.planner.buildPlanEvent(PlanRequest{RequestID: requestIDFromContext(incoming)}, plan))
+	result := s.executor.Execute(ctx, plan, body, kind, incoming, ExecModeNormal)
+	if result.FinalResult == nil {
+		return UpstreamResult{Err: result.Err}
 	}
-	return last
+	res := *result.FinalResult
+	if res.Err == nil && res.Status >= 200 && res.Status < 300 {
+		s.updatePrefixCache(body, d, kind, res)
+	}
+	return res
 }
 
 func (s *Server) writeUpstreamResult(w http.ResponseWriter, decision RouteDecision, result UpstreamResult) {
+	if result.Status < 100 || result.Status > 599 {
+		writeError(w, 502, "upstream_error", "no valid upstream response")
+		return
+	}
 	for k, v := range result.Headers {
-		if isHopByHopHeader(k) {
+		if isHopByHopHeader(k) || strings.EqualFold(k, "Content-Length") {
 			continue
 		}
 		w.Header().Set(k, v)
@@ -612,7 +624,6 @@ func (s *Server) writeUpstreamResult(w http.ResponseWriter, decision RouteDecisi
 	w.Header().Set("x-xrouter-upstream-model", result.Target.Model)
 	w.Header().Set("x-xrouter-execution-type", decision.Route.Type)
 	w.Header().Set("x-xrouter-complexity", fmt.Sprintf("%.3f", decision.Complexity))
-	w.WriteHeader(result.Status)
 	body := result.Body
 	if decision.Controls.Explain && result.Status >= 200 && result.Status < 300 {
 		body = attachXRouterMetadata(body, map[string]any{
@@ -624,6 +635,8 @@ func (s *Server) writeUpstreamResult(w http.ResponseWriter, decision RouteDecisi
 			"targets":        decision.TargetNames,
 		})
 	}
+	w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+	w.WriteHeader(result.Status)
 	_, _ = w.Write(body)
 }
 

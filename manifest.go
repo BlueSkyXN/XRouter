@@ -1,11 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -60,6 +65,11 @@ func (mc *ManifestCompiler) Compile(data []byte, sourcePath string) CompileResul
 		return result
 	}
 
+	if err := cfg.validateRawValues(); err != nil {
+		result.Err = err
+		return result
+	}
+
 	// Step 2: Normalize (applyDefaults)
 	cfg.applyDefaults()
 
@@ -81,7 +91,8 @@ func (mc *ManifestCompiler) Compile(data []byte, sourcePath string) CompileResul
 	}
 
 	// Step 6: Compute Revision Digest
-	digest := computeRevisionDigest(data)
+	cfg.Runtime = catalog
+	digest := configRevisionDigest(cfg)
 
 	// Step 7: Create Immutable Snapshot
 	snapshot := &RuntimeSnapshot{
@@ -100,7 +111,7 @@ func (mc *ManifestCompiler) Compile(data []byte, sourcePath string) CompileResul
 
 // CompileFromFile 从文件编译 Manifest
 func (mc *ManifestCompiler) CompileFromFile(path string) CompileResult {
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		return CompileResult{Err: fmt.Errorf("read manifest: %w", err)}
 	}
@@ -129,6 +140,7 @@ func detectReferenceCycles(cfg Config) []string {
 		}
 	}
 
+	sort.Strings(problems)
 	return problems
 }
 
@@ -165,7 +177,9 @@ func hasRouteCycle(routeID, moaRoute string, routes map[string]RouteConfig, visi
 func computeRevisionDigest(data []byte) string {
 	// 解析并重新序列化以确保 canonical form
 	var raw map[string]any
-	if err := json.Unmarshal(data, &raw); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&raw); err != nil {
 		// 如果解析失败，直接对原始数据计算 hash
 		h := sha256.Sum256(data)
 		return fmt.Sprintf("%x", h)
@@ -217,241 +231,306 @@ func canonicalizeJSON(v any) string {
 	}
 }
 
-// ========== Atomic Snapshot Holder ==========
+// Snapshot files contain only restartable configuration, never resolved credentials.
+var ErrNoPreviousRevision = errors.New("no previous revision available")
+var revisionNamePattern = regexp.MustCompile(`^rev_[0-9a-f]{12,64}$`)
 
-// SnapshotHolder manages Runtime Snapshot atomic switching with active/previous tracking.
-// FIX FIND-004: now tracks previous revision for proper rollback.
 type SnapshotHolder struct {
 	current  atomic.Pointer[RuntimeSnapshot]
 	previous atomic.Pointer[RuntimeSnapshot]
-	mu       sync.Mutex // serializes apply/rollback operations
+	mu       sync.Mutex
 	stateDir string
 }
 
-// NewSnapshotHolder creates a Snapshot Holder
-func NewSnapshotHolder(stateDir string) *SnapshotHolder {
-	return &SnapshotHolder{
-		stateDir: stateDir,
+func NewSnapshotHolder(dir string) *SnapshotHolder    { return &SnapshotHolder{stateDir: dir} }
+func (sh *SnapshotHolder) Current() *RuntimeSnapshot  { return sh.current.Load() }
+func (sh *SnapshotHolder) Previous() *RuntimeSnapshot { return sh.previous.Load() }
+
+func configRevisionDigest(cfg Config) string {
+	// Bootstrap fields are not a runtime revision. Secret *sources*, not their values,
+	// identify a revision; a same-revision apply still refreshes the runtime keys.
+	cfg.Admin = AdminConfig{}
+	cfg.Server.Listen = ""
+	cfg.Server.StateDir = ""
+	cfg.Server.ReadHeaderTimeoutMS = 0
+	cfg.Auth.APIKeys = append([]string(nil), cfg.Auth.APIKeys...)
+	for i := range cfg.Auth.APIKeys {
+		cfg.Auth.APIKeys[i] = "**INLINE**"
 	}
+	accounts := make(map[string]UpstreamAccountSpec, len(cfg.Accounts))
+	for k, a := range cfg.Accounts {
+		if a.Credential.Value != "" {
+			a.Credential.Value = "**INLINE**"
+		}
+		headers := make(map[string]string, len(a.Headers))
+		for name, v := range a.Headers {
+			if sensitiveHeader(name) {
+				v = "**INLINE**"
+			}
+			headers[name] = v
+		}
+		a.Headers = headers
+		accounts[k] = a
+	}
+	cfg.Accounts = accounts
+	b, _ := json.Marshal(cfg)
+	return computeRevisionDigest(b)
 }
-
-// Current returns the current active Snapshot
-func (sh *SnapshotHolder) Current() *RuntimeSnapshot {
-	return sh.current.Load()
+func snapshotForConfig(cfg Config, source string) *RuntimeSnapshot {
+	cfg.Runtime = cfg.Resolve()
+	d := configRevisionDigest(cfg)
+	return &RuntimeSnapshot{RevisionID: "rev_" + d[:12], RevisionDigest: d, CompiledAt: time.Now(), Config: cfg, Catalog: cfg.Runtime, SourcePath: source, SourceHash: d}
 }
-
-// Previous returns the previous Snapshot (for rollback), or nil if none.
-func (sh *SnapshotHolder) Previous() *RuntimeSnapshot {
-	return sh.previous.Load()
+func sensitiveHeader(name string) bool {
+	n := strings.ToLower(name)
+	return strings.Contains(n, "authorization") || strings.Contains(n, "api-key") || strings.Contains(n, "apikey") || strings.Contains(n, "token") || strings.Contains(n, "secret") || strings.Contains(n, "cookie")
 }
-
-// Apply atomically applies a new Snapshot.
-// The current snapshot becomes the previous one.
-func (sh *SnapshotHolder) Apply(snapshot *RuntimeSnapshot) error {
+func persistableConfig(cfg Config) error {
+	if len(cfg.Auth.APIKeys) > 0 {
+		return fmt.Errorf("non_persistable_secret: use auth.api_keys_env when server.state_dir is configured")
+	}
+	for id, a := range cfg.Accounts {
+		if a.Credential.Value != "" {
+			return fmt.Errorf("non_persistable_secret: account %q must use credential_ref.env", id)
+		}
+		for h := range a.Headers {
+			if sensitiveHeader(h) {
+				return fmt.Errorf("non_persistable_secret: account %q contains an inline credential header", id)
+			}
+		}
+		if u, err := urlForPersistence(a.BaseURL); err != nil {
+			return fmt.Errorf("non_persistable_secret: account %q: %w", id, err)
+		} else {
+			_ = u
+		}
+	}
+	return nil
+}
+func (sh *SnapshotHolder) Apply(next *RuntimeSnapshot) error {
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
-
-	if snapshot == nil {
+	if next == nil {
 		return fmt.Errorf("cannot apply nil snapshot")
 	}
-
-	// Save current as previous before switching.
-	old := sh.current.Load()
-	if old != nil {
-		sh.previous.Store(old)
+	previous := sh.current.Load()
+	if previous != nil && previous.RevisionDigest == next.RevisionDigest {
+		previous = sh.previous.Load()
 	}
-
-	// Atomic swap to new snapshot.
-	sh.current.Store(snapshot)
-
-	// Persist to state_dir.
-	if sh.stateDir != "" {
-		if err := sh.persistState(); err != nil {
-			fmt.Fprintf(os.Stderr, "WARNING: failed to persist state: %v\n", err)
-		}
-	}
-
-	return nil
+	return sh.commit(next, previous)
 }
-
-// RollbackTo atomically swaps to the previous revision.
-// FIX FIND-004: swaps active and previous.
-func (sh *SnapshotHolder) RollbackTo(snapshot *RuntimeSnapshot) error {
+func (sh *SnapshotHolder) RollbackTo(next *RuntimeSnapshot) error {
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
-
-	if snapshot == nil {
-		return fmt.Errorf("cannot rollback to nil snapshot")
+	if next == nil {
+		return ErrNoPreviousRevision
 	}
-
-	old := sh.current.Load()
-	if old != nil {
-		sh.previous.Store(old)
-	}
-	sh.current.Store(snapshot)
-
+	return sh.commit(next, sh.current.Load())
+}
+func (sh *SnapshotHolder) commit(next, previous *RuntimeSnapshot) error {
 	if sh.stateDir != "" {
-		if err := sh.persistState(); err != nil {
-			fmt.Fprintf(os.Stderr, "WARNING: failed to persist state after rollback: %v\n", err)
+		if err := sh.persist(next, previous); err != nil {
+			return err
 		}
 	}
-
+	sh.previous.Store(previous)
+	sh.current.Store(next)
 	return nil
 }
 
-// LoadPrevious loads the previous revision from state_dir.
-// FIX FIND-004: loads the actual previous, not the current.
-func (sh *SnapshotHolder) LoadPrevious(compiler *ManifestCompiler) (*RuntimeSnapshot, error) {
-	// First try in-memory previous.
-	if prev := sh.previous.Load(); prev != nil {
-		return prev, nil
-	}
+type persistedState struct {
+	Active    string `json:"active_revision"`
+	Previous  string `json:"previous_revision,omitempty"`
+	UpdatedAt string `json:"updated_at"`
+}
 
-	// Fall back to state_dir.
-	if sh.stateDir == "" {
-		return nil, fmt.Errorf("no previous revision available")
+func (sh *SnapshotHolder) persist(next, previous *RuntimeSnapshot) error {
+	if err := persistableConfig(next.Config); err != nil {
+		return err
 	}
-
-	stateFile := filepath.Join(sh.stateDir, "state.json")
-	data, err := os.ReadFile(stateFile)
+	if previous != nil {
+		if err := persistableConfig(previous.Config); err != nil {
+			return err
+		}
+	}
+	if err := os.MkdirAll(sh.stateDir, 0700); err != nil {
+		return err
+	}
+	dir := filepath.Join(sh.stateDir, "revisions")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	for _, snap := range []*RuntimeSnapshot{next, previous} {
+		if snap != nil {
+			if err := sh.persistRevisionFile(dir, snap); err != nil {
+				return err
+			}
+		}
+	}
+	st := persistedState{Active: next.RevisionID, UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+	if previous != nil {
+		st.Previous = previous.RevisionID
+	}
+	b, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
-		return nil, fmt.Errorf("read state.json: %w", err)
+		return err
 	}
-
-	var state struct {
-		ActiveRevision   string `json:"active_revision"`
-		PreviousRevision string `json:"previous_revision"`
-	}
-	if err := json.Unmarshal(data, &state); err != nil {
-		return nil, fmt.Errorf("parse state.json: %w", err)
-	}
-
-	if state.PreviousRevision == "" {
-		return nil, fmt.Errorf("no previous revision in state.json")
-	}
-
-	// Load the previous revision file.
-	revPath := filepath.Join(sh.stateDir, "revisions", state.PreviousRevision+".json")
-	result := compiler.CompileFromFile(revPath)
-	if result.Err != nil {
-		return nil, fmt.Errorf("compile previous revision: %w", result.Err)
-	}
-
-	return result.Snapshot, nil
+	return writeAtomicFile(filepath.Join(sh.stateDir, "state.json"), b)
 }
-
-// persistState writes state.json and revision files.
-func (sh *SnapshotHolder) persistState() error {
-	revisionsDir := filepath.Join(sh.stateDir, "revisions")
-	if err := os.MkdirAll(revisionsDir, 0700); err != nil {
-		return fmt.Errorf("create state_dir: %w", err)
+func (sh *SnapshotHolder) persistRevisionFile(dir string, snap *RuntimeSnapshot) error {
+	if !revisionNamePattern.MatchString(snap.RevisionID) {
+		return fmt.Errorf("invalid revision ID")
 	}
-
-	current := sh.current.Load()
-	previous := sh.previous.Load()
-
-	// Persist current revision file.
-	if current != nil {
-		if err := sh.persistRevisionFile(revisionsDir, current); err != nil {
-			return err
+	if err := persistableConfig(snap.Config); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, snap.RevisionID+".json")
+	if b, err := readConfigFile(path); err == nil {
+		r := NewManifestCompiler().Compile(b, path)
+		if r.Err != nil {
+			return fmt.Errorf("existing revision is corrupt: %w", r.Err)
 		}
-	}
-
-	// Persist previous revision file.
-	if previous != nil {
-		if err := sh.persistRevisionFile(revisionsDir, previous); err != nil {
-			return err
+		if r.Snapshot.RevisionDigest != snap.RevisionDigest {
+			return fmt.Errorf("existing revision digest mismatch")
 		}
-	}
-
-	// Write state.json.
-	stateData := map[string]string{
-		"updated_at": time.Now().Format(time.RFC3339),
-	}
-	if current != nil {
-		stateData["active_revision"] = current.RevisionID
-	}
-	if previous != nil {
-		stateData["previous_revision"] = previous.RevisionID
-	}
-
-	stateJSON, _ := json.MarshalIndent(stateData, "", "  ")
-	statePath := filepath.Join(sh.stateDir, "state.json")
-	if err := os.WriteFile(statePath, stateJSON, 0600); err != nil {
-		return fmt.Errorf("write state.json: %w", err)
-	}
-
-	return nil
-}
-
-// persistRevisionFile writes a single revision file.
-func (sh *SnapshotHolder) persistRevisionFile(dir string, snapshot *RuntimeSnapshot) error {
-	revPath := filepath.Join(dir, snapshot.RevisionID+".json")
-	// Skip if already exists (revision files are immutable).
-	if _, err := os.Stat(revPath); err == nil {
 		return nil
+	} else if !os.IsNotExist(err) {
+		return err
 	}
-
-	data, err := json.MarshalIndent(snapshot.Config, "", "  ")
+	b, err := json.MarshalIndent(snap.Config, "", "  ")
 	if err != nil {
-		return fmt.Errorf("marshal revision: %w", err)
+		return err
 	}
+	return writeAtomicFile(path, b)
+}
 
-	if err := os.WriteFile(revPath, data, 0600); err != nil {
-		return fmt.Errorf("write revision %s: %w", snapshot.RevisionID, err)
+// Write the candidate first; state.json is the commit point. A failed write never
+// changes in-memory active/previous. Directory sync is supported on Unix systems.
+func writeAtomicFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".xrouter-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	defer os.Remove(name)
+	defer f.Close()
+	if err = f.Chmod(0600); err != nil {
+		return err
+	}
+	if _, err = f.Write(data); err != nil {
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	if err = os.Rename(name, path); err != nil {
+		return err
+	}
+	// A rename has already committed. Do not report failure and leave RAM on an
+	// older revision if the filesystem cannot fsync directories.
+	if runtime.GOOS != "windows" {
+		if d, e := os.Open(dir); e == nil {
+			if e = d.Sync(); e != nil {
+				fmt.Fprintln(os.Stderr, "WARNING: state directory fsync failed:", e)
+			}
+			d.Close()
+		}
 	}
 	return nil
 }
-
-// LoadLastKnownGood loads the active revision from state_dir (for startup recovery).
-func (sh *SnapshotHolder) LoadLastKnownGood(compiler *ManifestCompiler) (*RuntimeSnapshot, error) {
-	if sh.stateDir == "" {
-		return nil, fmt.Errorf("state_dir not configured")
-	}
-
-	stateFile := filepath.Join(sh.stateDir, "state.json")
-	if _, err := os.Stat(stateFile); os.IsNotExist(err) {
-		// Fall back to legacy last-known-good.json.
-		manifestPath := filepath.Join(sh.stateDir, "last-known-good.json")
-		if _, err := os.Stat(manifestPath); os.IsNotExist(err) {
-			return nil, fmt.Errorf("no persisted manifest found")
-		}
-		result := compiler.CompileFromFile(manifestPath)
-		if result.Err != nil {
-			return nil, fmt.Errorf("compile last-known-good: %w", result.Err)
-		}
-		return result.Snapshot, nil
-	}
-
-	data, err := os.ReadFile(stateFile)
+func (sh *SnapshotHolder) readState() (persistedState, error) {
+	var st persistedState
+	b, err := readConfigFile(filepath.Join(sh.stateDir, "state.json"))
 	if err != nil {
-		return nil, fmt.Errorf("read state.json: %w", err)
+		return st, err
 	}
-
-	var state struct {
-		ActiveRevision string `json:"active_revision"`
+	if err = json.Unmarshal(b, &st); err != nil {
+		return st, err
 	}
-	if err := json.Unmarshal(data, &state); err != nil {
-		return nil, fmt.Errorf("parse state.json: %w", err)
+	if !revisionNamePattern.MatchString(st.Active) || (st.Previous != "" && !revisionNamePattern.MatchString(st.Previous)) {
+		return st, fmt.Errorf("invalid persisted revision name")
 	}
-
-	if state.ActiveRevision == "" {
-		return nil, fmt.Errorf("no active revision in state.json")
+	return st, nil
+}
+func (sh *SnapshotHolder) readRevision(c *ManifestCompiler, id string) (*RuntimeSnapshot, error) {
+	if !revisionNamePattern.MatchString(id) {
+		return nil, fmt.Errorf("invalid revision name")
 	}
-
-	revPath := filepath.Join(sh.stateDir, "revisions", state.ActiveRevision+".json")
-	result := compiler.CompileFromFile(revPath)
-	if result.Err != nil {
-		return nil, fmt.Errorf("compile active revision: %w", result.Err)
+	r := c.CompileFromFile(filepath.Join(sh.stateDir, "revisions", id+".json"))
+	if r.Err != nil {
+		return nil, r.Err
 	}
-
-	return result.Snapshot, nil
+	if r.Snapshot.RevisionID != id {
+		return nil, fmt.Errorf("persisted revision digest mismatch")
+	}
+	if err := persistableConfig(r.Snapshot.Config); err != nil {
+		return nil, err
+	}
+	return r.Snapshot, nil
+}
+func (sh *SnapshotHolder) LoadPrevious(c *ManifestCompiler) (*RuntimeSnapshot, error) {
+	if p := sh.previous.Load(); p != nil {
+		return p, nil
+	}
+	if sh.stateDir == "" {
+		return nil, ErrNoPreviousRevision
+	}
+	st, err := sh.readState()
+	if os.IsNotExist(err) {
+		return nil, ErrNoPreviousRevision
+	}
+	if err != nil {
+		return nil, err
+	}
+	if st.Previous == "" {
+		return nil, ErrNoPreviousRevision
+	}
+	return sh.readRevision(c, st.Previous)
+}
+func (sh *SnapshotHolder) LoadLastKnownGood(c *ManifestCompiler) (*RuntimeSnapshot, error) {
+	st, err := sh.readState()
+	if err != nil {
+		return nil, err
+	}
+	return sh.readRevision(c, st.Active)
+}
+func (sh *SnapshotHolder) Restore(c *ManifestCompiler) (bool, error) {
+	if sh.stateDir == "" {
+		return false, nil
+	}
+	st, err := sh.readState()
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	active, err := sh.readRevision(c, st.Active)
+	if err != nil {
+		return false, err
+	}
+	var previous *RuntimeSnapshot
+	if st.Previous != "" {
+		previous, err = sh.readRevision(c, st.Previous)
+		if err != nil {
+			return false, err
+		}
+	}
+	sh.current.Store(active)
+	sh.previous.Store(previous)
+	return true, nil
 }
 
-// ========== Config 扩展：支持 Runtime Snapshot ==========
-
-// RuntimeRevision 返回当前运行时配置版本信息
-func (c Config) RuntimeRevision() string {
-	// 这里返回一个占位符，实际版本由 SnapshotHolder 管理
-	return "unknown"
+func urlForPersistence(base string) (*url.URL, error) {
+	u, e := url.Parse(base)
+	if e != nil {
+		return nil, fmt.Errorf("invalid base_url")
+	}
+	if u.User != nil || u.RawQuery != "" {
+		return nil, fmt.Errorf("base_url cannot contain userinfo or query credentials")
+	}
+	return u, nil
 }
