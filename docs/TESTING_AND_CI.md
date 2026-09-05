@@ -193,3 +193,12 @@ go test -coverprofile=/tmp/xrouter-coverage.out ./...
 ```
 
 CI uses the maintained `stable` Go toolchain, while `go.mod` states the minimum language version. Docker copies `tests/` so compare-only fixtures are available during image builds. A source-tree run or a Docker-context simulation is not the same as a successful Docker image build; record separately which commands were actually run.
+
+
+## Algorithm non-regression and documented routes
+
+`algorithm_parity_test.go` covers static/live feature and score agreement, Responses Judge input and duplicate cascade primary attempts. `design_examples_test.go` loads `examples/design/config.mock.json` and plans/executes all sixteen teaching routes against a local HTTP provider. This checks the existing flow implementations, not completion of every full target contract.
+
+`scripts/check-docs.sh` includes nested design/example checks and `scripts/check-design-docs.py` checks preserved reference bytes and the capability map. The separate `scripts/compare-legacy-algorithms.py` runs matching probes against local Git revisions or the retained v5 source tree; it requires that history/tree to be present and is not silently assumed to run on a shallow CI checkout. See [comparison scope and results](design/10_TESTING_AND_MEASUREMENTS.md).
+
+编译后可额外运行 `python3 scripts/smoke-design.py`，使用独立 Python 模拟服务执行全部教学 HTTP 样例；该命令不调用真实模型。离线 HTML 的生成依赖单独列在 `scripts/requirements-docs.txt`，不作为 Go 构建依赖。

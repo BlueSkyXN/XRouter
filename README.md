@@ -11,6 +11,10 @@ XRouter 是一个自托管、OpenAI-compatible 的 LLM 路由控制层，当前�
 - 一个 `xrouter` binary
 - 一套 GitHub Actions CI / release packaging workflow
 
+## 算法设计与当前实现
+
+**先读 [中文算法与实现手册](docs/design/README.md)**：明确区分当前实现、完整目标和未完成项，并提供十类 MoV、四类 Race 的逐步说明、模拟示例及旧版对照。当前 Auto 仍主要按 Target 评分，不是完整的 Model→Pool→Target 两阶段选择；`map_reduce_specialists_v1` 仍复用并行汇总。完整旧目标继续保留，不把现有简化实现改写成最终设计。
+
 ## XRouter 做什么
 
 XRouter 让客户端继续使用 OpenAI-compatible API，同时把 model ID 映射到可配置策略：
@@ -67,6 +71,7 @@ Provider credentials 应优先通过环境变量注入，例如 `OPENAI_API_KEY`
 │       └── release.yml           # tag/manual release packaging workflow
 ├── docs/
 │   ├── README.md
+│   ├── design/                 # 中文手册、83项对照、原设计参考
 │   ├── BACKGROUND.md
 │   ├── ARCHITECTURE.md
 │   ├── CONFIGURATION.md

@@ -1,0 +1,1343 @@
+{
+  "schema": "xrouter-design-comparison-v1",
+  "baseline": "16230ff",
+  "rows": [
+    {
+      "id": "CAP-001",
+      "group": "入口与资源",
+      "capability": "Direct 不改 Prompt/生成参数",
+      "status": "已实现",
+      "current": "固定目标映射，原生直连不套评分。",
+      "target": "继续作为兼容基准。",
+      "task": "A-00",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "router.go",
+        "provider.go"
+      ],
+      "tests": [
+        "TestDirectAliasDoesNotRewritePrompt"
+      ]
+    },
+    {
+      "id": "CAP-002",
+      "group": "入口与资源",
+      "capability": "Auto 默认单目标",
+      "status": "已实现",
+      "current": "未获准不自动改为多模型。",
+      "target": "激活必须明确，受协议与预算约束。",
+      "task": "A-00",
+      "source": "reference/v1-design/00_PRODUCT_NORTH_STAR.md",
+      "files": [
+        "router.go",
+        "auto.go"
+      ],
+      "tests": [
+        "TestAutoSingleDoesNotUseMoA"
+      ]
+    },
+    {
+      "id": "CAP-003",
+      "group": "入口与资源",
+      "capability": "Exact + 最长 Prefix",
+      "status": "已实现",
+      "current": "prefix 与 * 前缀统一比较，稳定 tie。",
+      "target": "编译冲突及公开目标冲突按版本迁移。",
+      "task": "A-01",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "router.go"
+      ],
+      "tests": [
+        "TestOverlappingPrefixLongestMatch",
+        "TestExactMatchOverPrefix",
+        "TestEqualPrefixStableTieBreak"
+      ]
+    },
+    {
+      "id": "CAP-004",
+      "group": "入口与资源",
+      "capability": "显式 Target 与 default 顺序",
+      "status": "已实现",
+      "current": "公开 Target 在 default 前，禁用不透传。",
+      "target": "保留当前公开 Target 可达性。",
+      "task": "A-00",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "router.go"
+      ],
+      "tests": [
+        "TestConfiguredTargetBeatsDefaultRoute"
+      ]
+    },
+    {
+      "id": "CAP-005",
+      "group": "入口与资源",
+      "capability": "显式未知模型策略",
+      "status": "已实现",
+      "current": "不按 slash 猜 provider。",
+      "target": "继续显式配置。",
+      "task": "A-00",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "router.go"
+      ],
+      "tests": [
+        "TestUnknownModelPolicyRejectDoesNotPassthrough",
+        "TestUnknownModelPolicyPassthroughUsesExplicitProvider"
+      ]
+    },
+    {
+      "id": "CAP-006",
+      "group": "入口与资源",
+      "capability": "请求目标覆盖与候选范围",
+      "status": "已实现",
+      "current": "覆盖目标先解析，数量有限。",
+      "target": "后续 Pool 范围不得扩张。",
+      "task": "A-01",
+      "source": "reference/v1-design/09_RUNTIME_CONTRACTS.md",
+      "files": [
+        "controls.go",
+        "router.go"
+      ],
+      "tests": [
+        "TestRequestOverrideTargetMustResolveBeforeDryRun",
+        "TestRequestOverrideRoutingTargetsLimitRejectsLargeLists"
+      ]
+    },
+    {
+      "id": "CAP-007",
+      "group": "入口与资源",
+      "capability": "六类资源定义",
+      "status": "部分实现",
+      "current": "Provider/Account/Model/Target/Pool/Route 可描述。",
+      "target": "所有关系参与真实两阶段执行。",
+      "task": "A-01",
+      "source": "reference/v1-design/06_PRECOMPUTE_STANDARD.md",
+      "files": [
+        "types.go",
+        "config.go"
+      ],
+      "tests": [
+        "TestConfigValidationRejectsTargetMissingModel",
+        "TestConfigValidationRejectsPoolMissingMember"
+      ]
+    },
+    {
+      "id": "CAP-008",
+      "group": "入口与资源",
+      "capability": "禁用账号与能力覆盖",
+      "status": "已实现",
+      "current": "disabled 不进解析，unset 与显式 false 区分。",
+      "target": "新 compiled Model/Pool 继承相同行为。",
+      "task": "A-01",
+      "source": "reference/v1-design/06_PRECOMPUTE_STANDARD.md",
+      "files": [
+        "config.go",
+        "types.go"
+      ],
+      "tests": [
+        "TestDisabledAccountExcludedFromResolve",
+        "TestCapabilityOverlayExplicitFalse"
+      ]
+    },
+    {
+      "id": "CAP-009",
+      "group": "特征与选模",
+      "capability": "静态/在线共同特征",
+      "status": "本次修正",
+      "current": "共用复杂度、tools/json/vision 判定。",
+      "target": "生命周期内 AnalyzeOnce，增加完整任务信号。",
+      "task": "A-01",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "auto.go",
+        "planner.go"
+      ],
+      "tests": [
+        "TestAlgorithmRequestFeatureParity"
+      ]
+    },
+    {
+      "id": "CAP-010",
+      "group": "特征与选模",
+      "capability": "Responses 嵌套文本",
+      "status": "已实现",
+      "current": "保留旧交付的递归文本提取。",
+      "target": "后续特征不丢 instructions/input。",
+      "task": "A-00",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "auto.go"
+      ],
+      "tests": [
+        "TestAlgorithmRequestFeatureParity"
+      ]
+    },
+    {
+      "id": "CAP-011",
+      "group": "特征与选模",
+      "capability": "协议生成上限保留",
+      "status": "本次修正",
+      "current": "读取两种协议 cap 与 json.Number。",
+      "target": "预算估算不改客户端参数。",
+      "task": "A-01",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "planner.go"
+      ],
+      "tests": [
+        "TestAlgorithmCanonicalGenerationCaps"
+      ]
+    },
+    {
+      "id": "CAP-012",
+      "group": "特征与选模",
+      "capability": "复杂度版本与透明公式",
+      "status": "部分实现",
+      "current": "v3 marker 公式保留，不称概率。",
+      "target": "Profile 归一化多信号版本。",
+      "task": "A-01",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "auto.go"
+      ],
+      "tests": [
+        "TestAlgorithmStaticScoreMatchesLiveFormula"
+      ]
+    },
+    {
+      "id": "CAP-013",
+      "group": "特征与选模",
+      "capability": "必需工具/图像/JSON条件",
+      "status": "已实现",
+      "current": "当前协议能力与 required keyword 排除。",
+      "target": "新增 JSON Schema/native-state 等细粒度条件。",
+      "task": "A-01",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "auto.go",
+        "planner.go"
+      ],
+      "tests": [
+        "TestRequiredKeywordRulesHardFilterCandidates",
+        "TestVisionDetectionUsesStructuredContentOnly"
+      ]
+    },
+    {
+      "id": "CAP-014",
+      "group": "特征与选模",
+      "capability": "Context/输出上限可行性",
+      "status": "目标待实现",
+      "current": "字段已存在但未统一进入选模硬条件。",
+      "target": "超上下文/输出上限的目标不可选。",
+      "task": "A-01",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "types.go",
+        "planner.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-015",
+      "group": "特征与选模",
+      "capability": "原生 Responses 必需条件",
+      "status": "部分实现",
+      "current": "有限 shim 明确拒绝不可表达结构。",
+      "target": "选模前 native-required 过滤。",
+      "task": "A-01",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "responses.go",
+        "auto.go"
+      ],
+      "tests": [
+        "TestReviewResponsesRejectsUnrepresentableRequests"
+      ]
+    },
+    {
+      "id": "CAP-016",
+      "group": "特征与选模",
+      "capability": "任务质量向量",
+      "status": "目标待实现",
+      "current": "有先验字段，不具备完整 task quality_fit 路径。",
+      "target": "默认质量+任务信号加权，未填回退。",
+      "task": "A-01",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "types.go",
+        "planner.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-017",
+      "group": "特征与选模",
+      "capability": "能力余量/模型不确定性",
+      "status": "目标待实现",
+      "current": "当前简单能力 fit 与质量先验。",
+      "target": "context_headroom 与样本量不确定性。",
+      "task": "A-01",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "auto.go",
+        "planner.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-018",
+      "group": "特征与选模",
+      "capability": "Model → Pool → Target",
+      "status": "目标待实现",
+      "current": "当前 Target 直接排序，名称不是完成证明。",
+      "target": "先逻辑选模，再部署选择。",
+      "task": "A-01",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "planner.go",
+        "scheduler.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-019",
+      "group": "特征与选模",
+      "capability": "旧版权重与算术顺序",
+      "status": "本次修正",
+      "current": "共用公式，按旧顺序相加不遍历 map 求和。",
+      "target": "新归一化公式独立版本，保留对照。",
+      "task": "A-01",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "auto.go",
+        "types.go",
+        "planner.go"
+      ],
+      "tests": [
+        "TestAlgorithmStaticScoreMatchesLiveFormula"
+      ]
+    },
+    {
+      "id": "CAP-020",
+      "group": "特征与选模",
+      "capability": "关键词 Any/All/Require",
+      "status": "本次修正",
+      "current": "静态解释与实际规则一致。",
+      "target": "修正项封顶及版本化。",
+      "task": "A-01",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "auto.go",
+        "planner.go"
+      ],
+      "tests": [
+        "TestAlgorithmRequiredRuleAndFallbackExplanation"
+      ]
+    },
+    {
+      "id": "CAP-021",
+      "group": "特征与选模",
+      "capability": "确定性排序",
+      "status": "部分实现",
+      "current": "旧版稳定输入顺序，同条件静态/在线一致。",
+      "target": "量化六位后多键排序须显式迁移。",
+      "task": "A-01",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "auto.go",
+        "planner.go"
+      ],
+      "tests": [
+        "TestAlgorithmStaticOrderMatchesColdExecution"
+      ]
+    },
+    {
+      "id": "CAP-022",
+      "group": "部署与观测",
+      "capability": "显式 fallback",
+      "status": "已实现",
+      "current": "主候选排序后追加，不参与归一化。",
+      "target": "跨故障域与费用/时间约束。",
+      "task": "A-02",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "auto.go",
+        "executor.go"
+      ],
+      "tests": [
+        "TestReviewAutoExplicitFallbackActuallyExecutes"
+      ]
+    },
+    {
+      "id": "CAP-023",
+      "group": "部署与观测",
+      "capability": "不可重试错误停止",
+      "status": "已实现",
+      "current": "普通不可重试4xx不继续备用。",
+      "target": "全类错误归因与声明可接受输出策略。",
+      "task": "A-02",
+      "source": "reference/v1-design/08_SCHEDULER_STANDARD.md",
+      "files": [
+        "provider.go",
+        "executor.go"
+      ],
+      "tests": [
+        "TestReviewNonRetryableDoesNotFallback"
+      ]
+    },
+    {
+      "id": "CAP-024",
+      "group": "部署与观测",
+      "capability": "可靠性观测",
+      "status": "部分实现",
+      "current": "EWMA、冷却及评分修正，不是校准概率。",
+      "target": "归因后的 Beta 先验后验。",
+      "task": "A-02",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "metrics.go",
+        "stores_test.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-025",
+      "group": "部署与观测",
+      "capability": "TTFT/total p95 评分",
+      "status": "目标待实现",
+      "current": "当前先验与 EWMA 指标，不是完整分位平滑。",
+      "target": "分位统计、先验平滑与排队时间。",
+      "task": "A-02",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "metrics.go",
+        "auto.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-026",
+      "group": "部署与观测",
+      "capability": "费用单位与请求估算",
+      "status": "部分实现",
+      "current": "当前每1K价率，plan 只算价率指标。",
+      "target": "明确单位、缓存费用、unknown价率、预期token。",
+      "task": "A-07",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "types.go",
+        "planner.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-027",
+      "group": "部署与观测",
+      "capability": "同层 Weighted P2C",
+      "status": "目标待实现",
+      "current": "选择 helper 未构成实际 Model Pool 在线选择。",
+      "target": "最高可用优先层，权重采两点比较负载。",
+      "task": "A-02",
+      "source": "reference/v1-design/08_SCHEDULER_STANDARD.md",
+      "files": [
+        "scheduler.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-028",
+      "group": "部署与观测",
+      "capability": "跨 failure domain 备用",
+      "status": "目标待实现",
+      "current": "有字段，不保证第一备用跨域。",
+      "target": "候选范围内相关性惩罚与优先跨域。",
+      "task": "A-02",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "types.go",
+        "auto.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-029",
+      "group": "部署与观测",
+      "capability": "Sticky 亲和",
+      "status": "部分实现",
+      "current": "session TTL 及 eligible sticky 加分。",
+      "target": "软负载阈值、熔断状态共同约束。",
+      "task": "A-02",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "sticky.go",
+        "auto.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-030",
+      "group": "部署与观测",
+      "capability": "前缀键与有限记录",
+      "status": "部分实现",
+      "current": "salted SHA256、TTL/上限，不存原文。",
+      "target": "scope/角色/tools规范化 HMAC。",
+      "task": "A-02",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "prefix_cache.go"
+      ],
+      "tests": [
+        "TestPrefixCacheBookkeepingCanChangeSmartOrder"
+      ]
+    },
+    {
+      "id": "CAP-031",
+      "group": "部署与观测",
+      "capability": "缓存 weak/strong 分级",
+      "status": "目标待实现",
+      "current": "Hits 与最大 cached token 混合指数。",
+      "target": "分别封顶，普通成功不得自强化。",
+      "task": "A-02",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "prefix_cache.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-032",
+      "group": "探测与激活",
+      "capability": "Router Judge 基本调用",
+      "status": "部分实现",
+      "current": "可选分数信号及候选子集。",
+      "target": "margin/复杂度/风险/预算触发，固定schema和弃权。",
+      "task": "A-03",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "judge.go",
+        "auto.go"
+      ],
+      "tests": [
+        "TestJudgeCandidatesLimitJudgeScoringScope"
+      ]
+    },
+    {
+      "id": "CAP-033",
+      "group": "探测与激活",
+      "capability": "Responses Judge 输入",
+      "status": "本次修正",
+      "current": "Judge 使用 Responses 文本，不空读 messages。",
+      "target": "协议特征与摘要统一。",
+      "task": "A-00",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "judge.go"
+      ],
+      "tests": [
+        "TestAlgorithmResponsesJudgeSeesInput"
+      ]
+    },
+    {
+      "id": "CAP-034",
+      "group": "探测与激活",
+      "capability": "Judge 选择不被二次规划覆盖",
+      "status": "已实现",
+      "current": "CompileResolvedPlan 使用实际决策。",
+      "target": "后续共用 planner 仍保证选择连续。",
+      "task": "A-01",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "planner.go",
+        "executor.go"
+      ],
+      "tests": [
+        "TestReviewJudgeSelectionSurvivesExecution"
+      ]
+    },
+    {
+      "id": "CAP-035",
+      "group": "探测与激活",
+      "capability": "Semantic Top-M 索引与弃权",
+      "status": "目标待实现",
+      "current": "没有完整在线语义证据路径。",
+      "target": "归一化点积，0.65 max+0.35 mean，阈值/margin。",
+      "task": "A-03",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "planner.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-036",
+      "group": "探测与激活",
+      "capability": "多模型条件化激活",
+      "status": "部分实现",
+      "current": "主要 never/always/auto 与复杂度阈值。",
+      "target": "ambiguity/risk/uncertainty/value/degradation+预算。",
+      "task": "A-03",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "router.go"
+      ],
+      "tests": [
+        "TestAutoEscalatesToMoAWhenComplex"
+      ]
+    },
+    {
+      "id": "CAP-037",
+      "group": "探测与激活",
+      "capability": "sample/budget_guarded",
+      "status": "目标待实现",
+      "current": "未实现完整五模式。",
+      "target": "稳定HMAC采样，always也受硬预算约束。",
+      "task": "A-03",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "router.go",
+        "controls.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-038",
+      "group": "探测与激活",
+      "capability": "任务到 Flow Policy",
+      "status": "部分实现",
+      "current": "配置指定 MoA/MoV 路由。",
+      "target": "基于证据的可配置选择，不写死复杂即MoA。",
+      "task": "A-03",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "router.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-039",
+      "group": "流程",
+      "capability": "Parallel synthesize",
+      "status": "部分实现",
+      "current": "多参考、allow_partial 与聚合备用可用。",
+      "target": "Quorum、多样性、wait_policy、final writer流式。",
+      "task": "A-04",
+      "source": "reference/v1-design/07_FLOW_CONTRACTS.md",
+      "files": [
+        "moa.go"
+      ],
+      "tests": [
+        "TestReviewMoAPartialPolicy"
+      ]
+    },
+    {
+      "id": "CAP-040",
+      "group": "流程",
+      "capability": "Parallel judge select",
+      "status": "部分实现",
+      "current": "选择原结果，失败默认首个可用。",
+      "target": "匿名稳定打乱、rubric、低置信/二次Judge。",
+      "task": "A-05",
+      "source": "reference/v1-design/07_FLOW_CONTRACTS.md",
+      "files": [
+        "mov.go"
+      ],
+      "tests": [
+        "TestDesignDocumentedRoutes"
+      ]
+    },
+    {
+      "id": "CAP-041",
+      "group": "流程",
+      "capability": "Best-of-N 一致性",
+      "status": "部分实现",
+      "current": "固定N、确定性归一化多数，无多数汇总一次。",
+      "target": "n_min/n_max、自适应停止、更多 normalizer。",
+      "task": "A-05",
+      "source": "reference/v1-design/07_FLOW_CONTRACTS.md",
+      "files": [
+        "mov.go",
+        "moa.go"
+      ],
+      "tests": [
+        "TestReviewBestOfNConsensusAndDisagreement"
+      ]
+    },
+    {
+      "id": "CAP-042",
+      "group": "流程",
+      "capability": "Propose critique revise",
+      "status": "部分实现",
+      "current": "单critic三步。",
+      "target": "多critic issues、合并与失败显式处理。",
+      "task": "A-06",
+      "source": "reference/v1-design/07_FLOW_CONTRACTS.md",
+      "files": [
+        "mov.go"
+      ],
+      "tests": [
+        "TestDesignDocumentedRoutes"
+      ]
+    },
+    {
+      "id": "CAP-043",
+      "group": "流程",
+      "capability": "Serial chain relay",
+      "status": "部分实现",
+      "current": "按Target去重的串行链。",
+      "target": "独立stage ID、输入输出约束与失败策略。",
+      "task": "A-06",
+      "source": "reference/v1-design/07_FLOW_CONTRACTS.md",
+      "files": [
+        "mov.go"
+      ],
+      "tests": [
+        "TestDesignDocumentedRoutes"
+      ]
+    },
+    {
+      "id": "CAP-044",
+      "group": "流程",
+      "capability": "Map-reduce specialists",
+      "status": "目标待实现",
+      "current": "当前只是 parallel synthesize 别名。",
+      "target": "真实Planner、受限子任务与policy选择、唯一Reducer。",
+      "task": "A-04",
+      "source": "reference/v1-design/07_FLOW_CONTRACTS.md",
+      "files": [
+        "mov.go"
+      ],
+      "tests": [
+        "TestDesignDocumentedRoutes"
+      ]
+    },
+    {
+      "id": "CAP-045",
+      "group": "流程",
+      "capability": "Verify then escalate",
+      "status": "部分实现",
+      "current": "二值验证，失败升级一次。",
+      "target": "三态、fresh/improve、子计划与环限制。",
+      "task": "A-06",
+      "source": "reference/v1-design/07_FLOW_CONTRACTS.md",
+      "files": [
+        "mov.go"
+      ],
+      "tests": [
+        "TestVerificationPassedRequiresExplicitJSONPass"
+      ]
+    },
+    {
+      "id": "CAP-046",
+      "group": "流程",
+      "capability": "Cascade budget",
+      "status": "部分实现",
+      "current": "顺序接受；本次修复重复primary。",
+      "target": "累计金额/截止时间、每级接受与最后失败策略。",
+      "task": "A-07",
+      "source": "reference/v1-design/07_FLOW_CONTRACTS.md",
+      "files": [
+        "mov.go"
+      ],
+      "tests": [
+        "TestAlgorithmCascadePrimaryOnlyOnce"
+      ]
+    },
+    {
+      "id": "CAP-047",
+      "group": "流程",
+      "capability": "Dual path tool actor",
+      "status": "部分实现",
+      "current": "单Actor与通用旁路，Core不执行工具。",
+      "target": "唯一工具所有者全流程、Observer协议、Actor流式。",
+      "task": "A-08",
+      "source": "reference/v1-design/07_FLOW_CONTRACTS.md",
+      "files": [
+        "mov.go",
+        "listeners.go"
+      ],
+      "tests": [
+        "TestDesignDocumentedRoutes"
+      ]
+    },
+    {
+      "id": "CAP-048",
+      "group": "流程",
+      "capability": "Shadow evaluation",
+      "status": "部分实现",
+      "current": "background去重调用及运行统计。",
+      "target": "标准摘要/Usage/Latency/Result ID与独立Evaluator。",
+      "task": "A-08",
+      "source": "reference/v1-design/07_FLOW_CONTRACTS.md",
+      "files": [
+        "mov.go",
+        "listeners.go"
+      ],
+      "tests": [
+        "TestDesignDocumentedRoutes"
+      ]
+    },
+    {
+      "id": "CAP-049",
+      "group": "Race",
+      "capability": "四个公开 Race flow",
+      "status": "已实现",
+      "current": "四种旧flow及别名继续可调用。",
+      "target": "继续保留；目标能力在下列行单列。",
+      "task": "A-08",
+      "source": "reference/v1-design/07_FLOW_CONTRACTS.md",
+      "files": [
+        "race.go",
+        "mov.go"
+      ],
+      "tests": [
+        "TestDesignDocumentedRoutes"
+      ]
+    },
+    {
+      "id": "CAP-050",
+      "group": "Race",
+      "capability": "replicas/efforts 展开",
+      "status": "已实现",
+      "current": "efforts覆盖replicas维度，固定且可重复。",
+      "target": "新hedge模式仍应数清最大实际尝试。",
+      "task": "A-08",
+      "source": "reference/v1-design/07_FLOW_CONTRACTS.md",
+      "files": [
+        "race.go"
+      ],
+      "tests": [
+        "TestBuildRacePlansWithEfforts"
+      ]
+    },
+    {
+      "id": "CAP-051",
+      "group": "Race",
+      "capability": "边界信号可配置",
+      "status": "已实现",
+      "current": "start/step/tolerance，不能归因为降智原因。",
+      "target": "版本化 Guard，仅作为观测风险信号。",
+      "task": "A-08",
+      "source": "reference/v1-design/07_FLOW_CONTRACTS.md",
+      "files": [
+        "race.go"
+      ],
+      "tests": [
+        "TestReasoningBoundaryFormula"
+      ]
+    },
+    {
+      "id": "CAP-052",
+      "group": "Race",
+      "capability": "fastest_acceptable取消",
+      "status": "已实现",
+      "current": "首次可接受返回并取消其他本地尝试。",
+      "target": "费用不假设取消即免费，补流式边界。",
+      "task": "A-08",
+      "source": "reference/v1-design/07_FLOW_CONTRACTS.md",
+      "files": [
+        "race.go"
+      ],
+      "tests": [
+        "TestFastestAcceptableRaceCancelsSlowerAttempts"
+      ]
+    },
+    {
+      "id": "CAP-053",
+      "group": "Race",
+      "capability": "Acceptance/Selection分离",
+      "status": "部分实现",
+      "current": "优先未退化成功；无可接受时可返退化200。",
+      "target": "明确 Guard 三态与全拒绝策略。",
+      "task": "A-08",
+      "source": "reference/v1-design/07_FLOW_CONTRACTS.md",
+      "files": [
+        "race.go"
+      ],
+      "tests": [
+        "TestRaceSelectionPrefersNonDegradedSuccessOverHigherScore"
+      ]
+    },
+    {
+      "id": "CAP-054",
+      "group": "Race",
+      "capability": "hedged/judge-after-race",
+      "status": "目标待实现",
+      "current": "当前无这两种完整新flow。",
+      "target": "延迟启动、可选Judge，均计上界和成本。",
+      "task": "A-08",
+      "source": "reference/v1-design/07_FLOW_CONTRACTS.md",
+      "files": [
+        "race.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-055",
+      "group": "Race",
+      "capability": "工具/JSON/Stream Guard",
+      "status": "目标待实现",
+      "current": "有局部输出检测，不是通用完整Guard。",
+      "target": "工具无文本、JSON schema与首事件检查。",
+      "task": "A-08",
+      "source": "reference/v1-design/07_FLOW_CONTRACTS.md",
+      "files": [
+        "race.go",
+        "responses.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-056",
+      "group": "计划与预算",
+      "capability": "plan零外部调用",
+      "status": "已实现",
+      "current": "静态、无事件写入与Judge。",
+      "target": "完整编译器继续满足。",
+      "task": "A-00",
+      "source": "reference/v1-design/09_RUNTIME_CONTRACTS.md",
+      "files": [
+        "planner.go",
+        "admin.go"
+      ],
+      "tests": [
+        "TestAlgorithmStaticPlanDoesNotCallConfiguredJudge"
+      ]
+    },
+    {
+      "id": "CAP-057",
+      "group": "计划与预算",
+      "capability": "preview有界证据探测",
+      "status": "目标待实现",
+      "current": "当前等同静态plan。",
+      "target": "只探测不答题，显式计探测预算。",
+      "task": "A-03",
+      "source": "reference/v1-design/09_RUNTIME_CONTRACTS.md",
+      "files": [
+        "main.go",
+        "admin.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-058",
+      "group": "计划与预算",
+      "capability": "当前计划解释范围",
+      "status": "本次修正",
+      "current": "分项一致，bound_scope/estimate_basis显式。",
+      "target": "实际全请求上界和关键路径不能仅靠标签。",
+      "task": "A-07",
+      "source": "reference/v1-design/08_SCHEDULER_STANDARD.md",
+      "files": [
+        "planner.go",
+        "admin.go",
+        "main.go"
+      ],
+      "tests": [
+        "TestAlgorithmStaticScoreMatchesLiveFormula"
+      ]
+    },
+    {
+      "id": "CAP-059",
+      "group": "计划与预算",
+      "capability": "统一内部Typed Executor",
+      "status": "部分实现",
+      "current": "Direct/Auto使用计划，MoV仍显式函数共用Lease。",
+      "target": "所有命名flow编译内部计划，不开放任意外部DAG。",
+      "task": "A-04",
+      "source": "reference/v1-design/07_FLOW_CONTRACTS.md",
+      "files": [
+        "executor.go",
+        "planner.go",
+        "mov.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-060",
+      "group": "计划与预算",
+      "capability": "请求准入与有界等待",
+      "status": "已实现",
+      "current": "全局并发、队列数与超时。",
+      "target": "配置化多级有界队列与公平性。",
+      "task": "A-07",
+      "source": "reference/v1-design/08_SCHEDULER_STANDARD.md",
+      "files": [
+        "scheduler.go"
+      ],
+      "tests": [
+        "TestReviewAdmissionQueueBound"
+      ]
+    },
+    {
+      "id": "CAP-061",
+      "group": "计划与预算",
+      "capability": "所有HTTP尝试共用Lease",
+      "status": "已实现",
+      "current": "含流式、Judge、旁路。",
+      "target": "新增flow不得绕过。",
+      "task": "A-07",
+      "source": "reference/v1-design/08_SCHEDULER_STANDARD.md",
+      "files": [
+        "provider.go",
+        "scheduler.go"
+      ],
+      "tests": [
+        "TestReviewHTTPConcurrencyLimits",
+        "TestReviewStreamCancellationHoldsAndReleasesLease"
+      ]
+    },
+    {
+      "id": "CAP-062",
+      "group": "计划与预算",
+      "capability": "累计calls与并发分开",
+      "status": "已实现",
+      "current": "Release不重置累计，背景保留同请求账本。",
+      "target": "完整Envelope覆盖所有类别。",
+      "task": "A-07",
+      "source": "reference/v1-design/08_SCHEDULER_STANDARD.md",
+      "files": [
+        "scheduler.go"
+      ],
+      "tests": [
+        "TestReviewSequentialCallBudgetAndRelease",
+        "TestReviewRequestRetentionAndDoubleLeaseRelease"
+      ]
+    },
+    {
+      "id": "CAP-063",
+      "group": "计划与预算",
+      "capability": "Account RPM/TPM",
+      "status": "已实现",
+      "current": "固定窗口、token预留/结算，apply不清零。",
+      "target": "完整Retry-After与预算估算、未知用量处理。",
+      "task": "A-07",
+      "source": "reference/v1-design/08_SCHEDULER_STANDARD.md",
+      "files": [
+        "scheduler.go",
+        "provider.go"
+      ],
+      "tests": [
+        "TestReviewRateBudgetsSurviveReload",
+        "TestReviewTPMIncludesTargetDefaultsAndRejectsInvalidBounds"
+      ]
+    },
+    {
+      "id": "CAP-064",
+      "group": "计划与预算",
+      "capability": "真实金额Reserve/Settle",
+      "status": "目标待实现",
+      "current": "没有货币预算账本。",
+      "target": "明确币种/单位、取消失败也不默认为免费。",
+      "task": "A-07",
+      "source": "reference/v1-design/08_SCHEDULER_STANDARD.md",
+      "files": [
+        "scheduler.go",
+        "provider.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-065",
+      "group": "计划与预算",
+      "capability": "关键路径/剩余deadline",
+      "status": "部分实现",
+      "current": "context与局部timeout。",
+      "target": "编译上界含队列，保留final writer时间。",
+      "task": "A-07",
+      "source": "reference/v1-design/08_SCHEDULER_STANDARD.md",
+      "files": [
+        "scheduler.go",
+        "planner.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-066",
+      "group": "计划与预算",
+      "capability": "累计中间空间上限",
+      "status": "目标待实现",
+      "current": "单body大小有限，扇出合计未完整限额。",
+      "target": "每请求总byte/token占用与截断/失败策略。",
+      "task": "A-07",
+      "source": "reference/v1-design/08_SCHEDULER_STANDARD.md",
+      "files": [
+        "moa.go",
+        "provider.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-067",
+      "group": "计划与预算",
+      "capability": "full/reduced/single variants",
+      "status": "目标待实现",
+      "current": "计划字段存在，不是完整裁减器。",
+      "target": "编译显式变体，调度不删关键writer/verifier。",
+      "task": "A-07",
+      "source": "reference/v1-design/07_FLOW_CONTRACTS.md",
+      "files": [
+        "planner.go",
+        "executor.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-068",
+      "group": "计划与预算",
+      "capability": "半开单探针",
+      "status": "目标待实现",
+      "current": "已能冷却后恢复，不限制为单探针。",
+      "target": "恢复时并发唯一探测与容量调整。",
+      "task": "A-02",
+      "source": "reference/v1-design/08_SCHEDULER_STANDARD.md",
+      "files": [
+        "scheduler.go"
+      ],
+      "tests": [
+        "TestReviewBreakerRecoversAfterCooldown"
+      ]
+    },
+    {
+      "id": "CAP-069",
+      "group": "计划与预算",
+      "capability": "流式唯一writer",
+      "status": "部分实现",
+      "current": "Direct/Auto支持流与取消，MoV入口拒绝。",
+      "target": "最终writer流式、首事件锁定、其他尝试取消。",
+      "task": "A-08",
+      "source": "reference/v1-design/08_SCHEDULER_STANDARD.md",
+      "files": [
+        "provider.go",
+        "mov.go",
+        "moa.go"
+      ],
+      "tests": [
+        "TestReviewStreamCancellationHoldsAndReleasesLease"
+      ]
+    },
+    {
+      "id": "CAP-070",
+      "group": "运行与工具",
+      "capability": "Strict decode各入口统一",
+      "status": "已实现",
+      "current": "未知/重复/null/多文档等拒绝。",
+      "target": "新schema保持同一解释。",
+      "task": "A-01",
+      "source": "reference/v1-design/06_PRECOMPUTE_STANDARD.md",
+      "files": [
+        "config.go",
+        "manifest.go"
+      ],
+      "tests": [
+        "TestStrictDecodeRejectsUnknownField",
+        "TestReviewConfigNullAndDuplicatesRejected"
+      ]
+    },
+    {
+      "id": "CAP-071",
+      "group": "运行与工具",
+      "capability": "请求固定RuntimeState",
+      "status": "已实现",
+      "current": "旧请求不混新配置，凭据固定到请求视图。",
+      "target": "编译索引与观测快照继续一致。",
+      "task": "A-01",
+      "source": "reference/v1-design/09_RUNTIME_CONTRACTS.md",
+      "files": [
+        "server.go"
+      ],
+      "tests": [
+        "TestReviewApplyDoesNotBlockOrMixInflightRequest",
+        "TestReviewCredentialsStayPinnedUntilSameConfigRefresh"
+      ]
+    },
+    {
+      "id": "CAP-072",
+      "group": "运行与工具",
+      "capability": "apply/rollback/重启恢复",
+      "status": "已实现",
+      "current": "先保存再切换，冲突与同版本前驱处理。",
+      "target": "后续编译元数据与版本一并恢复。",
+      "task": "A-01",
+      "source": "reference/v1-design/09_RUNTIME_CONTRACTS.md",
+      "files": [
+        "server.go",
+        "manifest.go"
+      ],
+      "tests": [
+        "TestReviewExpectedRevisionConflict",
+        "TestReviewRestartRestoresAppliedRevision",
+        "TestReviewPersistenceFailureDoesNotApply"
+      ]
+    },
+    {
+      "id": "CAP-073",
+      "group": "运行与工具",
+      "capability": "Admin独立listener与CLI",
+      "status": "已实现",
+      "current": "Admin独立，runtime CLI实际操作运行实例。",
+      "target": "Panel调用相同接口，不另写一套公式。",
+      "task": "A-09",
+      "source": "reference/v1-design/09_RUNTIME_CONTRACTS.md",
+      "files": [
+        "admin.go",
+        "runtime_cli.go"
+      ],
+      "tests": [
+        "TestPublicListenerReturns404ForAdmin",
+        "TestReviewRuntimeCLIUsesRunningServer"
+      ]
+    },
+    {
+      "id": "CAP-074",
+      "group": "运行与工具",
+      "capability": "有界事件与drop计数",
+      "status": "已实现",
+      "current": "sink不无限等待/积累。",
+      "target": "新增事件同样有限。",
+      "task": "A-09",
+      "source": "reference/v1-design/09_RUNTIME_CONTRACTS.md",
+      "files": [
+        "events.go"
+      ],
+      "tests": [
+        "TestBoundedRecordingSinkDropsWhenFull",
+        "TestBoundedRecordingSinkNonBlocking"
+      ]
+    },
+    {
+      "id": "CAP-075",
+      "group": "运行与工具",
+      "capability": "完整标准评价记录",
+      "status": "目标待实现",
+      "current": "尝试事件有局部关联，不是全量持久评价数据。",
+      "target": "Decision/Plan/Attempt/Evaluation与结果ID。",
+      "task": "A-09",
+      "source": "reference/v1-design/09_RUNTIME_CONTRACTS.md",
+      "files": [
+        "events.go",
+        "listeners.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-076",
+      "group": "运行与工具",
+      "capability": "独立可选Panel",
+      "status": "目标待实现",
+      "current": "本次没有实现UI。",
+      "target": "配置/样本/Prompt/版本管理，Core-alone完整可用。",
+      "task": "A-09",
+      "source": "reference/v1-design/10_CORE_PANEL_CLI_EXTENSIONS.md",
+      "files": [
+        "admin.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-077",
+      "group": "运行与工具",
+      "capability": "样本/Prompt/能力版本合约",
+      "status": "部分实现",
+      "current": "配置Prompt和能力对象存在。",
+      "target": "样本来源、版本、索引失效与评价绑定。",
+      "task": "A-09",
+      "source": "reference/v1-design/09_RUNTIME_CONTRACTS.md",
+      "files": [
+        "types.go",
+        "manifest.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-078",
+      "group": "运行与工具",
+      "capability": "编译索引及失效矩阵",
+      "status": "部分实现",
+      "current": "当前资源解析与运行视图。",
+      "target": "路由索引/bitset/semantic/failure矩阵/变体完整预编译。",
+      "task": "A-01",
+      "source": "reference/v1-design/06_PRECOMPUTE_STANDARD.md",
+      "files": [
+        "config.go",
+        "server.go",
+        "planner.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-079",
+      "group": "运行与工具",
+      "capability": "静态扩展边界",
+      "status": "目标待实现",
+      "current": "尚无完整可选静态扩展注册体系。",
+      "target": "不引入任意脚本；固定接口与Core独立运行。",
+      "task": "A-09",
+      "source": "reference/v1-design/10_CORE_PANEL_CLI_EXTENSIONS.md",
+      "files": [
+        "types.go"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-080",
+      "group": "测试与交付",
+      "capability": "三组旧算法差分",
+      "status": "本次修正",
+      "current": "每组1557记录，差异逐项解释。",
+      "target": "新增算法继续可对照，不宣称等于真实质量。",
+      "task": "A-00",
+      "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "files": [
+        "scripts/compare-legacy-algorithms.py"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-081",
+      "group": "测试与交付",
+      "capability": "原设计完整副本",
+      "status": "本次修正",
+      "current": "33个文件逐字保留并记录摘要。",
+      "target": "不缩减旧目标来满足当前代码。",
+      "task": "A-00",
+      "source": "reference/v1-design/00_PRODUCT_NORTH_STAR.md",
+      "files": [
+        "docs/design/reference/SOURCES.json"
+      ],
+      "tests": []
+    },
+    {
+      "id": "CAP-082",
+      "group": "测试与交付",
+      "capability": "16条可运行教学路由",
+      "status": "本次修正",
+      "current": "配置/plan/本地HTTP均测试。",
+      "target": "后续目标能力加真实断言，不能只看200。",
+      "task": "A-00",
+      "source": "reference/v1-design/07_FLOW_CONTRACTS.md",
+      "files": [
+        "examples/design/config.mock.json",
+        "design_examples_test.go"
+      ],
+      "tests": [
+        "TestDesignDocumentedRoutes"
+      ]
+    },
+    {
+      "id": "CAP-083",
+      "group": "测试与交付",
+      "capability": "真实质量/费用与平台实验",
+      "status": "目标待实现",
+      "current": "本次无真实provider或生产实验。",
+      "target": "配对holdout、全调用费用、目标平台与远端CI。",
+      "task": "A-09",
+      "source": "reference/v1-design/00_PRODUCT_NORTH_STAR.md",
+      "files": [
+        "docs/design/10_TESTING_AND_MEASUREMENTS.md"
+      ],
+      "tests": []
+    }
+  ]
+}

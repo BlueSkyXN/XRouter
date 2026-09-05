@@ -1,8 +1,10 @@
 # XRouter Degradation Guard and Race Strategies
 
+当前实现与完整目标请一起读 [Race 手册](design/05_RACE_AND_ACCEPTANCE.md)：包括 selection 额外加分、efforts/replicas 计算、全退化返回和尚未实现的 hedged/流式。下面的基础公式不包含每种 selector 的全部追加项。
+
 ## 1. 背景和边界
 
-外部用户观测到部分 Codex / reasoning 模型的 `reasoning_output_tokens` 在 `516 / 1034 / 1552 / ...` 附近出现聚集。XRouter 不能证明这是上游主动降质、截断或调度分层；XRouter 只能把它当成一种**可观测的风险信号**。
+项目历史经验材料把 `reasoning_output_tokens` 在 `516 / 1034 / 1552 / ...` 附近的聚集作为一个可配置观察信号；本次没有重新开展真实 provider 实验来确认这一现象。XRouter 不能证明这是上游主动降质、截断或调度分层；XRouter 只能把它当成一种**可观测的风险信号**。
 
 XRouter v5 的设计目标不是“破解上游”，而是做一个更鲁棒的路由层：
 

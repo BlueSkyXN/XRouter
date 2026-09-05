@@ -1,0 +1,2 @@
+# Optional: only needed to rebuild the offline HTML handbook, not to run XRouter.
+mistune==3.2.1

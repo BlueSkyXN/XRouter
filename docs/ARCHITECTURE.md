@@ -63,12 +63,12 @@ The incoming `model` field can be:
 Dispatch order:
 
 ```text
+0. allowed explicit request target/targets direct override
 1. exact route match
-2. configured prefix match
-3. wildcard route name ending in '*'
-4. configured target ID
-5. default route
-6. unknown model policy
+2. longest prefix across match_prefixes and route names ending in '*'
+3. configured target ID
+4. default route
+5. unknown model policy
 ```
 
 Exact match always wins over prefix match. This prevents broad prefixes from accidentally hijacking fixed aliases.
@@ -116,3 +116,8 @@ A runtime view owns configuration, resolved endpoints, captured data keys, plann
 Direct/auto execution compiles the **already selected** target order, rather than rescoring it through another planner. Advanced flows still use their explicit strategy algorithms; TypedPlan is not a universal DAG interpreter. All actual upstream work goes through the same lease boundary, including streams and optional work. The static plan is a useful core-strategy description, not an execution replay incorporating live Judge/cache/health observations or every auxiliary call.
 
 `best_of_n_self_consistency_v1` groups canonical JSON or whitespace-normalized text and returns an original completion when a strict majority of usable samples agrees. With no majority it synthesizes through the configured aggregator, without calling the samples again. This is exact-form consistency, not a proof of semantic correctness. `allow_partial=false` rejects failed required MoA references or self-consistency samples; `true` still requires at least one usable sample. Judge-selected answers retain their original completion metadata.
+
+
+## Current versus full algorithm design
+
+The maintained [Chinese algorithm handbook](design/README.md) separates current target-based scoring from the full two-stage Model/Pool/Target design. A type or helper with a two-stage name is not evidence of live deployment selection. Pool selection, semantic probes, conditional Judge activation, request currency budgeting and several advanced flow contracts remain incomplete. The preserved target standard is not reduced to match those gaps.

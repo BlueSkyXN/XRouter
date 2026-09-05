@@ -130,3 +130,10 @@ Scope-specific validation:
 - `config.example.json` is the canonical runnable config. Examples should demonstrate specific route IDs and request override fields, not introduce a second schema.
 - Keep northbound OpenAI-compatible paths stable: `/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/healthz`, `/metrics`, `/debug/prefix-cache`.
 - If a future task asks to publish, distinguish branch push / PR from tag-driven release. Pushing code to GitHub is not the same as creating a versioned GitHub Release.
+
+
+## 算法设计接手入口（2026-09-05）
+
+先读 `docs/design/README.md`、`docs/design/09_COMPATIBILITY_MATRIX.md` 与 `docs/design/08_IMPLEMENTATION_PLAN.md`。本次交付包的当前操作入口是 `local/README_CURRENT.md`。当前公式与完整目标分开维护，不得删掉旧版目标以迁就未完成代码。Model/Pool 类型存在不等于两阶段选择已接通；map-reduce 名字存在不等于已拆任务。更改公式/激活/失败语义需写明版本和迁移，运行旧版差分与对应回归，不通过自动改 Golden 掩盖差异。
+
+新手册可运行样例在 `examples/design/`；`reference/` 是逐字保留的历史目标，不把其中旧状态当成本次完成情况。算法差分是局部行为对照，不是实际模型质量保证。

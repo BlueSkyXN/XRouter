@@ -1,0 +1,57 @@
+case_id: smart-code-tools-001
+runtime_revision: test-runtime-v1
+mode: plan
+
+request:
+  endpoint: /v1/chat/completions
+  body:
+    model: xrouter/auto
+    messages:
+      - role: user
+        content: "Debug this Go data race and propose a minimal fix."
+    tools:
+      - type: function
+        function:
+          name: read_file
+          parameters:
+            type: object
+
+runtime_state:
+  targets:
+    fast-openai-a:
+      inflight: 1
+      max_inflight: 24
+      reliability_successes: 100
+      reliability_failures: 2
+    strong-openai-a:
+      inflight: 3
+      max_inflight: 24
+      reliability_successes: 95
+      reliability_failures: 4
+  sticky: null
+  affinity: []
+
+expected:
+  matched_route: xrouter/auto
+  features:
+    has_tools: true
+    code_signal_min: 0.70
+    complexity_min: 0.50
+  eligibility:
+    ineligible: []
+  probes:
+    router_judge:
+      planned: true
+      executed: false
+      reason: plan_mode
+  selected_model: strong-reasoning
+  selected_target: strong-openai-a
+  fallback_targets:
+    - fast-openai-a
+  multi_model:
+    mode: auto
+    activated: false
+  plan:
+    root_type: invoke
+    max_calls: 2
+    max_parallel: 1

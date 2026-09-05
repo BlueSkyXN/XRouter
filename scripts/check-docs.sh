@@ -15,6 +15,11 @@ required_files=(
   ".github/workflows/release.yml"
   "docs/README.md"
   "docs/ARCHITECTURE.md"
+  "docs/design/README.md"
+  "docs/design/CAPABILITY_MATRIX.json"
+  "scripts/check-design-docs.py"
+  "scripts/compare-legacy-algorithms.py"
+  "examples/design/config.mock.json"
   "docs/CONFIGURATION.md"
   "docs/OPERATIONS.md"
   "docs/OPENAI_COMPATIBILITY.md"
@@ -55,7 +60,7 @@ import sys
 root = pathlib.Path.cwd().resolve()
 
 json_paths = [pathlib.Path("config.example.json")]
-json_paths.extend(sorted(pathlib.Path("examples").glob("*.json")))
+json_paths.extend(sorted(pathlib.Path("examples").rglob("*.json")))
 
 errors = []
 for path in json_paths:
@@ -67,6 +72,7 @@ for path in json_paths:
 
 markdown_paths = [pathlib.Path("README.md")]
 markdown_paths.extend(sorted(pathlib.Path("docs").glob("*.md")))
+markdown_paths.extend(sorted(pathlib.Path("docs/design").glob("*.md")))
 link_pattern = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
 external_prefixes = ("http://", "https://", "mailto:")
 
@@ -136,4 +142,5 @@ if errors:
     sys.exit(1)
 PY
 
+python3 scripts/check-design-docs.py
 echo "docs and repository contracts passed"

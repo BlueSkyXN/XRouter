@@ -1,8 +1,10 @@
 # XRouter Strategies
 
+For step-by-step current behavior, full target contracts and known gaps, see the [algorithm handbook](design/README.md). Flow names are retained, but not every target-design feature is implemented.
+
 ## Strategy families
 
-| Kind | Final upstream calls | Typical use |
+| Kind | Primary answering calls (excluding retries and side work) | Typical use |
 |---|---:|---|
 | `direct_alias` | 1 | Compatibility aliases and fixed provider/model mapping. |
 | `smart_router` | 1 | Automatic target selection without multi-model answer generation. |
@@ -57,7 +59,9 @@ score(target) =
   + w_capability  * capability_fit_score
   + w_sticky      * session_sticky_score
   + w_judge       * judge_score
+  + 0.12 * complexity * clamp01(target.quality)
   + keyword_rule_score
+  + metrics_health_adjustment
 ```
 
 ### Objectives
@@ -88,13 +92,16 @@ XRouter stores hashes and numeric evidence, not raw prompt prefixes.
 ### Affinity formula
 
 ```text
-cache_affinity =
-    recency_decay
-  * prefix_strength
-  * hit_evidence
-  * cached_token_evidence
-  * target.cache_support_score
+recency = 0.5 ** (age_seconds / half_life_seconds)
+strength = min(1, hits / 4)
+cached = min(1, cached_tokens / 4096)
+cache_affinity = clamp01(
+  (0.55 * recency + 0.25 * strength + 0.20 * cached)
+  * target_cache_support
+)
 ```
+
+Current keys are salted SHA256 over a selected text prefix; ordinary hits are not proof of provider cache reads. The full canonical HMAC and weak/strong evidence design remains a target, described in [chapter 3](design/03_TARGET_ROUTING.md).
 
 ## Judge router
 
@@ -151,7 +158,7 @@ Use for: answer quality tournaments, style variants, safety-sensitive answer sel
 
 ### 3. Best-of-N self-consistency
 
-Runs the same or similar targets multiple times with sampling diversity, then selects or synthesizes the most consistent answer.
+Runs a fixed set of samples with sampling diversity. Canonical JSON or whitespace-normalized text forms exact groups; a strict majority of usable samples returns an original completion. No majority triggers synthesis without resampling. Adaptive n_min/n_max and semantic/numeric normalizers remain target features.
 
 Use for: math, short reasoning, deterministic verification.
 
@@ -173,8 +180,12 @@ Use for: staged refinement with specialized models.
 
 ### 6. Map-reduce specialists
 
+**Current implementation:** this flow ID delegates to parallel synthesize. There is no actual planner/subtask expansion yet.
+
+**Retained target design, not current behavior:**
+
 ```text
-planner -> multiple specialists -> reducer
+planner -> bounded structured subtasks -> allowed specialist policies -> reducer
 ```
 
 Use for: broad analysis, multi-section documents, repo-level questions.
@@ -195,7 +206,7 @@ cheap -> mid -> strong
 
 Use for: low-cost default with escalation on failure/weak output.
 
-The cascade gate uses observable response signals only: HTTP success, incomplete/length finish reasons, optional visible-output threshold, and JSON parseability when the request asks for JSON.
+Current cascade has no currency ledger. It deduplicates the full target chain and returns the last result if none is acceptable; that result may still be a degraded HTTP 200. The cascade gate uses observable response signals only: HTTP success, incomplete/length finish reasons, optional visible-output threshold, and JSON parseability when the request asks for JSON.
 
 ### 9. Dual-path tool acting
 
@@ -205,7 +216,7 @@ Use for: agentic tasks where tool execution should remain controlled.
 
 ### 10. Shadow evaluation
 
-Primary answer returns normally. Shadow targets run off to the side for evaluation and telemetry.
+Primary answer returns normally. Shadow targets run off to the side with runtime telemetry. Persisted normalized evaluation records and an independent evaluator are not yet implemented.
 
 Use for: model migration, regression sampling, route training data.
 
@@ -223,4 +234,4 @@ XRouter v5 keeps a `race` strategy family for provider/runtime anomalies such as
 The default boundary sequence is `516 + 518(n-1)`, but both start and step are route-level config values.
 For `race.selection: fastest_acceptable`, XRouter returns the first successful non-degraded attempt and cancels remaining attempts; comparison-based selections still wait for all results.
 
-See `docs/DEGRADATION_GUARD_AND_RACE.md` for formulas and Mermaid diagrams.
+See [Race details](DEGRADATION_GUARD_AND_RACE.md) and [current/target Race contracts](design/05_RACE_AND_ACCEPTANCE.md). All current MoA/MoV wrappers require stream=false. The [flow chapter](design/04_FLOW_CONTRACTS.md) spells out partial/failure behavior and remaining requirements for all ten flows.

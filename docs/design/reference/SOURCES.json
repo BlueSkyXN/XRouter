@@ -1,0 +1,203 @@
+{
+  "purpose": "unchanged historical target specifications, not claims of current implementation",
+  "files": [
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/00_PRODUCT_NORTH_STAR.md",
+      "copy": "docs/design/reference/v1-design/00_PRODUCT_NORTH_STAR.md",
+      "bytes": 6095,
+      "sha256": "8e7888c8b804f578c08525fa26d3415bbe7ae3dfe3de71eeeee912262039d3c9"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/01_CURRENT_BASELINE_61DB4DB.md",
+      "copy": "docs/design/reference/v1-design/01_CURRENT_BASELINE_61DB4DB.md",
+      "bytes": 8481,
+      "sha256": "99031c8526c5e811255c6643e4052ae4f346ae83fc1f8dfba31494f410991377"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/02_TRACEABILITY_MATRIX.md",
+      "copy": "docs/design/reference/v1-design/02_TRACEABILITY_MATRIX.md",
+      "bytes": 7294,
+      "sha256": "93f3dbef23ab3d0ac7eba47b292a978200543a48652a24a064c4ca13647112df"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/03_TARGET_ARCHITECTURE.md",
+      "copy": "docs/design/reference/v1-design/03_TARGET_ARCHITECTURE.md",
+      "bytes": 13623,
+      "sha256": "dfb377a26a643a385c808054ae17c149be0e06be5c369539b1b1c64ed42822d5"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/04_DOMAIN_MODEL.md",
+      "copy": "docs/design/reference/v1-design/04_DOMAIN_MODEL.md",
+      "bytes": 9776,
+      "sha256": "15983b532982ca2c59b28744506dc42bfba7d88814329c3190f560bb6b6f1b68"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/05_ALGORITHM_STANDARD.md",
+      "copy": "docs/design/reference/v1-design/05_ALGORITHM_STANDARD.md",
+      "bytes": 15421,
+      "sha256": "4860005110fa383d72a20f3fde4336f415564284d0c6d93bf7a777ccf75004fb"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/06_PRECOMPUTE_STANDARD.md",
+      "copy": "docs/design/reference/v1-design/06_PRECOMPUTE_STANDARD.md",
+      "bytes": 11765,
+      "sha256": "1fbd7e73f0ebd7642619ffc85b7efa82ddcfb13c2290f959d0110c72dcc623d7"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/07_FLOW_CONTRACTS.md",
+      "copy": "docs/design/reference/v1-design/07_FLOW_CONTRACTS.md",
+      "bytes": 13930,
+      "sha256": "66c07bae5afe3f357f7644f8f616dc74eefff4f6639cf3b8b7f7e4a4030fc5d0"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/08_SCHEDULER_STANDARD.md",
+      "copy": "docs/design/reference/v1-design/08_SCHEDULER_STANDARD.md",
+      "bytes": 11290,
+      "sha256": "f6dd589ad5f4b0592129aeeb31f1eb72699dceea14bc8771e327080e89c77332"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/09_RUNTIME_CONTRACTS.md",
+      "copy": "docs/design/reference/v1-design/09_RUNTIME_CONTRACTS.md",
+      "bytes": 9298,
+      "sha256": "22465ada1e0016721cc27ec0d2e818c7fe9ce49c76a6df4dd6d0b1fce302b2f8"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/10_CORE_PANEL_CLI_EXTENSIONS.md",
+      "copy": "docs/design/reference/v1-design/10_CORE_PANEL_CLI_EXTENSIONS.md",
+      "bytes": 8186,
+      "sha256": "07628a24b398767248b1d7b034aad3cc07a77c0611a6a0ec30d7edbe12b67dd6"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/11_MIGRATION_PLAN.md",
+      "copy": "docs/design/reference/v1-design/11_MIGRATION_PLAN.md",
+      "bytes": 11899,
+      "sha256": "a4adfc3b94a01cc002c9695322c33aff76bf44d38c8afc639a7ad752f4097b83"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/12_TEST_AND_GOLDEN_STANDARD.md",
+      "copy": "docs/design/reference/v1-design/12_TEST_AND_GOLDEN_STANDARD.md",
+      "bytes": 11563,
+      "sha256": "b368552daabd7f3d0e165613e57bbe1591b4b809d002482ce9f6cc8b18a801da"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/13_DECISION_LOG.md",
+      "copy": "docs/design/reference/v1-design/13_DECISION_LOG.md",
+      "bytes": 1221,
+      "sha256": "faee13688e6a935631bca286faf477c9152d457243ddee38f92196db3c7ff397"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/README.md",
+      "copy": "docs/design/reference/v1-design/README.md",
+      "bytes": 2748,
+      "sha256": "a3ffde224d51662c04f9ea6a3be81f00cbd08d0083780a2f2818570497ac48db"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/adr/0001-core-panel-cli.md",
+      "copy": "docs/design/reference/v1-design/adr/0001-core-panel-cli.md",
+      "bytes": 743,
+      "sha256": "a8efd02d952f2e7059bc086e12aacd9fda8d8bb79ebf4765474b4a6e34ab04cb"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/adr/0002-two-stage-routing.md",
+      "copy": "docs/design/reference/v1-design/adr/0002-two-stage-routing.md",
+      "bytes": 771,
+      "sha256": "8e7f378e4721a4af73cd4f2b2cc70baa1f3e68938702f58847c58cf8b866a107"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/adr/0003-typed-plan-not-arbitrary-dag.md",
+      "copy": "docs/design/reference/v1-design/adr/0003-typed-plan-not-arbitrary-dag.md",
+      "bytes": 633,
+      "sha256": "5b7fe1f987eebc41272a9a70246b0423161cd5a02d05e5f225c8aab88d8ae728"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/adr/0004-plan-preview-execute.md",
+      "copy": "docs/design/reference/v1-design/adr/0004-plan-preview-execute.md",
+      "bytes": 621,
+      "sha256": "392a9f4cfa3fd9b3de0f2f85064ec61e8e20a38f4ed620731ec3e5fcd5d6aff2"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/adr/0005-static-extensions-first.md",
+      "copy": "docs/design/reference/v1-design/adr/0005-static-extensions-first.md",
+      "bytes": 652,
+      "sha256": "08a50180325c125009a97a9921ba4dd4fc2d096547fefd69bc85c1f2f24595e3"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/adr/0006-runtime-manifest-snapshot.md",
+      "copy": "docs/design/reference/v1-design/adr/0006-runtime-manifest-snapshot.md",
+      "bytes": 580,
+      "sha256": "a8102bb26304f52f5ccc71cdb0d7e2c9d39faada1208d29607686a3e9694113b"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/adr/0007-scheduler-required.md",
+      "copy": "docs/design/reference/v1-design/adr/0007-scheduler-required.md",
+      "bytes": 579,
+      "sha256": "f7b56b9ff2425077bee17fcc517837a1c1c7452cccc4cced733637b65e03535f"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/adr/0008-break-old-config.md",
+      "copy": "docs/design/reference/v1-design/adr/0008-break-old-config.md",
+      "bytes": 573,
+      "sha256": "98dcf63c522095d3acc29e5941969e3e68837d4c87e54a4868557a18e295474c"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/examples/algorithm-profile.v1.example.yaml",
+      "copy": "docs/design/reference/v1-design/examples/algorithm-profile.v1.example.yaml",
+      "bytes": 1208,
+      "sha256": "46cfa6386a23d0698ed40b3b86afc46bc913f7aa30d20e036e69fb621146b8c1"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/examples/event.v1.example.jsonl",
+      "copy": "docs/design/reference/v1-design/examples/event.v1.example.jsonl",
+      "bytes": 1883,
+      "sha256": "f2dbf4a73df640e74ca63fce71a0f9f3df994503039ad564d225a2fbc7a75dd7"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/examples/golden-case.v1.example.yaml",
+      "copy": "docs/design/reference/v1-design/examples/golden-case.v1.example.yaml",
+      "bytes": 1162,
+      "sha256": "c5bac78378809796cfb7ab27b6822272c71cee93e156a620c9ae019c7ca0c542"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/examples/runtime-manifest.v1.example.yaml",
+      "copy": "docs/design/reference/v1-design/examples/runtime-manifest.v1.example.yaml",
+      "bytes": 7872,
+      "sha256": "654468b34174e9d3846cfaf5c489025c18b60d46bff68df09be2c36dccb9a02a"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/templates/ADR_TEMPLATE.md",
+      "copy": "docs/design/reference/v1-design/templates/ADR_TEMPLATE.md",
+      "bytes": 226,
+      "sha256": "42e0ac9db89c287e3fbaa7adfdaf7234efd4f6b7aac114593aba94a67138a1ba"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/templates/ALGORITHM_SPEC_TEMPLATE.md",
+      "copy": "docs/design/reference/v1-design/templates/ALGORITHM_SPEC_TEMPLATE.md",
+      "bytes": 548,
+      "sha256": "662719a5567f6322bcefe20df48419cd11b5a1e28be954d0294cf2f78531f15f"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/templates/CHANGE_CHECKLIST.md",
+      "copy": "docs/design/reference/v1-design/templates/CHANGE_CHECKLIST.md",
+      "bytes": 1267,
+      "sha256": "7a72baf0453bbd71eb76e4287abed2aa249bc25fda60934d4e71ffcc3aeef429"
+    },
+    {
+      "source": "local/xrouter-v1-docset/docs/v1-design/templates/FLOW_SPEC_TEMPLATE.md",
+      "copy": "docs/design/reference/v1-design/templates/FLOW_SPEC_TEMPLATE.md",
+      "bytes": 509,
+      "sha256": "19848b9cafbd913b1aeb5d6cbf1c42326dec99d1e7531a756c04ef1d8c9e7bb2"
+    },
+    {
+      "source": "local/XROUTER_V1_LATEST_TARGET_DESIGN.md",
+      "copy": "docs/design/reference/XROUTER_V1_LATEST_TARGET_DESIGN.md",
+      "bytes": 44438,
+      "sha256": "af8adfb50119d188dc3c106042cea4f5c6821aae14b2ebe0b82ab1ca36ffd7bd"
+    },
+    {
+      "source": "local/XROUTER_V1_REWRITE_PLAN.md",
+      "copy": "docs/design/reference/XROUTER_V1_REWRITE_PLAN.md",
+      "bytes": 24329,
+      "sha256": "aee8b086f8d257f263736f9f8a96913d1a50ab507048a37388b89adac38720a6"
+    }
+  ]
+}

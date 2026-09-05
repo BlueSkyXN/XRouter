@@ -1,0 +1,364 @@
+schema_version: xrouter/v1
+revision: runtime-example-v1
+
+metadata:
+  name: XRouter example runtime
+  description: Core + Panel + CLI target architecture example
+
+server:
+  public_listen: ":8080"
+  admin_listen: "127.0.0.1:8081"
+  read_header_timeout: 10s
+  non_stream_timeout: 120s
+  stream_idle_timeout: 90s
+  max_request_body: 8MiB
+  max_direct_response_body: 16MiB
+
+limits:
+  max_inflight_requests: 128
+  request_queue_capacity: 256
+  request_queue_timeout: 2s
+  max_inflight_calls: 64
+  max_calls_per_request: 8
+  max_parallel_calls_per_request: 4
+  max_intermediate_bytes_per_request: 4MiB
+  max_background_calls_per_request: 2
+  max_background_inflight: 4
+
+providers:
+  openai-account-a:
+    kind: openai
+    base_url: https://api.openai.com/v1
+    api_key_env: OPENAI_ACCOUNT_A_KEY
+    capabilities:
+      chat_completions: true
+      responses: true
+      stateful_responses: true
+      streaming: true
+    transport:
+      response_header_timeout: 60s
+      max_connections_per_host: 64
+      max_idle_connections_per_host: 32
+    capacity:
+      priority: 10
+      weight: 2
+      max_inflight: 24
+      rpm: 500
+      tpm: 500000
+    failure_domain:
+      provider: openai
+      account: account-a
+      region: global
+
+  openrouter-account-a:
+    kind: openrouter
+    base_url: https://openrouter.ai/api/v1
+    api_key_env: OPENROUTER_ACCOUNT_A_KEY
+    capabilities:
+      chat_completions: true
+      responses: false
+      stateful_responses: false
+      streaming: true
+    capacity:
+      priority: 20
+      weight: 1
+      max_inflight: 16
+    failure_domain:
+      provider: openrouter
+      account: account-a
+      region: global
+
+models:
+  fast-general:
+    family: fast-general
+    capabilities:
+      chat: true
+      responses: true
+      tools: true
+      vision: true
+      json_object: true
+      json_schema: true
+    context_window: 128000
+    max_output_tokens: 16000
+    quality:
+      default: 0.72
+      summarization: 0.84
+      code: 0.68
+      writing: 0.78
+    uncertainty:
+      prior_strength: 20
+
+  strong-reasoning:
+    family: strong-reasoning
+    capabilities:
+      chat: true
+      responses: true
+      tools: true
+      vision: true
+      json_object: true
+      json_schema: true
+      reasoning: true
+    context_window: 256000
+    max_output_tokens: 32000
+    quality:
+      default: 0.95
+      code: 0.97
+      reasoning: 0.98
+      planning: 0.96
+    uncertainty:
+      prior_strength: 20
+
+targets:
+  fast-openai-a:
+    model: fast-general
+    provider: openai-account-a
+    upstream_model: gpt-fast
+    pricing:
+      input_per_million: 0.40
+      cached_input_per_million: 0.20
+      output_per_million: 1.60
+    priors:
+      reliability: 0.98
+      reliability_strength: 50
+      total_latency_p95: 2s
+      ttft_p95: 700ms
+    cache_support: 0.85
+
+  strong-openai-a:
+    model: strong-reasoning
+    provider: openai-account-a
+    upstream_model: gpt-strong
+    pricing:
+      input_per_million: 5.00
+      cached_input_per_million: 2.50
+      output_per_million: 15.00
+    priors:
+      reliability: 0.96
+      reliability_strength: 50
+      total_latency_p95: 8s
+      ttft_p95: 1500ms
+    cache_support: 0.80
+
+  strong-openrouter-a:
+    model: strong-reasoning
+    provider: openrouter-account-a
+    upstream_model: vendor/strong-reasoning
+    pricing:
+      input_per_million: 5.50
+      cached_input_per_million: 3.00
+      output_per_million: 16.00
+    priors:
+      reliability: 0.94
+      reliability_strength: 30
+      total_latency_p95: 10s
+      ttft_p95: 2s
+    cache_support: 0.70
+
+pools:
+  general-models:
+    type: model
+    members:
+      - fast-general
+      - strong-reasoning
+
+  strong-reasoning-deployments:
+    type: target
+    members:
+      - strong-openai-a
+      - strong-openrouter-a
+    selection:
+      algorithm: weighted_power_of_two_v1
+      soft_affinity_load_limit: 0.80
+
+feature_profiles:
+  default-v1:
+    complexity_weights:
+      length: 0.18
+      structure: 0.12
+      tools: 0.12
+      vision: 0.10
+      reasoning: 0.16
+      code: 0.14
+      planning: 0.10
+      conversation: 0.08
+    rules:
+      - id: code-debug
+        signal: code
+        any:
+          - "```"
+          - panic
+          - traceback
+          - deadlock
+          - 编译错误
+      - id: architecture
+        signal: planning
+        any:
+          - architecture
+          - design
+          - 架构
+          - 方案
+
+scoring_profiles:
+  balanced-v1:
+    algorithm: expected_utility_v1
+    model_weights:
+      quality: 0.72
+      capability: 0.18
+      task_match: 0.10
+    deployment_weights:
+      reliability: 0.27
+      cost: 0.22
+      latency: 0.20
+      cache: 0.14
+      sticky: 0.05
+      load: 0.07
+      uncertainty: 0.05
+    scales:
+      cost_usd: 0.04
+      latency: 5s
+      ambiguity_margin: 0.10
+    adjustments:
+      rule_cap: 0.15
+      semantic_cap: 0.12
+      judge_cap: 0.12
+
+acceptance_profiles:
+  normal-v1:
+    guards:
+      - type: http_success
+      - type: non_empty
+      - type: reject_incomplete
+      - type: valid_json_when_requested
+      - type: valid_tool_calls_when_requested
+
+  reasoning-boundary-v1:
+    guards:
+      - type: http_success
+      - type: non_empty
+      - type: reject_incomplete
+      - type: reasoning_token_boundary
+        start: 516
+        step: 518
+        tolerance: 0
+
+activation_profiles:
+  complex-v1:
+    algorithm: transparent_activation_score_v1
+    mode: auto
+    weights:
+      complexity: 0.35
+      ambiguity: 0.25
+      risk: 0.15
+      uncertainty: 0.10
+      task_value: 0.10
+      degradation: 0.05
+    threshold: 0.70
+    max_extra_calls: 4
+    max_extra_cost_usd: 0.10
+    max_extra_latency: 20s
+
+smart_policies:
+  balanced-v1:
+    model_pool: general-models
+    feature_profile: default-v1
+    scoring_profile: balanced-v1
+    acceptance_profile: normal-v1
+    router_judge:
+      target: fast-openai-a
+      trigger:
+        score_margin_lte: 0.05
+        complexity_gte: 0.65
+      timeout: 1200ms
+      max_adjustment: 0.12
+    fallback:
+      max_attempts: 2
+      diversify_failure_domain: true
+    multi_model:
+      mode: auto
+      activation_profile: complex-v1
+      flow: verify-then-escalate-v1
+
+flows:
+  parallel-synthesize-v1:
+    type: parallel_synthesize
+    references:
+      target_candidates:
+        - fast-openai-a
+        - strong-openai-a
+        - strong-openrouter-a
+      minimum: 2
+      maximum: 3
+      selection: diversity_aware
+    minimum_successes: 2
+    wait_policy: until_quorum_or_timeout
+    max_reference_output: 128KiB
+    reducer:
+      target: strong-openai-a
+      prompt: synthesize-v1
+    variants:
+      full:
+        max_references: 3
+      reduced:
+        max_references: 2
+      single_strong:
+        target: strong-openai-a
+
+  verify-then-escalate-v1:
+    type: verify_then_escalate
+    primary:
+      smart_policy: balanced-v1
+    verifier:
+      target: fast-openai-a
+      prompt: correctness-verifier-v1
+      timeout: 1500ms
+      pass_threshold: 0.80
+      abstain: escalate
+    escalation:
+      flow: parallel-synthesize-v1
+      context_mode: fresh_retry
+
+routes:
+  public-fast:
+    strategy:
+      type: direct
+      target: fast-openai-a
+    fallbacks:
+      - strong-openai-a
+
+  xrouter/auto:
+    strategy:
+      type: smart
+      policy: balanced-v1
+    allow_overrides:
+      - objective
+      - candidates_subset
+      - multi_model_downshift
+      - cache_hint
+      - trace
+
+  xrouter/mov/parallel-synth:
+    strategy:
+      type: flow
+      flow: parallel-synthesize-v1
+
+state:
+  sticky:
+    enabled: true
+    max_entries: 4096
+    ttl: 5m
+  affinity:
+    enabled: true
+    max_entries: 4096
+    ttl: 24h
+    prefix_mode: hash_only
+    weak_score_cap: 0.15
+    strong_score_cap: 1.0
+
+telemetry:
+  structured_logs: true
+  prometheus: true
+  events:
+    sinks:
+      - type: jsonl
+        path: ./data/xrouter-events.jsonl
+        buffer: 1024

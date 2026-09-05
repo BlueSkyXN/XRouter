@@ -2,6 +2,10 @@
 
 This directory is the maintained documentation surface for XRouter. It should describe the checked-in Go gateway, config files, workflows, and release behavior as they exist in this repository.
 
+## 中文算法与实现手册
+
+从 [算法手册](design/README.md) 进入：当前真实公式、完整目标、十类 MoV、四类 Race、运行预算、16 条可运行教学路由、83 项旧能力对照及后续实施。当前能力与目标要求分开说明，旧目标原稿逐字保留在 `design/reference/`，不代表全部已经实现。
+
 ## First Reads
 
 Read these files in order when onboarding or reviewing a change:
@@ -32,7 +36,7 @@ Read these files in order when onboarding or reviewing a change:
 |---|---|
 | [GO_ONLY_MIGRATION.md](GO_ONLY_MIGRATION.md) | What changed when the project was formalized as a Go-only root module. |
 
-Local or generated history belongs in ignored `local/` material, not in public docs, unless it has been summarized into stable product or operations guidance.
+Local execution logs and transient handoffs remain in ignored `local/`. The preserved design standards in `design/reference/` are an intentional tracked reference set with recorded original digests, so a Git-only checkout does not lose the algorithm requirements.
 
 ## Documentation Rules
 
