@@ -27,7 +27,6 @@ type Config struct {
 }
 
 // AdminConfig controls the Admin API listener and credentials.
-// FIX FIND-003: Admin must use independent listener and credentials from data plane.
 type AdminConfig struct {
 	Enabled             bool   `json:"enabled"`
 	Listen              string `json:"listen"`
@@ -57,8 +56,6 @@ type RequestOverrideConfig struct {
 	MaxShadowTargets         int  `json:"max_shadow_targets"`
 	MaxListenerTargets       int  `json:"max_listener_targets"`
 }
-
-// ========== 六层资源模型 Spec 类型（Phase 0 新增） ==========
 
 // ProviderSpec 定义厂商/协议族和 Adapter 能力（不含凭据）
 type ProviderSpec struct {
@@ -123,8 +120,6 @@ type PricingSpec struct {
 
 // CapabilityOverrides provides field-level capability overlay.
 // nil = inherit from Model; explicit true/false = override.
-// FIX FIND-007: previously used *ModelCapabilitySpec (non-pointer bools)
-// which zeroed unspecified fields and lost Chat/Reasoning.
 type CapabilityOverrides struct {
 	Chat      *bool `json:"chat,omitempty"`
 	Responses *bool `json:"responses,omitempty"`
@@ -155,8 +150,6 @@ type PoolSpec struct {
 	Targets       []string `json:"targets"`        // target_pool 成员
 	FallbackOrder []string `json:"fallback_order"` // 故障转移顺序
 }
-
-// ========== 编译后运行时视图（Phase 0 新增） ==========
 
 // ResolvedEndpoint 是编译后的账号视图（供 provider.go 消费）
 type ResolvedEndpoint struct {
@@ -206,7 +199,6 @@ type RuntimeCatalog struct {
 }
 
 // CapabilityConfig 保留供 ResolvedTarget 使用
-// FIX FIND-007: added Chat and Reasoning fields that were previously lost in Resolve.
 type CapabilityConfig struct {
 	Chat      bool `json:"chat"`
 	Responses bool `json:"responses"`
@@ -651,11 +643,7 @@ func compactJSON(v any) string {
 	if err != nil {
 		return fmt.Sprint(v)
 	}
-	var buf bytes.Buffer
-	if err := json.Compact(&buf, b); err != nil {
-		return string(b)
-	}
-	return buf.String()
+	return string(b)
 }
 
 // Resolve 把六层 spec 编译为扁平运行时视图
@@ -666,19 +654,10 @@ func (c Config) Resolve() RuntimeCatalog {
 		ByProvider: make(map[string][]string),
 	}
 
-	// Build set of disabled account IDs.
-	// FIX FIND-007: disabled accounts must be excluded from ALL executable indices.
-	disabledAccounts := make(map[string]bool)
-	for accountID, account := range c.Accounts {
-		if account.Enabled != nil && !*account.Enabled {
-			disabledAccounts[accountID] = true
-		}
-	}
-
 	// 1. 解析 Endpoints (only enabled accounts)
 	for accountID, account := range c.Accounts {
-		if disabledAccounts[accountID] {
-			continue // FIX FIND-007: skip disabled accounts
+		if account.Enabled != nil && !*account.Enabled {
+			continue
 		}
 		provider, ok := c.Providers[account.Provider]
 		if !ok {
@@ -727,17 +706,12 @@ func (c Config) Resolve() RuntimeCatalog {
 
 	// 3. 解析 Targets (skip targets whose account is disabled)
 	for targetID, target := range c.Targets {
-		// FIX FIND-007: skip targets backed by disabled accounts
-		if disabledAccounts[target.Account] {
-			continue
-		}
-
 		model, ok := c.Models[target.Model]
 		if !ok {
 			continue
 		}
 		account, ok := c.Accounts[target.Account]
-		if !ok {
+		if !ok || (account.Enabled != nil && !*account.Enabled) {
 			continue
 		}
 
@@ -758,7 +732,6 @@ func (c Config) Resolve() RuntimeCatalog {
 			cacheSupportScore = 0.5
 		}
 
-		// FIX FIND-007: field-level capability overlay preserving all 6 fields.
 		// nil = inherit from Model; explicit true/false = override.
 		caps := CapabilityConfig{
 			Chat:      model.Capabilities.Chat,

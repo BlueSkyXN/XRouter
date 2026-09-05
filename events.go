@@ -8,8 +8,6 @@ import (
 	"time"
 )
 
-// ========== Phase 2: Runtime Evidence 事件模型 ==========
-
 // EventEnvelope 是所有事件的通用信封
 type EventEnvelope struct {
 	Schema          string    `json:"schema"`            // "xrouter.event.v1"
@@ -136,8 +134,6 @@ type TypedError struct {
 	Retry   bool   `json:"retry"`   // 是否可重试
 }
 
-// ========== Event Sink 接口 ==========
-
 // EventSink 是事件输出的抽象接口
 type EventSink interface {
 	// Emit 发送事件到 sink
@@ -222,8 +218,6 @@ func (s *BoundedRecordingSink) Events() []any {
 func (s *BoundedRecordingSink) Close() error {
 	return nil
 }
-
-// ========== 事件工厂函数 ==========
 
 // NewEventEnvelope 创建事件信封
 func NewEventEnvelope(eventType, requestID string) EventEnvelope {

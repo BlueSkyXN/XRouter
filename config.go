@@ -16,7 +16,6 @@ import (
 // rejects unknown fields, empty input, multiple JSON documents, and trailing
 // non-whitespace bytes. All config entry points (LoadConfig, CLI, Admin,
 // ManifestCompiler) must call this single function.
-// FIX FIND-006: LoadConfig previously used lenient json.Unmarshal.
 func StrictDecodeConfig(data []byte) (Config, error) {
 	var cfg Config
 	if len(data) > maxConfigBytes {
@@ -134,7 +133,7 @@ func (c Config) Validate() error {
 		} else if u, err := url.Parse(base); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
 			problems = append(problems, fmt.Sprintf("account %q base_url is invalid", name))
 		}
-		// FIX FIND-006: credential_ref must have exactly one source.
+		// Multiple credential sources would make credential selection ambiguous.
 		// file is unsupported in this slice.
 		srcCount := 0
 		if account.Credential.Env != "" {

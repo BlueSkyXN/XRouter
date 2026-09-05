@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -148,7 +149,7 @@ func stringInSlice(v string, xs []string) bool {
 }
 
 func uniqueStrings(in []string) []string {
-	seen := map[string]struct{}{}
+	seen := make(map[string]struct{}, len(in))
 	out := make([]string, 0, len(in))
 	for _, s := range in {
 		s = strings.TrimSpace(s)
@@ -168,11 +169,19 @@ func truncateRunes(s string, max int) string {
 	if max <= 0 {
 		return ""
 	}
-	rs := []rune(s)
-	if len(rs) <= max {
-		return s
+	count := 0
+	for i := range s {
+		if count == max {
+			prefix := s[:i]
+			// The previous []rune conversion replaced invalid UTF-8 when truncating.
+			if !utf8.ValidString(prefix) {
+				prefix = string([]rune(prefix))
+			}
+			return prefix + "\n[truncated]"
+		}
+		count++
 	}
-	return string(rs[:max]) + "\n[truncated]"
+	return s
 }
 
 func isHopByHopHeader(name string) bool {

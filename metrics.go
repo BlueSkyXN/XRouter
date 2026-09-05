@@ -133,23 +133,29 @@ func statusClass(status int) string {
 
 func (m *Metrics) Handler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	keys := make([]string, 0, len(m.counts))
-	for k := range m.counts {
-		keys = append(keys, k)
+	type sample struct {
+		key     string
+		count   int64
+		latency time.Duration
 	}
-	sort.Strings(keys)
+	m.mu.Lock()
+	samples := make([]sample, 0, len(m.counts))
+	for key, count := range m.counts {
+		samples = append(samples, sample{key, count, m.latency[key]})
+	}
+	m.mu.Unlock()
+	// Formatting and a slow reader must not stall routing statistics updates.
+	sort.Slice(samples, func(i, j int) bool { return samples[i].key < samples[j].key })
 	var b strings.Builder
 	b.WriteString("# HELP xrouter_requests_total Total upstream attempts by route, target, and status class.\n")
 	b.WriteString("# TYPE xrouter_requests_total counter\n")
-	for _, k := range keys {
-		b.WriteString(fmt.Sprintf("xrouter_requests_total{%s} %d\n", k, m.counts[k]))
+	for _, v := range samples {
+		fmt.Fprintf(&b, "xrouter_requests_total{%s} %d\n", v.key, v.count)
 	}
 	b.WriteString("# HELP xrouter_upstream_latency_seconds_sum Sum of upstream latency.\n")
 	b.WriteString("# TYPE xrouter_upstream_latency_seconds_sum counter\n")
-	for _, k := range keys {
-		b.WriteString(fmt.Sprintf("xrouter_upstream_latency_seconds_sum{%s} %.6f\n", k, m.latency[k].Seconds()))
+	for _, v := range samples {
+		fmt.Fprintf(&b, "xrouter_upstream_latency_seconds_sum{%s} %.6f\n", v.key, v.latency.Seconds())
 	}
 	_, _ = w.Write([]byte(b.String()))
 }

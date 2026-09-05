@@ -218,57 +218,39 @@ func (s *Server) callTargetBytesUnleased(ctx context.Context, targetName string,
 
 	target, ok := s.targetByName(targetName)
 	if !ok {
-		res := UpstreamResult{TargetName: targetName, Status: 0, Duration: time.Since(start), Err: fmt.Errorf("unknown target %q", targetName)}
-
-		return res
+		return UpstreamResult{TargetName: targetName, Status: 0, Duration: time.Since(start), Err: fmt.Errorf("unknown target %q", targetName)}
 	}
 	endpoint, ok := s.endpointForTarget(target)
 	if !ok {
-		res := UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: fmt.Errorf("unknown endpoint for account %q", target.AccountID)}
-
-		return res
+		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: fmt.Errorf("unknown endpoint for account %q", target.AccountID)}
 	}
 	if !targetSupportsKind(target, endpoint, kind) {
-		res := UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: fmt.Errorf("provider %q does not support %s", target.Provider, kind)}
-
-		return res
+		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: fmt.Errorf("provider %q does not support %s", target.Provider, kind)}
 	}
 	url, err := upstreamURL(endpoint, kind)
 	if err != nil {
-		res := UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
-
-		return res
+		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
 	}
 	upBody := prepareBodyForTarget(body, target, endpoint, kind)
 	payload, err := json.Marshal(upBody)
 	if err != nil {
-		res := UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
-
-		return res
+		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
-		res := UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
-
-		return res
+		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
 	}
 	applyProviderHeaders(req, endpoint, target, incoming, body, s.cfg.RequestOverrides.Enabled && s.cfg.RequestOverrides.AllowProviderKeyOverride)
 	resp, err := s.client.Do(req)
 	if err != nil {
-		res := UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
-
-		return res
+		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
 	}
 	defer resp.Body.Close()
 	data, readErr := readLimitedResponseBody(resp.Body, s.cfg.Server.MaxUpstreamBodyBytes)
 	if readErr != nil {
-		res := UpstreamResult{TargetName: targetName, Target: target, Status: 0, Headers: flattenHeaders(resp.Header), Duration: time.Since(start), Err: readErr}
-
-		return res
+		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Headers: flattenHeaders(resp.Header), Duration: time.Since(start), Err: readErr}
 	}
-	res := UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), Body: data, Duration: time.Since(start)}
-
-	return res
+	return UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), Body: data, Duration: time.Since(start)}
 }
 
 // Emit one terminal event for the same attempt ID tracked by its lease.
@@ -461,19 +443,8 @@ func flattenHeaders(h http.Header) map[string]string {
 }
 
 func copyResponseHeaders(w http.ResponseWriter, h http.Header) {
-	blocked := map[string]struct{}{
-		"Content-Length":      {},
-		"Connection":          {},
-		"Keep-Alive":          {},
-		"Proxy-Authenticate":  {},
-		"Proxy-Authorization": {},
-		"Te":                  {},
-		"Trailer":             {},
-		"Transfer-Encoding":   {},
-		"Upgrade":             {},
-	}
 	for k, vals := range h {
-		if _, skip := blocked[k]; skip || isHopByHopHeader(k) {
+		if isHopByHopHeader(k) {
 			continue
 		}
 		for _, v := range vals {

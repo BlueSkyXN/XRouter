@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type PrefixCacheStore struct {
@@ -74,15 +75,28 @@ func (p *PrefixCacheStore) PrefixKey(body map[string]any, kind APIKind, route Ro
 	if minChars <= 0 {
 		minChars = p.cfg.MinPrefixChars
 	}
-	runes := []rune(text)
-	if len(runes) < minChars {
+	// Only the configured prefix and minimum-length boundary affect the key.
+	end, count := len(text), 0
+	if prefixChars < 0 {
+		end = prefixChars
+	}
+	for i := range text {
+		if count == prefixChars {
+			end = i
+		}
+		count++
+		if count >= minChars && count > prefixChars {
+			break
+		}
+	}
+	if count < minChars {
 		return "", false
 	}
-	if len(runes) > prefixChars {
-		runes = runes[:prefixChars]
+	prefix := text[:end]
+	if !utf8.ValidString(prefix) {
+		prefix = string([]rune(prefix))
 	}
-	// Hash only: do not keep raw prompt prefix in memory.
-	h := sha256.Sum256([]byte(p.cfg.HashSalt + "\x00" + string(runes)))
+	h := sha256.Sum256([]byte(p.cfg.HashSalt + "\x00" + prefix))
 	return hex.EncodeToString(h[:]), true
 }
 

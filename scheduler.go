@@ -337,8 +337,6 @@ func (us *UpstreamScheduler) Stats() map[string]int64 {
 	return map[string]int64{"global_inflight": int64(us.global), "acquired": us.acquired, "rejected": us.rejected, "released": us.released, "active_leases": int64(len(us.leases)), "active_requests": int64(len(us.requests))}
 }
 
-// ========== Health/Breaker/Cooldown 状态机 ==========
-
 // AccountHealth 账号健康状态
 type AccountHealth struct {
 	mu sync.RWMutex
@@ -486,8 +484,6 @@ func (ah *AccountHealth) Snapshot() map[string]any {
 	}
 }
 
-// ========== Deployment Scheduler ==========
-
 // DeploymentScheduler 部署调度器
 type DeploymentScheduler struct {
 	mu sync.RWMutex
@@ -556,7 +552,6 @@ func (ds *DeploymentScheduler) SelectTarget(ctx context.Context, candidates []st
 		return "", nil, fmt.Errorf("no available targets after health filtering")
 	}
 
-	// 按分数降序排序
 	sort.SliceStable(available, func(i, j int) bool {
 		return available[i].score > available[j].score
 	})

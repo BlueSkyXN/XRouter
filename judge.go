@@ -18,7 +18,7 @@ type judgeDecision struct {
 
 func (s *Server) judgeRouterScores(r *http.Request, body map[string]any, route RouteConfig, candidates []string) map[string]float64 {
 	out := map[string]float64{}
-	// FIX FIND-009: caller already checks/enables judge; don't re-check route.Judge.Enabled here.
+	// The caller applies request overrides before deciding whether to invoke the judge.
 	if route.Judge.Target == "" || len(candidates) == 0 {
 		return out
 	}

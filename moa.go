@@ -198,7 +198,7 @@ func applySamplingDiversity(body map[string]any, replicaIndex int) {
 	}
 	current := numberFromAny(body["temperature"])
 	if current < 0.7 {
-		body["temperature"] = 0.7 + mathMinFloat(float64(replicaIndex)*0.05, 0.3)
+		body["temperature"] = 0.7 + min(float64(replicaIndex)*0.05, 0.3)
 	}
 	if _, ok := body["top_p"]; !ok {
 		body["top_p"] = 0.95
@@ -219,11 +219,4 @@ func numberFromAny(v any) float64 {
 	default:
 		return 0
 	}
-}
-
-func mathMinFloat(a, b float64) float64 {
-	if a < b {
-		return a
-	}
-	return b
 }

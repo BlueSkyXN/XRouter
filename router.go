@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"sort"
 	"strings"
 	"time"
 )
@@ -43,96 +42,18 @@ func (r *statusRecorder) Flush() {
 }
 
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "use POST")
-		return
-	}
-	// Phase 2: 生成 request_id 并注入 context
-	startTime := time.Now()
-	requestID := requestIDFromRequest(r)
-	r = withRequestID(r, requestID)
-	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-
-	body, err := readJSONBody(rec, r, s.cfg.Server.MaxRequestBodyBytes)
-	if err != nil {
-		writeError(rec, http.StatusBadRequest, "invalid_json", err.Error())
-		return
-	}
-	model := strings.TrimSpace(getString(body, "model"))
-	if model == "" {
-		writeError(rec, http.StatusBadRequest, "missing_model", "request.model is required")
-		return
-	}
-
-	// Admission and a private scheduling ID cover judge, answer, retry and listeners.
-	if _, err := s.admission.Acquire(r.Context(), requestID, "", model); err != nil {
-		writeError(rec, 429, "admission_rejected", err.Error())
-		return
-	}
-	defer s.admission.Release("", model)
-	scheduleKey := randomID("sched_")
-	s.scheduler.AcquireRequest(scheduleKey, 32)
-	defer s.scheduler.ReleaseRequest(scheduleKey)
-	r = r.WithContext(context.WithValue(r.Context(), scheduleCtxKey{}, scheduleKey))
-	rec.Header().Set("x-request-id", requestID)
-
-	// Phase 2: 发出 RequestEvent.started
-	s.emitEvent(NewRequestEvent(requestID, "started", "", model))
-
-	// Phase 2: 请求完成时发出 RequestEvent.completed
-	defer func() {
-		completed := NewRequestEvent(requestID, "completed", "", model)
-		completed.RequestTotalMS = time.Since(startTime).Milliseconds()
-		completed.FinalStatus = rec.status
-		completed.FinalTarget = rec.Header().Get("x-xrouter-target")
-		completed.RouteID = rec.Header().Get("x-xrouter-route")
-		if rec.status >= 400 {
-			completed.Phase = "failed"
-		}
-		s.emitEvent(completed)
-	}()
-
-	decision, err := s.resolve(model, body, APIChat, r)
-	if err != nil {
-		// Phase 2: 发出 RequestEvent.failed
-		evt := NewRequestEvent(requestID, "failed", "", model)
-		evt.Error = &TypedError{Code: "route_error", Message: err.Error(), Type: "validation"}
-		s.emitEvent(evt)
-		writeError(rec, http.StatusBadRequest, "route_error", err.Error())
-		return
-	}
-	decision.RequestID = requestID
-	rec.Header().Set("x-xrouter-route", decision.RouteName)
-	event := NewDecisionEvent(requestID, decision.RouteName, model)
-	event.CandidatesOut = append([]string(nil), decision.TargetNames...)
-	if len(decision.TargetNames) > 0 {
-		event.SelectedTarget = decision.TargetNames[0]
-	}
-	event.Complexity = decision.Complexity
-	event.JudgeEnabled = decision.Route.Judge.Enabled
-	s.emitEvent(event)
-
-	if decision.Controls.DryRun {
-		s.writeDryRun(rec, decision)
-		return
-	}
-	if decision.Route.Type == "moa" {
-		s.handleMoAChat(rec, r, body, decision)
-		return
-	}
-	if decision.Route.Type == "mov" {
-		s.handleMoVChat(rec, r, body, decision)
-		return
-	}
-	s.handleDirectLike(rec, r, body, decision, APIChat)
+	s.handleInference(w, r, APIChat)
 }
 
 func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
+	s.handleInference(w, r, APIResponses)
+}
+
+func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, kind APIKind) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "use POST")
 		return
 	}
-	// Phase 2: 生成 request_id 并注入 context
 	startTime := time.Now()
 	requestID := requestIDFromRequest(r)
 	r = withRequestID(r, requestID)
@@ -161,10 +82,8 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(context.WithValue(r.Context(), scheduleCtxKey{}, scheduleKey))
 	rec.Header().Set("x-request-id", requestID)
 
-	// Phase 2: 发出 RequestEvent.started
 	s.emitEvent(NewRequestEvent(requestID, "started", "", model))
 
-	// Phase 2: 请求完成时发出 RequestEvent.completed
 	defer func() {
 		completed := NewRequestEvent(requestID, "completed", "", model)
 		completed.RequestTotalMS = time.Since(startTime).Milliseconds()
@@ -177,9 +96,8 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		s.emitEvent(completed)
 	}()
 
-	decision, err := s.resolve(model, body, APIResponses, r)
+	decision, err := s.resolve(model, body, kind, r)
 	if err != nil {
-		// Phase 2: 发出 RequestEvent.failed
 		evt := NewRequestEvent(requestID, "failed", "", model)
 		evt.Error = &TypedError{Code: "route_error", Message: err.Error(), Type: "validation"}
 		s.emitEvent(evt)
@@ -201,15 +119,25 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		s.writeDryRun(rec, decision)
 		return
 	}
-	if decision.Route.Type == "moa" {
-		s.handleMoAResponses(rec, r, body, decision)
+	if kind == APIResponses {
+		switch decision.Route.Type {
+		case "moa":
+			s.handleMoAResponses(rec, r, body, decision)
+		case "mov":
+			s.handleMoVResponses(rec, r, body, decision)
+		default:
+			s.handleResponsesDirectLike(rec, r, body, decision)
+		}
 		return
 	}
-	if decision.Route.Type == "mov" {
-		s.handleMoVResponses(rec, r, body, decision)
-		return
+	switch decision.Route.Type {
+	case "moa":
+		s.handleMoAChat(rec, r, body, decision)
+	case "mov":
+		s.handleMoVChat(rec, r, body, decision)
+	default:
+		s.handleDirectLike(rec, r, body, decision, kind)
 	}
-	s.handleResponsesDirectLike(rec, r, body, decision)
 }
 
 func (s *Server) resolve(model string, body map[string]any, kind APIKind, r *http.Request) (RouteDecision, error) {
@@ -300,37 +228,32 @@ func (s *Server) resolveRouteByModelID(modelID string) (RouteConfig, string, boo
 
 // ResolveRouteFromConfig is the single deterministic route resolver.
 // It uses exact match → longest prefix → stable name tie-break.
-// FIX FIND-009: Public, CLI, and Admin all use this same function.
 func ResolveRouteFromConfig(routes map[string]RouteConfig, modelID string) (RouteConfig, string, bool) {
 	// Exact match first.
 	if configured, ok := routes[modelID]; ok {
 		return configured, modelID, true
 	}
-	// Prefix match: longest prefix wins, stable name tie-break.
 	bestName := ""
 	bestLen := -1
 	var best RouteConfig
-	names := make([]string, 0, len(routes))
-	for name := range routes {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		route := routes[name]
-		prefixes := append([]string{}, route.MatchPrefixes...)
-		if strings.HasSuffix(name, "*") {
-			prefixes = append(prefixes, strings.TrimSuffix(name, "*"))
-		}
-		for _, prefix := range prefixes {
+	for name, route := range routes {
+		longest := -1
+		for _, prefix := range route.MatchPrefixes {
 			prefix = strings.TrimSpace(prefix)
-			if prefix == "" {
-				continue
+			if prefix != "" && strings.HasPrefix(modelID, prefix) && len(prefix) > longest {
+				longest = len(prefix)
 			}
-			if strings.HasPrefix(modelID, prefix) && (len(prefix) > bestLen || (len(prefix) == bestLen && (bestName == "" || name < bestName))) {
-				bestLen = len(prefix)
-				bestName = name
-				best = route
+		}
+		if strings.HasSuffix(name, "*") {
+			prefix := strings.TrimSpace(strings.TrimSuffix(name, "*"))
+			if prefix != "" && strings.HasPrefix(modelID, prefix) && len(prefix) > longest {
+				longest = len(prefix)
 			}
+		}
+		// Explicit tie-breaking makes map iteration order irrelevant. Empty
+		// names retain the old resolver's non-selectable sentinel behavior.
+		if longest > bestLen || (longest >= 0 && longest == bestLen && name != "" && (bestName == "" || name < bestName)) {
+			bestLen, bestName, best = longest, name, route
 		}
 	}
 	if bestName != "" {
@@ -611,7 +534,7 @@ func (s *Server) writeUpstreamResult(w http.ResponseWriter, decision RouteDecisi
 		return
 	}
 	for k, v := range result.Headers {
-		if isHopByHopHeader(k) || strings.EqualFold(k, "Content-Length") {
+		if isHopByHopHeader(k) {
 			continue
 		}
 		w.Header().Set(k, v)

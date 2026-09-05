@@ -441,7 +441,6 @@ func warnIfUnauthenticatedProviderCredentials(cfg Config, apiKeys map[string]str
 }
 
 func unauthenticatedProviderCredentialNames(cfg Config) []string {
-	// Phase 0: 凭据现在在 Accounts 中，而不是 Providers 中
 	accounts := make([]string, 0, len(cfg.Accounts))
 	for name, account := range cfg.Accounts {
 		if accountHasLoadedCredential(account) {

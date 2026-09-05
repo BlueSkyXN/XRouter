@@ -118,7 +118,6 @@ func NewServerChecked(cfg Config) (*Server, error) {
 		}
 	}
 
-	// Phase 0: 兜底解析 Runtime
 	if cfg.Runtime.Targets == nil {
 		cfg.Runtime = cfg.Resolve()
 	}
@@ -218,8 +217,6 @@ func (s *Server) SetEventSink(sink EventSink) {
 	}
 	s.eventSink = sink
 }
-
-// ========== Runtime Manifest Management (FIX FIND-001/002/004) ==========
 
 // buildRuntimeState constructs a complete RuntimeState from compiled config.
 // This is the single point where all config-derived objects are built together.

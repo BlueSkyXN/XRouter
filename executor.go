@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"time"
@@ -114,87 +113,4 @@ func (pe *PlanExecutor) Execute(ctx context.Context, plan *TypedPlan, body map[s
 		result.Err = fmt.Errorf("unsupported plan type %q", plan.PlanType)
 	}
 	return result
-}
-
-func buildRelayBody(original map[string]any, prevResult *UpstreamResult) map[string]any {
-	body := cloneTopLevelJSONMap(original)
-
-	// 将前一个结果添加到消息历史
-	if prevResult != nil && prevResult.Body != nil {
-		text := extractResponseText(prevResult.Body)
-		if text != "" {
-			if msgs, ok := body["messages"].([]any); ok {
-				msgs = append(msgs, map[string]any{"role": "assistant", "content": text})
-				body["messages"] = msgs
-			}
-		}
-	}
-
-	return body
-}
-
-// buildVerifyBody 构建验证 body
-func buildVerifyBody(original map[string]any, primaryResult *UpstreamResult) map[string]any {
-	body := cloneTopLevelJSONMap(original)
-
-	// 添加验证提示
-	primaryText := ""
-	if primaryResult != nil && primaryResult.Body != nil {
-		primaryText = extractResponseText(primaryResult.Body)
-	}
-
-	verifyPrompt := fmt.Sprintf("Verify the following response. Return JSON: {\"pass\": true/false, \"reason\": \"...\"}\n\nResponse to verify:\n%s", primaryText)
-
-	if msgs, ok := body["messages"].([]any); ok {
-		msgs = append(msgs, map[string]any{"role": "user", "content": verifyPrompt})
-		body["messages"] = msgs
-	}
-
-	body["response_format"] = map[string]any{"type": "json_object"}
-	body["temperature"] = 0
-
-	return body
-}
-
-// extractResponseText 从响应中提取文本
-func extractResponseText(body []byte) string {
-	if len(body) == 0 {
-		return ""
-	}
-
-	var resp map[string]any
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return string(body)
-	}
-
-	// Chat completion 格式
-	if choices, ok := resp["choices"].([]any); ok && len(choices) > 0 {
-		if choice, ok := choices[0].(map[string]any); ok {
-			if message, ok := choice["message"].(map[string]any); ok {
-				if content, ok := message["content"].(string); ok {
-					return content
-				}
-			}
-		}
-	}
-
-	// Responses 格式
-	if output, ok := resp["output"].([]any); ok && len(output) > 0 {
-		if item, ok := output[0].(map[string]any); ok {
-			if content, ok := item["content"].([]any); ok && len(content) > 0 {
-				if c, ok := content[0].(map[string]any); ok {
-					if text, ok := c["text"].(string); ok {
-						return text
-					}
-				}
-			}
-		}
-	}
-
-	return ""
-}
-
-// isRetryableStatus 检查状态码是否可重试
-func isRetryableStatus(status int) bool {
-	return status == 429 || status == 502 || status == 503 || status == 504
 }

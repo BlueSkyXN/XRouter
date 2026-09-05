@@ -18,8 +18,6 @@ import (
 	"time"
 )
 
-// ========== Phase 3: Manifest Compiler + Immutable Snapshot ==========
-
 // RuntimeSnapshot 是不可变的运行时配置快照
 type RuntimeSnapshot struct {
 	// Revision 信息

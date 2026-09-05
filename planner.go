@@ -8,8 +8,6 @@ import (
 	"unicode/utf8"
 )
 
-// ========== Pure Planner: current target-based routing; full two-stage design in docs/design ==========
-
 // CanonicalRequest 是规范化的请求表示
 type CanonicalRequest struct {
 	RequestID      string
@@ -134,21 +132,15 @@ const (
 	ModeExecute PlannerMode = "execute" // 正常执行
 )
 
-// ========== Pure Planner ==========
-
 // PurePlanner 是确定性、可测试的纯规划层
 // 它不得：调用上游 HTTP、启动 goroutine、更新动态状态、写 Event Sink
 type PurePlanner struct {
 	catalog *RuntimeCatalog
-	routes  map[string]RouteConfig
 }
 
 // NewPurePlanner 创建 Pure Planner
 func NewPurePlanner(catalog *RuntimeCatalog, routes map[string]RouteConfig) *PurePlanner {
-	return &PurePlanner{
-		catalog: catalog,
-		routes:  routes,
-	}
+	return &PurePlanner{catalog: catalog}
 }
 
 // BuildCanonicalRequest 构建规范化请求
@@ -161,10 +153,8 @@ func (p *PurePlanner) BuildCanonicalRequest(requestID, modelID string, body map[
 		RawBody:   body,
 	}
 
-	// 提取 stream
 	cr.Stream = getBool(body, "stream")
 
-	// 提取 temperature
 	if temp, ok := body["temperature"].(float64); ok {
 		cr.Temperature = &temp
 	}
@@ -191,7 +181,6 @@ func (p *PurePlanner) BuildCanonicalRequest(requestID, modelID string, body map[
 		}
 	}
 
-	// 提取 tools
 	if tools, ok := body["tools"].([]any); ok && len(tools) > 0 {
 		cr.HasTools = true
 		for _, t := range tools {
@@ -208,19 +197,16 @@ func (p *PurePlanner) BuildCanonicalRequest(requestID, modelID string, body map[
 		}
 	}
 
-	// 提取 tool_choice
 	if tc, ok := body["tool_choice"]; ok {
 		cr.ToolChoice = fmt.Sprintf("%v", tc)
 	}
 
-	// 提取 reasoning
 	if reasoning, ok := body["reasoning"].(map[string]any); ok {
 		cr.Reasoning = &ReasoningParams{
 			Effort: stringFromAny(reasoning["effort"]),
 		}
 	}
 
-	// 提取 messages
 	cr.Messages = extractMessages(body, kind)
 
 	return cr
@@ -349,26 +335,10 @@ func extractKeywords(text string) []string {
 	words := strings.Fields(strings.ToLower(text))
 	keywordSet := make(map[string]bool)
 
-	stopWords := map[string]bool{
-		"the": true, "a": true, "an": true, "is": true, "are": true,
-		"was": true, "were": true, "be": true, "been": true, "being": true,
-		"have": true, "has": true, "had": true, "do": true, "does": true,
-		"did": true, "will": true, "would": true, "could": true, "should": true,
-		"may": true, "might": true, "must": true, "can": true, "shall": true,
-		"to": true, "of": true, "in": true, "for": true, "on": true, "with": true,
-		"at": true, "by": true, "from": true, "as": true, "into": true, "about": true,
-		"it": true, "its": true, "this": true, "that": true, "these": true, "those": true,
-		"i": true, "you": true, "he": true, "she": true, "we": true, "they": true,
-		"me": true, "him": true, "her": true, "us": true, "them": true,
-		"and": true, "or": true, "but": true, "if": true, "then": true, "else": true,
-		"when": true, "where": true, "why": true, "how": true, "what": true, "which": true,
-		"who": true, "whom": true, "whose": true,
-	}
-
 	for _, word := range words {
 		// 清理标点
 		word = strings.Trim(word, ".,;:!?\"'()[]{}")
-		if len(word) >= 4 && !stopWords[word] {
+		if len(word) >= 4 && !isKeywordStopWord(word) {
 			keywordSet[word] = true
 		}
 	}
@@ -379,12 +349,20 @@ func extractKeywords(text string) []string {
 	}
 	sort.Strings(keywords)
 
-	// 限制数量
 	if len(keywords) > 20 {
 		keywords = keywords[:20]
 	}
 
 	return keywords
+}
+
+func isKeywordStopWord(word string) bool {
+	switch word {
+	case "were", "been", "being", "have", "does", "will", "would", "could", "should", "might", "must", "shall", "with", "from", "into", "about", "this", "that", "these", "those", "they", "them", "then", "else", "when", "where", "what", "which", "whom", "whose":
+		return true
+	default:
+		return false
+	}
 }
 
 // CheckHardEligibility 执行硬资格检查
@@ -451,15 +429,11 @@ func (p *PurePlanner) ModelRouting(eligible []string, route RouteConfig, feature
 	}
 
 	weights := defaultSmartWeights(route.Objective, route.Weights)
+	matches := matchingKeywordRules(route.KeywordRules, features.Text)
+	liveFeatures := requestFeatures{Text: features.Text, NeedsTools: features.NeedsTools, NeedsJSON: features.NeedsJSON, NeedsVision: features.NeedsVision, Complexity: features.Complexity}
 
-	// 计算最大成本和延迟（用于归一化）
 	maxCost, maxLatency := p.computeMaxCostLatency(eligible)
 
-	type scoredTarget struct {
-		Name      string
-		Score     float64
-		Breakdown ScoreBreakdown
-	}
 	scored := make([]scoredTarget, 0, len(eligible))
 
 	for _, targetID := range eligible {
@@ -468,16 +442,15 @@ func (p *PurePlanner) ModelRouting(eligible []string, route RouteConfig, feature
 			continue
 		}
 
-		target.Name = targetID
-		breakdown := p.scoreTarget(target, route, weights, features, maxCost, maxLatency, sticky == targetID)
-		scored = append(scored, scoredTarget{
-			Name:      targetID,
-			Score:     breakdown.Total,
-			Breakdown: breakdown,
-		})
+		// Static planning has no cache observation and never invokes a judge.
+		breakdown := sharedScoreBreakdown(target, weights, features.Complexity, maxCost, maxLatency, 0, 0, sticky == targetID, liveFeatures)
+		breakdown.Keyword = scoreKeywordMatches(matches, target, targetID)
+		breakdown.Components["keyword"] = breakdown.Keyword
+		breakdown.Total += breakdown.Keyword
+		result.ScoreBreakdown[targetID] = breakdown
+		scored = append(scored, scoredTarget{Name: targetID, Score: breakdown.Total})
 	}
 
-	// 按分数降序排序
 	sort.SliceStable(scored, func(i, j int) bool {
 		return scored[i].Score > scored[j].Score
 	})
@@ -485,7 +458,6 @@ func (p *PurePlanner) ModelRouting(eligible []string, route RouteConfig, feature
 	for _, st := range scored {
 		result.SelectedModels = append(result.SelectedModels, st.Name)
 		result.Scores[st.Name] = st.Score
-		result.ScoreBreakdown[st.Name] = st.Breakdown
 	}
 
 	return result
@@ -519,19 +491,6 @@ func (p *PurePlanner) computeMaxCostLatency(candidates []string) (float64, float
 
 	return maxCost, maxLatency
 }
-
-// scoreTarget 计算目标分数（可解释）
-func (p *PurePlanner) scoreTarget(target ResolvedTarget, route RouteConfig, weights SmartWeights, features *RequestFeatures, maxCost, maxLatency float64, isSticky bool) ScoreBreakdown {
-	f := requestFeatures{Text: features.Text, NeedsTools: features.NeedsTools, NeedsJSON: features.NeedsJSON, NeedsVision: features.NeedsVision, Complexity: features.Complexity}
-	// Pure planning has no cache observation and never invokes a judge.
-	b := sharedScoreBreakdown(target, weights, features.Complexity, maxCost, maxLatency, 0, 0, isSticky, f)
-	b.Keyword = keywordRuleScore(route.KeywordRules, target, target.Name, features.Text)
-	b.Components["keyword"] = b.Keyword
-	b.Total += b.Keyword
-	return b
-}
-
-// ========== Typed Plan Compiler ==========
 
 // CompileTypedPlan 编译类型化执行计划
 func (p *PurePlanner) CompileTypedPlan(route RouteConfig, modelResult *ModelRoutingResult, mode PlannerMode) *TypedPlan {
@@ -769,8 +728,6 @@ func (p *PurePlanner) estimatePlanCostLatency(plan *TypedPlan) {
 	plan.EstLatency = maxLatency
 }
 
-// ========== Plan/Preview/Execute 模式 ==========
-
 type PlanRequest struct {
 	RequestID string
 	ModelID   string
@@ -813,9 +770,10 @@ func (p *PurePlanner) Plan(req PlanRequest, route RouteConfig, sticky string) Pl
 
 	result.Eligibility = p.CheckHardEligibility(uniqueStrings(candidates), result.Features, req.APIKind)
 	if route.Type == "auto" {
+		matches := matchingKeywordRules(route.KeywordRules, result.Features.Text)
 		kept := make([]string, 0, len(result.Eligibility.Eligible))
 		for _, id := range result.Eligibility.Eligible {
-			if targetSatisfiesRequiredKeywordRules(route.KeywordRules, p.catalog.Targets[id], id, result.Features.Text) {
+			if requiredKeywordMatchesSatisfied(matches, p.catalog.Targets[id], id) {
 				kept = append(kept, id)
 			} else {
 				result.Eligibility.Filtered = append(result.Eligibility.Filtered, FilteredCandidate{Target: id, Reason: "required_keyword_rule"})
@@ -935,9 +893,10 @@ func StaticPlan(cfg Config, req PlanRequest) (PlanResult, string) {
 			sort.Strings(ids)
 		}
 		result.Eligibility = planner.CheckHardEligibility(uniqueStrings(ids), result.Features, req.APIKind)
+		matches := matchingKeywordRules(route.KeywordRules, result.Features.Text)
 		kept := []string{}
 		for _, id := range result.Eligibility.Eligible {
-			if targetSatisfiesRequiredKeywordRules(route.KeywordRules, cfg.Runtime.Targets[id], id, result.Features.Text) {
+			if requiredKeywordMatchesSatisfied(matches, cfg.Runtime.Targets[id], id) {
 				kept = append(kept, id)
 			} else {
 				result.Eligibility.Filtered = append(result.Eligibility.Filtered, FilteredCandidate{Target: id, Reason: "required_keyword_rule"})

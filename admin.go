@@ -12,8 +12,6 @@ import (
 	"time"
 )
 
-// ========== Admin API (FIX FIND-003) ==========
-
 // AdminAPI handles the independent admin listener.
 type AdminAPI struct {
 	server    *Server
@@ -134,7 +132,7 @@ func (a *AdminAPI) handleRuntimeStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleRuntimeApply applies a new manifest.
-// FIX FIND-003: path field removed; only inline manifest accepted.
+// Only inline manifests are accepted; admin clients cannot read server-side paths.
 // Bootstrap-owned fields are rejected.
 func (a *AdminAPI) handleRuntimeApply(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -275,7 +273,7 @@ func decodeAdminJSON(data []byte, v any) error {
 }
 
 // handleRuntimeExport exports the current config with secrets redacted.
-// FIX FIND-003: export uses safe DTO, no raw Config serialization.
+// Export the credential-free representation, not the runtime Config.
 func (a *AdminAPI) handleRuntimeExport(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "use GET")

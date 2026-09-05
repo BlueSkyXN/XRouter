@@ -23,8 +23,10 @@ type requestFeatures struct {
 
 func (s *Server) routeCandidates(route RouteConfig, body map[string]any, kind APIKind, sessionID string, r *http.Request, controls XRouterControls) []string {
 	features := analyzeRequest(body, kind)
-	candidates := append([]string(nil), route.Candidates...)
+	matches := matchingKeywordRules(route.KeywordRules, features.Text)
+	candidates := route.Candidates
 	if len(candidates) == 0 {
+		candidates = nil
 		for name := range s.cfg.Targets {
 			candidates = append(candidates, name)
 		}
@@ -40,7 +42,7 @@ func (s *Server) routeCandidates(route RouteConfig, body map[string]any, kind AP
 		if !targetCompatibleWithFeatures(t, features, kind) {
 			continue
 		}
-		if !targetSatisfiesRequiredKeywordRules(route.KeywordRules, t, name, features.Text) {
+		if !requiredKeywordMatchesSatisfied(matches, t, name) {
 			continue
 		}
 		filtered = append(filtered, name)
@@ -50,7 +52,7 @@ func (s *Server) routeCandidates(route RouteConfig, body map[string]any, kind AP
 	fallbacks := make([]string, 0, len(route.Fallbacks))
 	for _, name := range uniqueStrings(route.Fallbacks) {
 		t, ok := s.targetByName(name)
-		if ok && targetCompatibleWithFeatures(t, features, kind) && targetSatisfiesRequiredKeywordRules(route.KeywordRules, t, name, features.Text) {
+		if ok && targetCompatibleWithFeatures(t, features, kind) && requiredKeywordMatchesSatisfied(matches, t, name) {
 			fallbacks = append(fallbacks, name)
 		}
 	}
@@ -67,18 +69,14 @@ func (s *Server) routeCandidates(route RouteConfig, body map[string]any, kind AP
 	}
 	complexity := features.Complexity
 	maxCost, maxLatency := maxCostAndLatency(s, filtered)
-	prefixKey := ""
-	cacheScores := map[string]float64{}
+	var cacheScores map[string]float64
 	if s.prefixBK != nil && s.prefixBK.Enabled(route, controls) {
 		if key, ok := s.prefixBK.PrefixKey(body, kind, route, controls); ok {
-			prefixKey = key
 			cacheScores = s.prefixBK.Scores(key, filtered, s.cfg.Runtime.Targets, route)
 		}
 	}
-	_ = prefixKey // kept for explicit BK decision trace in future persistent traces.
-	judgeScores := map[string]float64{}
-	// BUG-001 fix: dry_run should not call upstream Judge
-	// BUG-002 fix: request judge_enabled can enable Judge even when route default is disabled
+	var judgeScores map[string]float64
+	// A dry-run must not consume a provider call.
 	if !controls.DryRun {
 		judgeEnabled := route.Judge.Enabled
 		if controls.JudgeEnabled != nil {
@@ -92,7 +90,7 @@ func (s *Server) routeCandidates(route RouteConfig, body map[string]any, kind AP
 	for _, name := range filtered {
 		t, _ := s.targetByName(name)
 		score := scoreTargetV3WithFeatures(t, route, objective, complexity, maxCost, maxLatency, cacheScores[name], judgeScores[name], stickyName == name, features)
-		score += keywordRuleScore(route.KeywordRules, t, name, features.Text)
+		score += scoreKeywordMatches(matches, t, name)
 		score += s.metrics.TargetScoreAdjustment(name, maxLatency)
 		scored = append(scored, scoredTarget{Name: name, Score: score})
 	}
@@ -146,40 +144,46 @@ func targetCompatibleWithFeatures(t ResolvedTarget, features requestFeatures, ki
 // sharedScoreBreakdown preserves the deployed v3 formula. Cache is supplied
 // evidence, never the model's advertised cache-support prior on its own.
 func sharedScoreBreakdown(t ResolvedTarget, w SmartWeights, complexity, maxCost, maxLatency, cacheScore, judgeScore float64, sticky bool, features requestFeatures) ScoreBreakdown {
-	b := ScoreBreakdown{Components: make(map[string]float64)}
-	b.Quality = clamp01(t.Quality)
-	b.Cost = 1.0 - math.Min(1, (t.CostIn+t.CostOut)/maxCost)
-	b.Latency = 1.0 - math.Min(1, t.LatencyMS/maxLatency)
-	b.Reliability = clamp01(t.Reliability)
-	b.Capability = capabilityFitScoreWithFeatures(t, features)
-	b.Cache, b.Judge = cacheScore, judgeScore
-	if sticky {
-		b.Sticky = 1
+	b := targetScore(t, w, complexity, maxCost, maxLatency, cacheScore, judgeScore, sticky, features)
+	b.Components = map[string]float64{
+		"quality":     w.Quality * b.Quality,
+		"cost":        w.Cost * b.Cost,
+		"latency":     w.Latency * b.Latency,
+		"reliability": w.Reliability * b.Reliability,
+		"capability":  w.Capability * b.Capability,
+		"cache":       w.Cache * b.Cache,
+		"judge":       w.Judge * b.Judge,
+		"sticky":      w.Sticky * b.Sticky,
+		"complexity":  0.12 * complexity * b.Quality,
 	}
-	b.Components["quality"] = w.Quality * b.Quality
-	b.Components["cost"] = w.Cost * b.Cost
-	b.Components["latency"] = w.Latency * b.Latency
-	b.Components["reliability"] = w.Reliability * b.Reliability
-	b.Components["capability"] = w.Capability * b.Capability
-	b.Components["cache"] = w.Cache * b.Cache
-	b.Components["judge"] = w.Judge * b.Judge
-	b.Components["sticky"] = w.Sticky * b.Sticky
-	b.Components["complexity"] = 0.12 * complexity * b.Quality
-	// Keep the original arithmetic order; never sum a map in nondeterministic order.
+	return b
+}
+
+// Live ranking needs only Total; diagnostic maps must not be allocated per candidate.
+func targetScore(t ResolvedTarget, w SmartWeights, complexity, maxCost, maxLatency, cacheScore, judgeScore float64, sticky bool, features requestFeatures) ScoreBreakdown {
+	b := ScoreBreakdown{
+		Quality:     clamp01(t.Quality),
+		Cost:        1.0 - math.Min(1, (t.CostIn+t.CostOut)/maxCost),
+		Latency:     1.0 - math.Min(1, t.LatencyMS/maxLatency),
+		Reliability: clamp01(t.Reliability),
+		Capability:  capabilityFitScoreWithFeatures(t, features),
+		Cache:       cacheScore, Judge: judgeScore,
+	}
+	// Preserve the deployed arithmetic order, including the conditional sticky addition.
 	b.Total = w.Quality*b.Quality + w.Cost*b.Cost + w.Latency*b.Latency + w.Reliability*b.Reliability + w.Capability*b.Capability + w.Cache*b.Cache + w.Judge*b.Judge
 	if sticky {
+		b.Sticky = 1
 		b.Total += w.Sticky
 	}
-	b.Total += b.Components["complexity"]
+	b.Total += 0.12 * complexity * b.Quality
 	return b
 }
 
 func scoreTargetV3WithFeatures(t ResolvedTarget, route RouteConfig, objective string, complexity, maxCost, maxLatency, cacheScore, judgeScore float64, sticky bool, features requestFeatures) float64 {
-	return sharedScoreBreakdown(t, defaultSmartWeights(objective, route.Weights), complexity, maxCost, maxLatency, cacheScore, judgeScore, sticky, features).Total
+	return targetScore(t, defaultSmartWeights(objective, route.Weights), complexity, maxCost, maxLatency, cacheScore, judgeScore, sticky, features).Total
 }
 
 func capabilityFitScoreWithFeatures(t ResolvedTarget, features requestFeatures) float64 {
-	score := 0.5
 	need := 0
 	fit := 0
 	if features.NeedsTools {
@@ -201,21 +205,32 @@ func capabilityFitScoreWithFeatures(t ResolvedTarget, features requestFeatures) 
 		}
 	}
 	if need == 0 {
-		return score
+		return 0.5
 	}
 	return float64(fit) / float64(need)
 }
 
-func keywordRuleScore(rules []KeywordRule, t ResolvedTarget, targetName, text string) float64 {
+func matchingKeywordRules(rules []KeywordRule, text string) []KeywordRule {
 	if len(rules) == 0 {
-		return 0
+		return nil
 	}
 	text = strings.ToLower(text)
+	matched := make([]KeywordRule, 0, len(rules))
+	for _, rule := range rules {
+		if ruleMatchesText(rule, text) {
+			matched = append(matched, rule)
+		}
+	}
+	return matched
+}
+
+func keywordRuleScore(rules []KeywordRule, t ResolvedTarget, targetName, text string) float64 {
+	return scoreKeywordMatches(matchingKeywordRules(rules, text), t, targetName)
+}
+
+func scoreKeywordMatches(rules []KeywordRule, t ResolvedTarget, targetName string) float64 {
 	score := 0.0
 	for _, rule := range rules {
-		if !ruleMatchesText(rule, text) {
-			continue
-		}
 		if !keywordRuleAppliesToTarget(rule, t, targetName) {
 			continue
 		}
@@ -229,15 +244,12 @@ func keywordRuleScore(rules []KeywordRule, t ResolvedTarget, targetName, text st
 }
 
 func targetSatisfiesRequiredKeywordRules(rules []KeywordRule, t ResolvedTarget, targetName, text string) bool {
-	if len(rules) == 0 {
-		return true
-	}
-	text = strings.ToLower(text)
+	return requiredKeywordMatchesSatisfied(matchingKeywordRules(rules, text), t, targetName)
+}
+
+func requiredKeywordMatchesSatisfied(rules []KeywordRule, t ResolvedTarget, targetName string) bool {
 	for _, rule := range rules {
-		if !rule.Require || !ruleMatchesText(rule, text) {
-			continue
-		}
-		if !keywordRuleHasTargetSelector(rule) || !keywordRuleAppliesToTarget(rule, t, targetName) {
+		if rule.Require && (!keywordRuleHasTargetSelector(rule) || !keywordRuleAppliesToTarget(rule, t, targetName)) {
 			return false
 		}
 	}
@@ -245,7 +257,14 @@ func targetSatisfiesRequiredKeywordRules(rules []KeywordRule, t ResolvedTarget, 
 }
 
 func keywordRuleHasTargetSelector(rule KeywordRule) bool {
-	return len(uniqueStrings(rule.Targets)) > 0 || len(uniqueStrings(rule.Tags)) > 0
+	for _, list := range [][]string{rule.Targets, rule.Tags} {
+		for _, value := range list {
+			if strings.TrimSpace(value) != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func keywordRuleAppliesToTarget(rule KeywordRule, t ResolvedTarget, targetName string) bool {
@@ -257,7 +276,10 @@ func keywordRuleAppliesToTarget(rule KeywordRule, t ResolvedTarget, targetName s
 			return true
 		}
 	}
-	tagSet := map[string]struct{}{}
+	if len(rule.Tags) == 0 {
+		return false
+	}
+	tagSet := make(map[string]struct{}, len(t.Tags))
 	for _, tag := range t.Tags {
 		tagSet[strings.ToLower(strings.TrimSpace(tag))] = struct{}{}
 	}
@@ -366,7 +388,6 @@ func contentToText(v any) string {
 			case string:
 				parts = append(parts, pp)
 			case map[string]any:
-				// BUG-004 fix: Recursively process nested content[] in message objects
 				if content, ok := pp["content"]; ok {
 					parts = append(parts, contentToText(content))
 				} else {
@@ -382,7 +403,6 @@ func contentToText(v any) string {
 		}
 		return strings.Join(parts, " ")
 	case map[string]any:
-		// BUG-004 fix: Also check for nested content in map
 		if content, ok := x["content"]; ok {
 			return contentToText(content)
 		}

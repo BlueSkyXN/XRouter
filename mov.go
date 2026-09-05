@@ -368,7 +368,7 @@ func (s *Server) movShadowEvaluation(ctx context.Context, r *http.Request, body 
 	d := decision
 	d.TargetNames = []string{primary}
 	res := s.callWithFallback(ctx, body, d, APIChat, r)
-	// BUG-003 fix: Removed duplicate launchShadowCalls - generic MoV handler (handleMoVChat) already calls it
+	// The protocol handler launches shadows after the selected response is available.
 	return res, nil
 }
 
@@ -525,13 +525,25 @@ func firstAvailable(first string, lists ...[]string) string {
 }
 
 func nthAvailable(n int, lists ...[]string) string {
-	var flat []string
-	for _, xs := range lists {
-		flat = append(flat, xs...)
+	if n < 0 {
+		return ""
 	}
-	flat = uniqueStrings(flat)
-	if n >= 0 && n < len(flat) {
-		return flat[n]
+	seen := make(map[string]struct{})
+	for _, list := range lists {
+		for _, value := range list {
+			value = strings.TrimSpace(value)
+			if value == "" {
+				continue
+			}
+			if _, exists := seen[value]; exists {
+				continue
+			}
+			if n == 0 {
+				return value
+			}
+			seen[value] = struct{}{}
+			n--
+		}
 	}
 	return ""
 }
