@@ -9,39 +9,81 @@ import (
 	"time"
 )
 
+// statusRecorder captures the HTTP status code written by a handler.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+// Flush forwards http.Flusher to the underlying ResponseWriter for SSE streaming.
+func (r *statusRecorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "use POST")
 		return
 	}
-	body, err := readJSONBody(w, r, s.cfg.Server.MaxRequestBodyBytes)
+	// Phase 2: 生成 request_id 并注入 context
+	startTime := time.Now()
+	requestID := requestIDFromRequest(r)
+	r = withRequestID(r, requestID)
+	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+
+	body, err := readJSONBody(rec, r, s.cfg.Server.MaxRequestBodyBytes)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		writeError(rec, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
 	model := strings.TrimSpace(getString(body, "model"))
 	if model == "" {
-		writeError(w, http.StatusBadRequest, "missing_model", "request.model is required")
+		writeError(rec, http.StatusBadRequest, "missing_model", "request.model is required")
 		return
 	}
+
+	// Phase 2: 发出 RequestEvent.started
+	s.emitEvent(NewRequestEvent(requestID, "started", "", model))
+
+	// Phase 2: 请求完成时发出 RequestEvent.completed
+	defer func() {
+		completed := NewRequestEvent(requestID, "completed", "", model)
+		completed.RequestTotalMS = time.Since(startTime).Milliseconds()
+		completed.FinalStatus = rec.status
+		s.emitEvent(completed)
+	}()
+
 	decision, err := s.resolve(model, body, APIChat, r)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "route_error", err.Error())
+		// Phase 2: 发出 RequestEvent.failed
+		evt := NewRequestEvent(requestID, "failed", "", model)
+		evt.Error = &TypedError{Code: "route_error", Message: err.Error(), Type: "validation"}
+		s.emitEvent(evt)
+		writeError(rec, http.StatusBadRequest, "route_error", err.Error())
 		return
 	}
+	decision.RequestID = requestID
+
 	if decision.Controls.DryRun {
-		s.writeDryRun(w, decision)
+		s.writeDryRun(rec, decision)
 		return
 	}
 	if decision.Route.Type == "moa" {
-		s.handleMoAChat(w, r, body, decision)
+		s.handleMoAChat(rec, r, body, decision)
 		return
 	}
 	if decision.Route.Type == "mov" {
-		s.handleMoVChat(w, r, body, decision)
+		s.handleMoVChat(rec, r, body, decision)
 		return
 	}
-	s.handleDirectLike(w, r, body, decision, APIChat)
+	s.handleDirectLike(rec, r, body, decision, APIChat)
 }
 
 func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
@@ -49,34 +91,58 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "use POST")
 		return
 	}
-	body, err := readJSONBody(w, r, s.cfg.Server.MaxRequestBodyBytes)
+	// Phase 2: 生成 request_id 并注入 context
+	startTime := time.Now()
+	requestID := requestIDFromRequest(r)
+	r = withRequestID(r, requestID)
+	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+
+	body, err := readJSONBody(rec, r, s.cfg.Server.MaxRequestBodyBytes)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		writeError(rec, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
 	model := strings.TrimSpace(getString(body, "model"))
 	if model == "" {
-		writeError(w, http.StatusBadRequest, "missing_model", "request.model is required")
+		writeError(rec, http.StatusBadRequest, "missing_model", "request.model is required")
 		return
 	}
+
+	// Phase 2: 发出 RequestEvent.started
+	s.emitEvent(NewRequestEvent(requestID, "started", "", model))
+
+	// Phase 2: 请求完成时发出 RequestEvent.completed
+	defer func() {
+		completed := NewRequestEvent(requestID, "completed", "", model)
+		completed.RequestTotalMS = time.Since(startTime).Milliseconds()
+		completed.FinalStatus = rec.status
+		s.emitEvent(completed)
+	}()
+
 	decision, err := s.resolve(model, body, APIResponses, r)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "route_error", err.Error())
+		// Phase 2: 发出 RequestEvent.failed
+		evt := NewRequestEvent(requestID, "failed", "", model)
+		evt.Error = &TypedError{Code: "route_error", Message: err.Error(), Type: "validation"}
+		s.emitEvent(evt)
+		writeError(rec, http.StatusBadRequest, "route_error", err.Error())
 		return
 	}
+	decision.RequestID = requestID
+
 	if decision.Controls.DryRun {
-		s.writeDryRun(w, decision)
+		s.writeDryRun(rec, decision)
 		return
 	}
 	if decision.Route.Type == "moa" {
-		s.handleMoAResponses(w, r, body, decision)
+		s.handleMoAResponses(rec, r, body, decision)
 		return
 	}
 	if decision.Route.Type == "mov" {
-		s.handleMoVResponses(w, r, body, decision)
+		s.handleMoVResponses(rec, r, body, decision)
 		return
 	}
-	s.handleResponsesDirectLike(w, r, body, decision)
+	s.handleResponsesDirectLike(rec, r, body, decision)
 }
 
 func (s *Server) resolve(model string, body map[string]any, kind APIKind, r *http.Request) (RouteDecision, error) {
@@ -155,19 +221,28 @@ func normalizeUnknownModelPolicy(policy string) string {
 }
 
 func (s *Server) resolveRouteByModelID(modelID string) (RouteConfig, string, bool) {
-	if configured, ok := s.cfg.Routes[modelID]; ok {
+	return ResolveRouteFromConfig(s.cfg.Routes, modelID)
+}
+
+// ResolveRouteFromConfig is the single deterministic route resolver.
+// It uses exact match → longest prefix → stable name tie-break.
+// FIX FIND-009: Public, CLI, and Admin all use this same function.
+func ResolveRouteFromConfig(routes map[string]RouteConfig, modelID string) (RouteConfig, string, bool) {
+	// Exact match first.
+	if configured, ok := routes[modelID]; ok {
 		return configured, modelID, true
 	}
+	// Prefix match: longest prefix wins, stable name tie-break.
 	bestName := ""
 	bestLen := -1
 	var best RouteConfig
-	names := make([]string, 0, len(s.cfg.Routes))
-	for name := range s.cfg.Routes {
+	names := make([]string, 0, len(routes))
+	for name := range routes {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		route := s.cfg.Routes[name]
+		route := routes[name]
 		prefixes := append([]string{}, route.MatchPrefixes...)
 		if strings.HasSuffix(name, "*") {
 			prefixes = append(prefixes, strings.TrimSuffix(name, "*"))
@@ -384,10 +459,76 @@ func (s *Server) moaRouteForAuto(autoRouteName string, route RouteConfig, contro
 func (s *Server) handleDirectLike(w http.ResponseWriter, r *http.Request, body map[string]any, decision RouteDecision, kind APIKind) {
 	stream := getBool(body, "stream")
 	sid := sessionIDWithControls(r, body, decision.Controls)
+
 	if stream {
 		s.handleStreamWithFallback(w, r, body, decision, kind, sid)
 		return
 	}
+
+	// FIX FIND-005: wire through Planner + Executor for non-streaming direct/auto.
+	if s.executor != nil && (decision.Route.Type == "direct" || decision.Route.Type == "auto") {
+		s.executeDirectOrAuto(w, r, body, decision, kind, sid)
+		return
+	}
+
+	// Legacy fallback for other route types.
+	result := s.callWithFallback(r.Context(), body, decision, kind, r)
+	if result.Err != nil && result.Status == 0 {
+		writeError(w, http.StatusBadGateway, "upstream_error", result.Err.Error())
+		return
+	}
+	if result.Status >= 200 && result.Status < 300 {
+		s.launchShadowCalls(r, body, decision, kind, result.TargetName)
+		result = s.runSerialListeners(r.Context(), r, body, decision, kind, result)
+		if sid != "" && strings.HasPrefix(decision.Route.Type, "auto") {
+			s.sticky.Set(sid, result.TargetName, time.Duration(decision.Route.StickyTTLSeconds)*time.Second)
+		}
+	}
+	s.writeUpstreamResult(w, decision, result)
+}
+
+// executeDirectOrAuto routes direct/auto requests through Planner + Executor.
+func (s *Server) executeDirectOrAuto(w http.ResponseWriter, r *http.Request, body map[string]any, decision RouteDecision, kind APIKind, sid string) {
+	// Generate plan from route decision.
+	route := decision.Route
+	planReq := PlanRequest{
+		RequestID: decision.RequestID,
+		ModelID:   decision.PublicModel,
+		Body:      body,
+		APIKind:   kind,
+		Mode:      ModeExecute,
+	}
+
+	planResult := s.planner.Plan(planReq, route, decision.RouteName)
+	if planResult.Err != nil {
+		// Fall back to legacy path if planning fails.
+		result := s.callWithFallback(r.Context(), body, decision, kind, r)
+		if result.Err != nil && result.Status == 0 {
+			writeError(w, http.StatusBadGateway, "upstream_error", result.Err.Error())
+			return
+		}
+		s.writeUpstreamResult(w, decision, result)
+		return
+	}
+
+	// Execute through the PlanExecutor (which uses Scheduler Lease).
+	execResult := s.executor.Execute(r.Context(), planResult.Plan, body, kind, r, ExecModeNormal)
+
+	if execResult.FinalResult != nil {
+		result := *execResult.FinalResult
+		if result.Status >= 200 && result.Status < 300 {
+			s.launchShadowCalls(r, body, decision, kind, result.TargetName)
+			result = s.runSerialListeners(r.Context(), r, body, decision, kind, result)
+			if sid != "" && strings.HasPrefix(decision.Route.Type, "auto") {
+				s.sticky.Set(sid, result.TargetName, time.Duration(decision.Route.StickyTTLSeconds)*time.Second)
+			}
+			s.updatePrefixCache(body, decision, kind, result)
+		}
+		s.writeUpstreamResult(w, decision, result)
+		return
+	}
+
+	// Executor produced no result — fall back to legacy path.
 	result := s.callWithFallback(r.Context(), body, decision, kind, r)
 	if result.Err != nil && result.Status == 0 {
 		writeError(w, http.StatusBadGateway, "upstream_error", result.Err.Error())
@@ -442,7 +583,7 @@ func (s *Server) handleStreamWithFallback(w http.ResponseWriter, r *http.Request
 func (s *Server) callWithFallback(ctx context.Context, body map[string]any, decision RouteDecision, kind APIKind, incoming *http.Request) UpstreamResult {
 	var last UpstreamResult
 	for _, targetName := range decision.TargetNames {
-		res := s.callTargetBytes(ctx, targetName, kind, body, incoming)
+		res := s.callTargetWithLease(ctx, targetName, kind, body, incoming, WorkClassEssential)
 		s.metrics.Record(decision.RouteName, targetName, res.Status, res.Duration)
 		last = res
 		if res.Err == nil && res.Status >= 200 && res.Status < 300 {

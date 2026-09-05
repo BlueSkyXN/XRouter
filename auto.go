@@ -62,15 +62,19 @@ func (s *Server) routeCandidates(route RouteConfig, body map[string]any, kind AP
 	if s.prefixBK != nil && s.prefixBK.Enabled(route, controls) {
 		if key, ok := s.prefixBK.PrefixKey(body, kind, route, controls); ok {
 			prefixKey = key
-			cacheScores = s.prefixBK.Scores(key, filtered, s.cfg.Targets, route)
+			cacheScores = s.prefixBK.Scores(key, filtered, s.cfg.Runtime.Targets, route)
 		}
 	}
 	_ = prefixKey // kept for explicit BK decision trace in future persistent traces.
 	judgeScores := map[string]float64{}
-	if route.Judge.Enabled {
-		if controls.JudgeEnabled != nil && !*controls.JudgeEnabled {
-			judgeScores = map[string]float64{}
-		} else {
+	// BUG-001 fix: dry_run should not call upstream Judge
+	// BUG-002 fix: request judge_enabled can enable Judge even when route default is disabled
+	if !controls.DryRun {
+		judgeEnabled := route.Judge.Enabled
+		if controls.JudgeEnabled != nil {
+			judgeEnabled = *controls.JudgeEnabled
+		}
+		if judgeEnabled {
 			judgeScores = s.judgeRouterScores(r, body, route, filtered)
 		}
 	}
@@ -112,7 +116,7 @@ func maxCostAndLatency(s *Server, candidates []string) (float64, float64) {
 	return maxCost, maxLatency
 }
 
-func targetCompatibleWithFeatures(t TargetConfig, features requestFeatures, kind APIKind) bool {
+func targetCompatibleWithFeatures(t ResolvedTarget, features requestFeatures, kind APIKind) bool {
 	if kind == APIResponses && !t.Capabilities.Responses {
 		// Chat-only targets can still be used through XRouter's Responses shim.
 		if t.Provider == "" {
@@ -131,7 +135,7 @@ func targetCompatibleWithFeatures(t TargetConfig, features requestFeatures, kind
 	return true
 }
 
-func scoreTargetV3WithFeatures(t TargetConfig, route RouteConfig, objective string, complexity, maxCost, maxLatency, cacheScore, judgeScore float64, sticky bool, features requestFeatures) float64 {
+func scoreTargetV3WithFeatures(t ResolvedTarget, route RouteConfig, objective string, complexity, maxCost, maxLatency, cacheScore, judgeScore float64, sticky bool, features requestFeatures) float64 {
 	costScore := 1.0 - math.Min(1, (t.CostIn+t.CostOut)/maxCost)
 	latencyScore := 1.0 - math.Min(1, t.LatencyMS/maxLatency)
 	quality := clamp01(t.Quality)
@@ -147,7 +151,7 @@ func scoreTargetV3WithFeatures(t TargetConfig, route RouteConfig, objective stri
 	return score
 }
 
-func capabilityFitScoreWithFeatures(t TargetConfig, features requestFeatures) float64 {
+func capabilityFitScoreWithFeatures(t ResolvedTarget, features requestFeatures) float64 {
 	score := 0.5
 	need := 0
 	fit := 0
@@ -175,7 +179,7 @@ func capabilityFitScoreWithFeatures(t TargetConfig, features requestFeatures) fl
 	return float64(fit) / float64(need)
 }
 
-func keywordRuleScore(rules []KeywordRule, t TargetConfig, targetName, text string) float64 {
+func keywordRuleScore(rules []KeywordRule, t ResolvedTarget, targetName, text string) float64 {
 	if len(rules) == 0 {
 		return 0
 	}
@@ -197,7 +201,7 @@ func keywordRuleScore(rules []KeywordRule, t TargetConfig, targetName, text stri
 	return score
 }
 
-func targetSatisfiesRequiredKeywordRules(rules []KeywordRule, t TargetConfig, targetName, text string) bool {
+func targetSatisfiesRequiredKeywordRules(rules []KeywordRule, t ResolvedTarget, targetName, text string) bool {
 	if len(rules) == 0 {
 		return true
 	}
@@ -217,7 +221,7 @@ func keywordRuleHasTargetSelector(rule KeywordRule) bool {
 	return len(uniqueStrings(rule.Targets)) > 0 || len(uniqueStrings(rule.Tags)) > 0
 }
 
-func keywordRuleAppliesToTarget(rule KeywordRule, t TargetConfig, targetName string) bool {
+func keywordRuleAppliesToTarget(rule KeywordRule, t ResolvedTarget, targetName string) bool {
 	if !keywordRuleHasTargetSelector(rule) {
 		return true
 	}
@@ -335,9 +339,14 @@ func contentToText(v any) string {
 			case string:
 				parts = append(parts, pp)
 			case map[string]any:
-				for _, key := range []string{"text", "input_text", "output_text"} {
-					if s, ok := pp[key].(string); ok {
-						parts = append(parts, s)
+				// BUG-004 fix: Recursively process nested content[] in message objects
+				if content, ok := pp["content"]; ok {
+					parts = append(parts, contentToText(content))
+				} else {
+					for _, key := range []string{"text", "input_text", "output_text"} {
+						if s, ok := pp[key].(string); ok {
+							parts = append(parts, s)
+						}
 					}
 				}
 			default:
@@ -346,6 +355,10 @@ func contentToText(v any) string {
 		}
 		return strings.Join(parts, " ")
 	case map[string]any:
+		// BUG-004 fix: Also check for nested content in map
+		if content, ok := x["content"]; ok {
+			return contentToText(content)
+		}
 		return compactJSON(x)
 	default:
 		if v == nil {

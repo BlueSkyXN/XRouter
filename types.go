@@ -4,19 +4,35 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"os"
+	"sort"
 	"strings"
 	"time"
 )
 
 type Config struct {
-	Server           ServerConfig              `json:"server"`
-	Auth             AuthConfig                `json:"auth"`
-	RequestOverrides RequestOverrideConfig     `json:"request_overrides"`
-	Routing          RoutingConfig             `json:"routing"`
-	PrefixCache      PrefixCacheConfig         `json:"prefix_cache"`
-	Providers        map[string]ProviderConfig `json:"providers"`
-	Targets          map[string]TargetConfig   `json:"targets"`
-	Routes           map[string]RouteConfig    `json:"routes"`
+	Server           ServerConfig                   `json:"server"`
+	Admin            AdminConfig                    `json:"admin"`
+	Auth             AuthConfig                     `json:"auth"`
+	RequestOverrides RequestOverrideConfig          `json:"request_overrides"`
+	Routing          RoutingConfig                  `json:"routing"`
+	PrefixCache      PrefixCacheConfig              `json:"prefix_cache"`
+	Providers        map[string]ProviderSpec        `json:"providers"`
+	Accounts         map[string]UpstreamAccountSpec `json:"accounts"`
+	Models           map[string]ModelSpec           `json:"models"`
+	Targets          map[string]TargetSpec          `json:"targets"`
+	Pools            map[string]PoolSpec            `json:"pools"`
+	Routes           map[string]RouteConfig         `json:"routes"`
+	Runtime          RuntimeCatalog                 `json:"-"`
+}
+
+// AdminConfig controls the Admin API listener and credentials.
+// FIX FIND-003: Admin must use independent listener and credentials from data plane.
+type AdminConfig struct {
+	Enabled             bool   `json:"enabled"`
+	Listen              string `json:"listen"`
+	APIKeysEnv          string `json:"api_keys_env"`
+	MaxRequestBodyBytes int64  `json:"max_request_body_bytes"`
 }
 
 type ServerConfig struct {
@@ -26,6 +42,7 @@ type ServerConfig struct {
 	MaxRequestBodyBytes  int64  `json:"max_request_body_bytes"`
 	MaxUpstreamBodyBytes int64  `json:"max_upstream_body_bytes"`
 	Debug                bool   `json:"debug"`
+	StateDir             string `json:"state_dir"` // Phase 3: Core-managed Revision Mode 的存储目录
 }
 
 type AuthConfig struct {
@@ -41,33 +58,162 @@ type RequestOverrideConfig struct {
 	MaxListenerTargets       int  `json:"max_listener_targets"`
 }
 
-type ProviderConfig struct {
-	BaseURL   string            `json:"base_url"`
-	APIKeyEnv string            `json:"api_key_env"`
-	APIKey    string            `json:"api_key"`
-	Headers   map[string]string `json:"headers"`
-	Supports  []string          `json:"supports"`
+// ========== 六层资源模型 Spec 类型（Phase 0 新增） ==========
+
+// ProviderSpec 定义厂商/协议族和 Adapter 能力（不含凭据）
+type ProviderSpec struct {
+	Kind       string   `json:"kind"`        // openai, openrouter, anthropic, gemini
+	Adapter    string   `json:"adapter"`     // openai_http_v1, openai_compatible_http_v1
+	Protocols  []string `json:"protocols"`   // chat, responses
+	ErrorClass string   `json:"error_class"` // 默认错误分类
 }
 
-type CapabilityConfig struct {
+// CredentialRef 定义凭据引用（三选一）
+type CredentialRef struct {
+	Env   string `json:"env"`   // 环境变量名
+	Value string `json:"value"` // 内联值（敏感，生产禁用）
+	File  string `json:"file"`  // 文件路径
+}
+
+// UpstreamAccountSpec 定义具体账号、Endpoint、凭据、容量
+type UpstreamAccountSpec struct {
+	Provider      string            `json:"provider"` // 引用 ProviderSpec ID
+	BaseURL       string            `json:"base_url"`
+	Credential    CredentialRef     `json:"credential_ref"`
+	Headers       map[string]string `json:"headers"`
+	Priority      int               `json:"priority"`       // 越高越优先
+	Weight        int               `json:"weight"`         // 同优先级内的权重
+	MaxInflight   int               `json:"max_inflight"`   // 并发上限
+	RPM           int               `json:"rpm"`            // 每分钟请求数上限
+	TPM           int               `json:"tpm"`            // 每分钟 token 数上限
+	Enabled       *bool             `json:"enabled"`        // nil 视为 true
+	FailureDomain string            `json:"failure_domain"` // provider/account/region/endpoint
+}
+
+// ModelCapabilitySpec 定义模型能力（保留 CapabilityConfig 字段名兼容）
+type ModelCapabilitySpec struct {
+	Chat      bool `json:"chat"`
+	Responses bool `json:"responses"`
 	Tools     bool `json:"tools"`
 	Vision    bool `json:"vision"`
 	JSON      bool `json:"json"`
-	Responses bool `json:"responses"`
+	Reasoning bool `json:"reasoning"`
 }
 
-type TargetConfig struct {
-	Provider          string           `json:"provider"`
-	Model             string           `json:"model"`
+// ModelSpec 定义逻辑模型能力和质量画像（与账号无关）
+type ModelSpec struct {
+	Family            string              `json:"family"`
+	ContextWindow     int                 `json:"context_window"`
+	MaxOutputTokens   int                 `json:"max_output_tokens"`
+	Capabilities      ModelCapabilitySpec `json:"capabilities"`
+	Quality           float64             `json:"quality"`     // 0.0-1.0
+	Reliability       float64             `json:"reliability"` // 0.0-1.0
+	LatencyMS         float64             `json:"latency_ms"`
+	CacheSupportScore float64             `json:"cache_support_score"` // 0.0-1.0
+	UncertaintyPrior  float64             `json:"uncertainty_prior"`   // 0.0-1.0
+	QualityPriors     map[string]float64  `json:"quality_priors"`      // task-specific
+}
+
+// PricingSpec 定义定价
+type PricingSpec struct {
+	CostIn   float64 `json:"cost_in"`  // 每 1K input tokens
+	CostOut  float64 `json:"cost_out"` // 每 1K output tokens
+	Currency string  `json:"currency"` // USD
+}
+
+// CapabilityOverrides provides field-level capability overlay.
+// nil = inherit from Model; explicit true/false = override.
+// FIX FIND-007: previously used *ModelCapabilitySpec (non-pointer bools)
+// which zeroed unspecified fields and lost Chat/Reasoning.
+type CapabilityOverrides struct {
+	Chat      *bool `json:"chat,omitempty"`
+	Responses *bool `json:"responses,omitempty"`
+	Tools     *bool `json:"tools,omitempty"`
+	Vision    *bool `json:"vision,omitempty"`
+	JSON      *bool `json:"json,omitempty"`
+	Reasoning *bool `json:"reasoning,omitempty"`
+}
+
+// TargetSpec 定义 Model 在 Account 上的可执行绑定
+type TargetSpec struct {
+	Model               string               `json:"model"`          // 引用 ModelSpec ID
+	Account             string               `json:"account"`        // 引用 UpstreamAccountSpec ID
+	UpstreamModel       string               `json:"upstream_model"` // 上游实际模型名
+	Protocol            string               `json:"protocol"`       // chat, responses
+	Pricing             PricingSpec          `json:"pricing"`
+	CapabilityOverrides *CapabilityOverrides `json:"capability_overrides"` // 字段级覆盖 Model 能力
+	Tags                []string             `json:"tags"`
+	ExtraBody           map[string]any       `json:"extra_body"`
+	MaxInflight         int                  `json:"max_inflight"`   // Target 级并发覆盖
+	FailureDomain       string               `json:"failure_domain"` // Target 级故障域覆盖
+}
+
+// PoolSpec 定义 Model Pool 或 Deployment Pool
+type PoolSpec struct {
+	Kind          string   `json:"kind"`           // model_pool, target_pool
+	Models        []string `json:"models"`         // model_pool 成员
+	Targets       []string `json:"targets"`        // target_pool 成员
+	FallbackOrder []string `json:"fallback_order"` // 故障转移顺序
+}
+
+// ========== 编译后运行时视图（Phase 0 新增） ==========
+
+// ResolvedEndpoint 是编译后的账号视图（供 provider.go 消费）
+type ResolvedEndpoint struct {
+	ProviderID    string            `json:"provider_id"`
+	AccountID     string            `json:"account_id"`
+	BaseURL       string            `json:"base_url"`
+	APIKey        string            `json:"api_key"`     // 从 CredentialRef 解析
+	APIKeyEnv     string            `json:"api_key_env"` // 从 CredentialRef 解析
+	Headers       map[string]string `json:"headers"`
+	Supports      []string          `json:"supports"` // 从 ProviderSpec.Protocols
+	Priority      int               `json:"priority"`
+	Weight        int               `json:"weight"`
+	MaxInflight   int               `json:"max_inflight"`
+	FailureDomain string            `json:"failure_domain"`
+}
+
+// ResolvedTarget 是编译后的目标视图（供 auto.go/prefix_cache.go/router.go 消费）
+// 字段来源注释：
+// - Name, Provider, Model, AccountID, ModelID, Protocol: from TargetSpec + AccountSpec
+// - Quality, Reliability, LatencyMS, CacheSupportScore: from ModelSpec (with defaults)
+// - CostIn, CostOut: from TargetSpec.Pricing
+// - Capabilities: from ModelSpec.Capabilities ⊕ TargetSpec.CapabilityOverrides
+// - Tags, ExtraBody: from TargetSpec
+type ResolvedTarget struct {
+	Name              string           `json:"name"`
+	Provider          string           `json:"provider"` // provider ID（不是 account ID）
+	Model             string           `json:"model"`    // upstream_model（为空则回落 model_id）
+	AccountID         string           `json:"account_id"`
+	ModelID           string           `json:"model_id"`
+	Protocol          string           `json:"protocol"`
 	Quality           float64          `json:"quality"`
 	CostIn            float64          `json:"cost_in"`
 	CostOut           float64          `json:"cost_out"`
 	LatencyMS         float64          `json:"latency_ms"`
 	Reliability       float64          `json:"reliability"`
 	CacheSupportScore float64          `json:"cache_support_score"`
-	Capabilities      CapabilityConfig `json:"capabilities"`
+	Capabilities      CapabilityConfig `json:"capabilities"` // 保留旧类型，字段等价
 	Tags              []string         `json:"tags"`
 	ExtraBody         map[string]any   `json:"extra_body"`
+}
+
+// RuntimeCatalog 是加载期预编译的不可变索引
+type RuntimeCatalog struct {
+	Endpoints  map[string]ResolvedEndpoint // key = account ID
+	Targets    map[string]ResolvedTarget   // key = target ID（与旧 s.cfg.Targets 同键）
+	ByProvider map[string][]string         // provider ID → account IDs，按 priority 降序
+}
+
+// CapabilityConfig 保留供 ResolvedTarget 使用
+// FIX FIND-007: added Chat and Reasoning fields that were previously lost in Resolve.
+type CapabilityConfig struct {
+	Chat      bool `json:"chat"`
+	Responses bool `json:"responses"`
+	Tools     bool `json:"tools"`
+	Vision    bool `json:"vision"`
+	JSON      bool `json:"json"`
+	Reasoning bool `json:"reasoning"`
 }
 
 type RouteConfig struct {
@@ -225,7 +371,7 @@ const (
 
 type UpstreamResult struct {
 	TargetName string
-	Target     TargetConfig
+	Target     ResolvedTarget
 	Status     int
 	Headers    map[string]string
 	Body       []byte
@@ -242,6 +388,7 @@ type RouteDecision struct {
 	IsVirtual   bool
 	Controls    XRouterControls
 	Complexity  float64
+	RequestID   string // Phase 2: 请求级关联 ID
 }
 
 type ResponseError struct {
@@ -302,10 +449,19 @@ func (c *Config) applyDefaults() {
 		c.PrefixCache.UpdateFromUsage = &enabled
 	}
 	if c.Providers == nil {
-		c.Providers = map[string]ProviderConfig{}
+		c.Providers = map[string]ProviderSpec{}
+	}
+	if c.Accounts == nil {
+		c.Accounts = map[string]UpstreamAccountSpec{}
+	}
+	if c.Models == nil {
+		c.Models = map[string]ModelSpec{}
 	}
 	if c.Targets == nil {
-		c.Targets = map[string]TargetConfig{}
+		c.Targets = map[string]TargetSpec{}
+	}
+	if c.Pools == nil {
+		c.Pools = map[string]PoolSpec{}
 	}
 	if c.Routes == nil {
 		c.Routes = map[string]RouteConfig{}
@@ -374,21 +530,7 @@ func (c *Config) applyDefaults() {
 		}
 		c.Routes[k] = r
 	}
-	for k, t := range c.Targets {
-		if t.Quality == 0 {
-			t.Quality = 0.5
-		}
-		if t.Reliability == 0 {
-			t.Reliability = 0.95
-		}
-		if t.LatencyMS == 0 {
-			t.LatencyMS = 1500
-		}
-		if t.CacheSupportScore == 0 {
-			t.CacheSupportScore = 0.5
-		}
-		c.Targets[k] = t
-	}
+	// Target 默认值已迁入 Resolve() 方法（从 ModelSpec 读取）
 }
 
 func effectiveParallelism(configured, workItems int) int {
@@ -478,25 +620,6 @@ func defaultSmartWeights(objective string, w SmartWeights) SmartWeights {
 	}
 }
 
-func (p ProviderConfig) supports(kind APIKind) bool {
-	for _, s := range p.Supports {
-		if strings.EqualFold(s, string(kind)) {
-			return true
-		}
-	}
-	return false
-}
-
-func (t TargetConfig) supports(kind APIKind) bool {
-	if kind == APIChat {
-		return true
-	}
-	if kind == APIResponses {
-		return t.Capabilities.Responses
-	}
-	return false
-}
-
 func cloneJSONMap(in map[string]any) map[string]any {
 	if in == nil {
 		return map[string]any{}
@@ -533,4 +656,162 @@ func compactJSON(v any) string {
 		return string(b)
 	}
 	return buf.String()
+}
+
+// Resolve 把六层 spec 编译为扁平运行时视图
+func (c Config) Resolve() RuntimeCatalog {
+	catalog := RuntimeCatalog{
+		Endpoints:  make(map[string]ResolvedEndpoint),
+		Targets:    make(map[string]ResolvedTarget),
+		ByProvider: make(map[string][]string),
+	}
+
+	// Build set of disabled account IDs.
+	// FIX FIND-007: disabled accounts must be excluded from ALL executable indices.
+	disabledAccounts := make(map[string]bool)
+	for accountID, account := range c.Accounts {
+		if account.Enabled != nil && !*account.Enabled {
+			disabledAccounts[accountID] = true
+		}
+	}
+
+	// 1. 解析 Endpoints (only enabled accounts)
+	for accountID, account := range c.Accounts {
+		if disabledAccounts[accountID] {
+			continue // FIX FIND-007: skip disabled accounts
+		}
+		provider, ok := c.Providers[account.Provider]
+		if !ok {
+			continue // 引用缺失，跳过（严格性交给 Validate）
+		}
+
+		endpoint := ResolvedEndpoint{
+			ProviderID:    account.Provider,
+			AccountID:     accountID,
+			BaseURL:       account.BaseURL,
+			Headers:       account.Headers,
+			Supports:      provider.Protocols,
+			Priority:      account.Priority,
+			Weight:        account.Weight,
+			MaxInflight:   account.MaxInflight,
+			FailureDomain: account.FailureDomain,
+		}
+
+		// 解析凭据
+		if account.Credential.Env != "" {
+			endpoint.APIKeyEnv = account.Credential.Env
+			endpoint.APIKey = os.Getenv(account.Credential.Env)
+		} else if account.Credential.Value != "" {
+			endpoint.APIKey = account.Credential.Value
+		}
+
+		catalog.Endpoints[accountID] = endpoint
+		catalog.ByProvider[account.Provider] = append(catalog.ByProvider[account.Provider], accountID)
+	}
+
+	// 2. 按 priority 降序排序 ByProvider
+	for providerID := range catalog.ByProvider {
+		accounts := catalog.ByProvider[providerID]
+		sort.Slice(accounts, func(i, j int) bool {
+			ei := catalog.Endpoints[accounts[i]]
+			ej := catalog.Endpoints[accounts[j]]
+			if ei.Priority != ej.Priority {
+				return ei.Priority > ej.Priority
+			}
+			return ei.Weight > ej.Weight
+		})
+	}
+
+	// 3. 解析 Targets (skip targets whose account is disabled)
+	for targetID, target := range c.Targets {
+		// FIX FIND-007: skip targets backed by disabled accounts
+		if disabledAccounts[target.Account] {
+			continue
+		}
+
+		model, ok := c.Models[target.Model]
+		if !ok {
+			continue
+		}
+		account, ok := c.Accounts[target.Account]
+		if !ok {
+			continue
+		}
+
+		quality := model.Quality
+		if quality == 0 {
+			quality = 0.5
+		}
+		reliability := model.Reliability
+		if reliability == 0 {
+			reliability = 0.95
+		}
+		latencyMS := model.LatencyMS
+		if latencyMS == 0 {
+			latencyMS = 1500
+		}
+		cacheSupportScore := model.CacheSupportScore
+		if cacheSupportScore == 0 {
+			cacheSupportScore = 0.5
+		}
+
+		// FIX FIND-007: field-level capability overlay preserving all 6 fields.
+		// nil = inherit from Model; explicit true/false = override.
+		caps := CapabilityConfig{
+			Chat:      model.Capabilities.Chat,
+			Responses: model.Capabilities.Responses,
+			Tools:     model.Capabilities.Tools,
+			Vision:    model.Capabilities.Vision,
+			JSON:      model.Capabilities.JSON,
+			Reasoning: model.Capabilities.Reasoning,
+		}
+		if ov := target.CapabilityOverrides; ov != nil {
+			if ov.Chat != nil {
+				caps.Chat = *ov.Chat
+			}
+			if ov.Responses != nil {
+				caps.Responses = *ov.Responses
+			}
+			if ov.Tools != nil {
+				caps.Tools = *ov.Tools
+			}
+			if ov.Vision != nil {
+				caps.Vision = *ov.Vision
+			}
+			if ov.JSON != nil {
+				caps.JSON = *ov.JSON
+			}
+			if ov.Reasoning != nil {
+				caps.Reasoning = *ov.Reasoning
+			}
+		}
+
+		// upstream_model 为空则回落 model_id
+		upstreamModel := target.UpstreamModel
+		if upstreamModel == "" {
+			upstreamModel = target.Model
+		}
+
+		resolved := ResolvedTarget{
+			Name:              targetID,
+			Provider:          account.Provider,
+			Model:             upstreamModel,
+			AccountID:         target.Account,
+			ModelID:           target.Model,
+			Protocol:          target.Protocol,
+			Quality:           quality,
+			CostIn:            target.Pricing.CostIn,
+			CostOut:           target.Pricing.CostOut,
+			LatencyMS:         latencyMS,
+			Reliability:       reliability,
+			CacheSupportScore: cacheSupportScore,
+			Capabilities:      caps,
+			Tags:              target.Tags,
+			ExtraBody:         target.ExtraBody,
+		}
+
+		catalog.Targets[targetID] = resolved
+	}
+
+	return catalog
 }

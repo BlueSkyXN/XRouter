@@ -72,7 +72,7 @@ func (s *Server) movSerialBoundaryEscalate(ctx context.Context, r *http.Request,
 		return UpstreamResult{}, fmt.Errorf("serial_boundary_escalate requires target/candidates")
 	}
 	body0 := bodyWithRaceVariant(body, "")
-	first := s.callTargetBytes(ctx, primary, APIChat, body0, r)
+	first := s.callTargetWithLease(ctx, primary, APIChat, body0, r, WorkClassEssential)
 	s.metrics.Record(decision.RouteName+"/race-primary", primary, first.Status, first.Duration)
 	attempts := []raceAttempt{{Index: 0, Target: primary, Replica: 1, Result: first, Metrics: metricsFromResult(first, route.Race)}}
 	attempts[0].Succeeded = raceSucceeded(attempts[0].Result)
@@ -91,7 +91,7 @@ func (s *Server) movSerialBoundaryEscalate(ctx context.Context, r *http.Request,
 		if target == "" || target == primary {
 			continue
 		}
-		res := s.callTargetBytes(ctx, target, APIChat, bodyWithRaceVariant(body, ""), r)
+		res := s.callTargetWithLease(ctx, target, APIChat, bodyWithRaceVariant(body, ""), r, WorkClassEnhancement)
 		s.metrics.Record(decision.RouteName+"/race-escalate", target, res.Status, res.Duration)
 		att := raceAttempt{Index: idx, Target: target, Replica: 1, Result: res, Metrics: metricsFromResult(res, route.Race)}
 		att.Succeeded = raceSucceeded(att.Result)
@@ -184,7 +184,7 @@ func (s *Server) runFastestAcceptableRaceAttempts(ctx context.Context, r *http.R
 func (s *Server) runOneRaceAttempt(ctx context.Context, r *http.Request, body map[string]any, route RouteConfig, routeName string, index int, p racePlan) raceAttempt {
 	att := raceAttempt{Index: index, Target: p.Target, Effort: p.Effort, Replica: p.Replica}
 	variant := bodyWithRaceVariant(body, p.Effort)
-	res := s.callTargetBytes(ctx, p.Target, APIChat, variant, r)
+	res := s.callTargetWithLease(ctx, p.Target, APIChat, variant, r, WorkClassEssential)
 	s.metrics.Record(routeName+"/race", p.Target, res.Status, res.Duration)
 	att.Result = res
 	att.Metrics = metricsFromResult(res, route.Race)

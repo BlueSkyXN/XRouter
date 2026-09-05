@@ -92,6 +92,10 @@ func applyControlsToRoute(route RouteConfig, c XRouterControls) RouteConfig {
 	if c.MultiModel != "" {
 		route.MultiModel = c.MultiModel
 	}
+	// FIX FIND-009: propagate judge_enabled override to route.
+	if c.JudgeEnabled != nil {
+		route.Judge.Enabled = *c.JudgeEnabled
+	}
 	return route
 }
 

@@ -11,11 +11,17 @@ func testStrategyServer() *Server {
 	cfg := Config{
 		RequestOverrides: RequestOverrideConfig{Enabled: true},
 		PrefixCache:      PrefixCacheConfig{Enabled: true, MaxEntries: 64, TTLSeconds: 3600, PrefixChars: 512, MinPrefixChars: 1, RecencyHalfLifeSec: 600},
-		Providers:        map[string]ProviderConfig{"openai": {BaseURL: "http://127.0.0.1", Supports: []string{"chat", "responses"}}},
-		Targets: map[string]TargetConfig{
-			"cheap": {Provider: "openai", Model: "cheap-model", Quality: 0.35, CostIn: 0.1, CostOut: 0.1, LatencyMS: 200, Reliability: 0.98, CacheSupportScore: 1, Capabilities: CapabilityConfig{Tools: true, JSON: true, Responses: true}, Tags: []string{"cheap"}},
-			"smart": {Provider: "openai", Model: "smart-model", Quality: 0.95, CostIn: 2, CostOut: 4, LatencyMS: 1500, Reliability: 0.96, CacheSupportScore: 0.6, Capabilities: CapabilityConfig{Tools: true, JSON: true, Responses: true}, Tags: []string{"code", "reasoning"}},
+		Providers:        map[string]ProviderSpec{"openai": {Kind: "openai", Adapter: "openai_http_v1", Protocols: []string{"chat", "responses"}}},
+		Accounts:         map[string]UpstreamAccountSpec{"openai-main": {Provider: "openai", BaseURL: "http://127.0.0.1", Credential: CredentialRef{Value: "test-key"}, Priority: 100}},
+		Models: map[string]ModelSpec{
+			"cheap-model": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true, Responses: true, Tools: true, JSON: true}, Quality: 0.35, Reliability: 0.98, LatencyMS: 200, CacheSupportScore: 1},
+			"smart-model": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true, Responses: true, Tools: true, JSON: true}, Quality: 0.95, Reliability: 0.96, LatencyMS: 1500, CacheSupportScore: 0.6},
 		},
+		Targets: map[string]TargetSpec{
+			"cheap": {Model: "cheap-model", Account: "openai-main", UpstreamModel: "cheap-model", Protocol: "chat", Pricing: PricingSpec{CostIn: 0.1, CostOut: 0.1}, Tags: []string{"cheap"}},
+			"smart": {Model: "smart-model", Account: "openai-main", UpstreamModel: "smart-model", Protocol: "chat", Pricing: PricingSpec{CostIn: 2, CostOut: 4}, Tags: []string{"code", "reasoning"}},
+		},
+		Pools: make(map[string]PoolSpec),
 		Routes: map[string]RouteConfig{
 			"xrouter/auto":       {Kind: "smart_router", Candidates: []string{"cheap", "smart"}, Objective: "quality", PrefixCache: PrefixCacheRouteConfig{Weight: 1.5}, Weights: SmartWeights{Quality: 0.25, Cost: 0.05, Latency: 0.05, Reliability: 0.05, Capability: 0.05, Cache: 1.5}},
 			"xrouter/code/*":     {Kind: "smart_router", MatchPrefixes: []string{"xrouter/code/"}, Candidates: []string{"smart", "cheap"}, KeywordRules: []KeywordRule{{Any: []string{"rust", "debug"}, Tags: []string{"code"}, Boost: 0.5}}},
@@ -66,7 +72,7 @@ func TestPrefixCacheBookkeepingCanChangeSmartOrder(t *testing.T) {
 	if !ok {
 		t.Fatal("expected prefix key")
 	}
-	s.prefixBK.Touch(key, "cheap", s.cfg.Targets["cheap"], 4096)
+	s.prefixBK.Touch(key, "cheap", s.cfg.Runtime.Targets["cheap"], 4096)
 	ordered := s.routeCandidates(route, body, APIChat, "", r, controls)
 	if len(ordered) == 0 || ordered[0] != "cheap" {
 		t.Fatalf("expected cache-affine cheap first, got %v", ordered)
@@ -120,9 +126,10 @@ func TestToolChoiceNoneDoesNotRequireToolCapability(t *testing.T) {
 
 func TestSmartRouterRejectsWhenHardFiltersRemoveAllCandidates(t *testing.T) {
 	s := testStrategyServer()
-	cheap := s.cfg.Targets["cheap"]
+	// Phase 0: 修改 Runtime.Targets 中的 Capabilities（而不是 spec 类型）
+	cheap := s.cfg.Runtime.Targets["cheap"]
 	cheap.Capabilities.Tools = false
-	s.cfg.Targets["cheap"] = cheap
+	s.cfg.Runtime.Targets["cheap"] = cheap
 	s.cfg.Routes["xrouter/tools"] = RouteConfig{Type: "auto", Kind: "auto", Candidates: []string{"cheap"}}
 	body := map[string]any{
 		"model":    "xrouter/tools",
@@ -167,12 +174,20 @@ func TestJudgeCandidatesLimitJudgeScoringScope(t *testing.T) {
 	}))
 	defer upstream.Close()
 	cfg := Config{
-		Providers: map[string]ProviderConfig{"openai": {BaseURL: upstream.URL, Supports: []string{"chat"}}},
-		Targets: map[string]TargetConfig{
-			"cheap": {Provider: "openai", Model: "cheap-model"},
-			"smart": {Provider: "openai", Model: "smart-model"},
-			"judge": {Provider: "openai", Model: "judge-model"},
+		Providers: map[string]ProviderSpec{"openai": {Kind: "openai", Adapter: "openai_http_v1", Protocols: []string{"chat"}}},
+		Accounts:  map[string]UpstreamAccountSpec{"openai-main": {Provider: "openai", BaseURL: upstream.URL, Credential: CredentialRef{Value: "test-key"}, Priority: 100}},
+		Models: map[string]ModelSpec{
+			"cheap-model": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+			"smart-model": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+			"judge-model": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
 		},
+		Targets: map[string]TargetSpec{
+			"cheap": {Model: "cheap-model", Account: "openai-main", UpstreamModel: "cheap-model", Protocol: "chat"},
+			"smart": {Model: "smart-model", Account: "openai-main", UpstreamModel: "smart-model", Protocol: "chat"},
+			"judge": {Model: "judge-model", Account: "openai-main", UpstreamModel: "judge-model", Protocol: "chat"},
+		},
+		Pools:  make(map[string]PoolSpec),
+		Routes: make(map[string]RouteConfig),
 	}
 	cfg.applyDefaults()
 	s := NewServer(cfg)
@@ -187,10 +202,10 @@ func TestJudgeCandidatesLimitJudgeScoringScope(t *testing.T) {
 }
 
 func TestDirectAliasDoesNotRewritePrompt(t *testing.T) {
-	provider := ProviderConfig{Supports: []string{"chat"}}
-	target := TargetConfig{Provider: "openai", Model: "upstream-model"}
+	endpoint := ResolvedEndpoint{Supports: []string{"chat"}}
+	target := ResolvedTarget{Provider: "openai", Model: "upstream-model"}
 	body := map[string]any{"model": "public-model", "messages": []any{map[string]any{"role": "user", "content": "hello"}}, "xrouter": map[string]any{"dry_run": true}}
-	up := prepareBodyForTarget(body, target, provider, APIChat)
+	up := prepareBodyForTarget(body, target, endpoint, APIChat)
 	if up["model"] != "upstream-model" {
 		t.Fatalf("model not mapped: %v", up["model"])
 	}

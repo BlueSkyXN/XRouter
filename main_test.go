@@ -9,11 +9,12 @@ func TestUnauthenticatedProviderCredentialNamesOnlyLoadedKeys(t *testing.T) {
 	t.Setenv("XROUTER_TEST_PROVIDER_KEY", "loaded")
 	t.Setenv("XROUTER_TEST_EMPTY_PROVIDER_KEY", "")
 
+	// Phase 0: 凭据现在在 Accounts 中，而不是 Providers 中
 	cfg := Config{
-		Providers: map[string]ProviderConfig{
-			"empty":  {APIKeyEnv: "XROUTER_TEST_EMPTY_PROVIDER_KEY"},
-			"inline": {APIKey: "inline"},
-			"loaded": {APIKeyEnv: "XROUTER_TEST_PROVIDER_KEY"},
+		Accounts: map[string]UpstreamAccountSpec{
+			"empty":  {Credential: CredentialRef{Env: "XROUTER_TEST_EMPTY_PROVIDER_KEY"}},
+			"inline": {Credential: CredentialRef{Value: "inline"}},
+			"loaded": {Credential: CredentialRef{Env: "XROUTER_TEST_PROVIDER_KEY"}},
 			"none":   {},
 		},
 	}
@@ -21,6 +22,6 @@ func TestUnauthenticatedProviderCredentialNamesOnlyLoadedKeys(t *testing.T) {
 	got := unauthenticatedProviderCredentialNames(cfg)
 	want := []string{"inline", "loaded"}
 	if !slices.Equal(got, want) {
-		t.Fatalf("unexpected provider credential names: got %v want %v", got, want)
+		t.Fatalf("unexpected account credential names: got %v want %v", got, want)
 	}
 }

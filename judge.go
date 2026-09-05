@@ -18,7 +18,8 @@ type judgeDecision struct {
 
 func (s *Server) judgeRouterScores(r *http.Request, body map[string]any, route RouteConfig, candidates []string) map[string]float64 {
 	out := map[string]float64{}
-	if !route.Judge.Enabled || route.Judge.Target == "" || len(candidates) == 0 {
+	// FIX FIND-009: caller already checks/enables judge; don't re-check route.Judge.Enabled here.
+	if route.Judge.Target == "" || len(candidates) == 0 {
 		return out
 	}
 	judgedCandidates := candidates
@@ -39,7 +40,7 @@ func (s *Server) judgeRouterScores(r *http.Request, body map[string]any, route R
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	judgeBody := buildJudgeRouterBody(body, route, judgedCandidates)
-	res := s.callTargetBytes(ctx, route.Judge.Target, APIChat, judgeBody, r)
+	res := s.callTargetWithLease(ctx, route.Judge.Target, APIChat, judgeBody, r, WorkClassEnhancement)
 	s.metrics.Record("judge_router", route.Judge.Target, res.Status, res.Duration)
 	if res.Err != nil || res.Status < 200 || res.Status >= 300 {
 		return out

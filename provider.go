@@ -18,7 +18,7 @@ const (
 	internalProviderAPIKeysKey = "_xrouter_internal_provider_api_keys"
 )
 
-func (s *Server) targetByName(name string) (TargetConfig, bool) {
+func (s *Server) targetByName(name string) (ResolvedTarget, bool) {
 	if t, ok := s.configuredTargetByName(name); ok {
 		return t, true
 	}
@@ -28,49 +28,74 @@ func (s *Server) targetByName(name string) (TargetConfig, bool) {
 	case "passthrough_openai":
 		return s.passthroughTarget(name, "openai")
 	default:
-		return TargetConfig{}, false
+		return ResolvedTarget{}, false
 	}
 }
 
-func (s *Server) configuredTargetByName(name string) (TargetConfig, bool) {
-	if t, ok := s.cfg.Targets[name]; ok {
+func (s *Server) configuredTargetByName(name string) (ResolvedTarget, bool) {
+	if t, ok := s.cfg.Runtime.Targets[name]; ok {
 		return t, true
 	}
-	return TargetConfig{}, false
+	return ResolvedTarget{}, false
 }
 
-func (s *Server) passthroughTarget(model, providerName string) (TargetConfig, bool) {
+func (s *Server) passthroughTarget(model, providerName string) (ResolvedTarget, bool) {
 	model = strings.TrimSpace(model)
 	providerName = strings.TrimSpace(strings.ToLower(providerName))
 	if model == "" || providerName == "" {
-		return TargetConfig{}, false
+		return ResolvedTarget{}, false
 	}
+	// 检查 provider 是否存在
 	if _, ok := s.cfg.Providers[providerName]; !ok {
-		return TargetConfig{}, false
+		return ResolvedTarget{}, false
+	}
+	// 从 Runtime.ByProvider 选最高优先级账号
+	accounts, ok := s.cfg.Runtime.ByProvider[providerName]
+	if !ok || len(accounts) == 0 {
+		return ResolvedTarget{}, false
+	}
+	accountID := accounts[0] // 已按 priority 降序排序
+	// 验证 endpoint 存在
+	if _, ok := s.cfg.Runtime.Endpoints[accountID]; !ok {
+		return ResolvedTarget{}, false
 	}
 	caps := CapabilityConfig{Tools: true, Vision: true, JSON: true, Responses: providerName == "openai"}
-	return TargetConfig{
-		Provider:     providerName,
-		Model:        model,
-		Quality:      0.5,
-		Reliability:  0.95,
-		LatencyMS:    1500,
-		Capabilities: caps,
+	return ResolvedTarget{
+		Name:              model,
+		Provider:          providerName,
+		Model:             model,
+		AccountID:         accountID,
+		ModelID:           model,
+		Protocol:          "chat",
+		Quality:           0.5,
+		Reliability:       0.95,
+		LatencyMS:         1500,
+		CacheSupportScore: 0.5,
+		Capabilities:      caps,
 	}, true
 }
 
-func (s *Server) providerForTarget(target TargetConfig) (ProviderConfig, bool) {
-	p, ok := s.cfg.Providers[target.Provider]
-	return p, ok
+func (s *Server) endpointForTarget(target ResolvedTarget) (ResolvedEndpoint, bool) {
+	e, ok := s.cfg.Runtime.Endpoints[target.AccountID]
+	return e, ok
 }
 
-func upstreamURL(provider ProviderConfig, kind APIKind) (string, error) {
-	base := strings.TrimRight(provider.BaseURL, "/")
+func endpointSupportsKind(endpoint ResolvedEndpoint, kind APIKind) bool {
+	for _, s := range endpoint.Supports {
+		if strings.EqualFold(s, string(kind)) {
+			return true
+		}
+	}
+	return false
+}
+
+func upstreamURL(endpoint ResolvedEndpoint, kind APIKind) (string, error) {
+	base := strings.TrimRight(endpoint.BaseURL, "/")
 	if base == "" {
-		return "", fmt.Errorf("provider base_url is empty")
+		return "", fmt.Errorf("endpoint base_url is empty")
 	}
 	if _, err := url.Parse(base); err != nil {
-		return "", fmt.Errorf("invalid provider base_url %q: %w", base, err)
+		return "", fmt.Errorf("invalid endpoint base_url %q: %w", base, err)
 	}
 	switch kind {
 	case APIChat:
@@ -82,43 +107,135 @@ func upstreamURL(provider ProviderConfig, kind APIKind) (string, error) {
 	}
 }
 
+// callTargetWithLease acquires a Scheduler Lease before calling callTargetBytes.
+// FIX FIND-005: ensures all MoA/MoV/Race/Judge/Listener calls go through the Scheduler.
+// If the Scheduler is not available, falls through to callTargetBytes directly.
+func (s *Server) callTargetWithLease(ctx context.Context, targetName string, kind APIKind, body map[string]any, incoming *http.Request, workClass WorkClass) UpstreamResult {
+	if s.scheduler == nil {
+		return s.callTargetBytes(ctx, targetName, kind, body, incoming)
+	}
+
+	// Resolve account/provider for proper lease tracking.
+	accountID := ""
+	providerID := ""
+	target, ok := s.targetByName(targetName)
+	if ok {
+		accountID = target.AccountID
+		providerID = target.Provider
+	}
+
+	requestID := ""
+	if incoming != nil {
+		requestID = requestIDFromContext(incoming)
+	}
+	attemptID := randomID("att_")
+
+	if workClass == "" {
+		workClass = WorkClassEssential
+	}
+
+	lease, err := s.scheduler.AcquireLease(ctx, requestID, attemptID, targetName, accountID, providerID, workClass)
+	if err != nil {
+		// Background work drops silently when lease fails.
+		if workClass == WorkClassBackground {
+			return UpstreamResult{TargetName: targetName, Status: 0, Duration: 0, Err: err}
+		}
+		return UpstreamResult{TargetName: targetName, Status: 0, Duration: 0, Err: err}
+	}
+	defer s.scheduler.ReleaseLease(lease)
+
+	res := s.callTargetBytes(ctx, targetName, kind, body, incoming)
+
+	// Record health for the real account.
+	if accountID != "" && s.deployment != nil {
+		s.deployment.RecordResult(accountID, res.Err == nil && res.Status >= 200 && res.Status < 300, res.Duration, isRetryableStatus(res.Status))
+	}
+
+	return res
+}
+
 func (s *Server) callTargetBytes(ctx context.Context, targetName string, kind APIKind, body map[string]any, incoming *http.Request) UpstreamResult {
 	start := time.Now()
+	// Phase 2: 提取 request_id 用于 Attempt instrumentation
+	requestID := ""
+	if incoming != nil {
+		requestID = requestIDFromRequest(incoming)
+	}
+	attemptID := randomID("att_")
+
 	target, ok := s.targetByName(targetName)
 	if !ok {
-		return UpstreamResult{TargetName: targetName, Status: 0, Duration: time.Since(start), Err: fmt.Errorf("unknown target %q", targetName)}
+		res := UpstreamResult{TargetName: targetName, Status: 0, Duration: time.Since(start), Err: fmt.Errorf("unknown target %q", targetName)}
+		s.emitAttemptEvent(requestID, attemptID, "primary", targetName, "", "", "", res)
+		return res
 	}
-	provider, ok := s.providerForTarget(target)
+	endpoint, ok := s.endpointForTarget(target)
 	if !ok {
-		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: fmt.Errorf("unknown provider %q", target.Provider)}
+		res := UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: fmt.Errorf("unknown endpoint for account %q", target.AccountID)}
+		s.emitAttemptEvent(requestID, attemptID, "primary", targetName, target.ModelID, target.AccountID, target.Provider, res)
+		return res
 	}
-	if !provider.supports(kind) {
-		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: fmt.Errorf("provider %q does not support %s", target.Provider, kind)}
+	if !endpointSupportsKind(endpoint, kind) {
+		res := UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: fmt.Errorf("provider %q does not support %s", target.Provider, kind)}
+		s.emitAttemptEvent(requestID, attemptID, "primary", targetName, target.ModelID, target.AccountID, target.Provider, res)
+		return res
 	}
-	url, err := upstreamURL(provider, kind)
+	url, err := upstreamURL(endpoint, kind)
 	if err != nil {
-		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
+		res := UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
+		s.emitAttemptEvent(requestID, attemptID, "primary", targetName, target.ModelID, target.AccountID, target.Provider, res)
+		return res
 	}
-	upBody := prepareBodyForTarget(body, target, provider, kind)
+	upBody := prepareBodyForTarget(body, target, endpoint, kind)
 	payload, err := json.Marshal(upBody)
 	if err != nil {
-		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
+		res := UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
+		s.emitAttemptEvent(requestID, attemptID, "primary", targetName, target.ModelID, target.AccountID, target.Provider, res)
+		return res
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
-		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
+		res := UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
+		s.emitAttemptEvent(requestID, attemptID, "primary", targetName, target.ModelID, target.AccountID, target.Provider, res)
+		return res
 	}
-	applyProviderHeaders(req, provider, target, incoming, body, s.cfg.RequestOverrides.Enabled && s.cfg.RequestOverrides.AllowProviderKeyOverride)
+	applyProviderHeaders(req, endpoint, target, incoming, body, s.cfg.RequestOverrides.Enabled && s.cfg.RequestOverrides.AllowProviderKeyOverride)
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
+		res := UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
+		s.emitAttemptEvent(requestID, attemptID, "primary", targetName, target.ModelID, target.AccountID, target.Provider, res)
+		return res
 	}
 	defer resp.Body.Close()
 	data, readErr := readLimitedResponseBody(resp.Body, s.cfg.Server.MaxUpstreamBodyBytes)
 	if readErr != nil {
-		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Headers: flattenHeaders(resp.Header), Duration: time.Since(start), Err: readErr}
+		res := UpstreamResult{TargetName: targetName, Target: target, Status: 0, Headers: flattenHeaders(resp.Header), Duration: time.Since(start), Err: readErr}
+		s.emitAttemptEvent(requestID, attemptID, "primary", targetName, target.ModelID, target.AccountID, target.Provider, res)
+		return res
 	}
-	return UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), Body: data, Duration: time.Since(start)}
+	res := UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), Body: data, Duration: time.Since(start)}
+	s.emitAttemptEvent(requestID, attemptID, "primary", targetName, target.ModelID, target.AccountID, target.Provider, res)
+	return res
+}
+
+// emitAttemptEvent 发出 AttemptEvent（Phase 2）
+func (s *Server) emitAttemptEvent(requestID, attemptID, attemptType, targetID, modelID, accountID, providerID string, res UpstreamResult) {
+	if requestID == "" {
+		return // 没有 request_id 时不发出事件
+	}
+	evt := NewAttemptEvent(requestID, attemptID, attemptType, targetID)
+	evt.ModelID = modelID
+	evt.AccountID = accountID
+	evt.ProviderID = providerID
+	evt.Status = res.Status
+	evt.Duration = res.Duration
+	if res.Err != nil {
+		evt.Phase = "failed"
+		evt.Error = &TypedError{Code: "upstream_error", Message: res.Err.Error(), Type: "upstream"}
+	} else {
+		evt.Phase = "completed"
+	}
+	s.emitEvent(evt)
 }
 
 func (s *Server) streamTarget(ctx context.Context, w http.ResponseWriter, targetName string, kind APIKind, body map[string]any, incoming *http.Request) UpstreamResult {
@@ -127,18 +244,18 @@ func (s *Server) streamTarget(ctx context.Context, w http.ResponseWriter, target
 	if !ok {
 		return UpstreamResult{TargetName: targetName, Status: 0, Duration: time.Since(start), Err: fmt.Errorf("unknown target %q", targetName)}
 	}
-	provider, ok := s.providerForTarget(target)
+	endpoint, ok := s.endpointForTarget(target)
 	if !ok {
-		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: fmt.Errorf("unknown provider %q", target.Provider)}
+		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: fmt.Errorf("unknown endpoint for account %q", target.AccountID)}
 	}
-	if !provider.supports(kind) {
+	if !endpointSupportsKind(endpoint, kind) {
 		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: fmt.Errorf("provider %q does not support %s", target.Provider, kind)}
 	}
-	url, err := upstreamURL(provider, kind)
+	url, err := upstreamURL(endpoint, kind)
 	if err != nil {
 		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
 	}
-	upBody := prepareBodyForTarget(body, target, provider, kind)
+	upBody := prepareBodyForTarget(body, target, endpoint, kind)
 	payload, err := json.Marshal(upBody)
 	if err != nil {
 		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
@@ -147,7 +264,7 @@ func (s *Server) streamTarget(ctx context.Context, w http.ResponseWriter, target
 	if err != nil {
 		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
 	}
-	applyProviderHeaders(req, provider, target, incoming, body, s.cfg.RequestOverrides.Enabled && s.cfg.RequestOverrides.AllowProviderKeyOverride)
+	applyProviderHeaders(req, endpoint, target, incoming, body, s.cfg.RequestOverrides.Enabled && s.cfg.RequestOverrides.AllowProviderKeyOverride)
 	resp, err := s.streamClient.Do(req)
 	if err != nil {
 		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
@@ -169,7 +286,7 @@ func (s *Server) streamTarget(ctx context.Context, w http.ResponseWriter, target
 	return UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), Duration: time.Since(start), Wrote: true, Err: copyErr}
 }
 
-func prepareBodyForTarget(body map[string]any, target TargetConfig, provider ProviderConfig, kind APIKind) map[string]any {
+func prepareBodyForTarget(body map[string]any, target ResolvedTarget, endpoint ResolvedEndpoint, kind APIKind) map[string]any {
 	up := cloneTopLevelJSONMap(body)
 	translateInternalReasoning := boolFromAny(up[internalReasoningEffortKey])
 	delete(up, internalReasoningEffortKey)
@@ -203,7 +320,7 @@ func prepareBodyForTarget(body map[string]any, target TargetConfig, provider Pro
 	return up
 }
 
-func translateBodyForProvider(body map[string]any, target TargetConfig, translateInternalReasoning bool) {
+func translateBodyForProvider(body map[string]any, target ResolvedTarget, translateInternalReasoning bool) {
 	if target.Provider != "openai" || !translateInternalReasoning {
 		return
 	}
@@ -244,11 +361,11 @@ func (fw flushWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func applyProviderHeaders(req *http.Request, provider ProviderConfig, target TargetConfig, incoming *http.Request, body map[string]any, allowKeyOverride bool) {
+func applyProviderHeaders(req *http.Request, endpoint ResolvedEndpoint, target ResolvedTarget, incoming *http.Request, body map[string]any, allowKeyOverride bool) {
 	req.Header.Set("Content-Type", "application/json")
-	key := strings.TrimSpace(provider.APIKey)
-	if key == "" && provider.APIKeyEnv != "" {
-		key = strings.TrimSpace(os.Getenv(provider.APIKeyEnv))
+	key := strings.TrimSpace(endpoint.APIKey)
+	if key == "" && endpoint.APIKeyEnv != "" {
+		key = strings.TrimSpace(os.Getenv(endpoint.APIKeyEnv))
 	}
 	if allowKeyOverride {
 		if override := providerAPIKeyOverride(incoming, body, target.Provider); override != "" {
@@ -258,7 +375,7 @@ func applyProviderHeaders(req *http.Request, provider ProviderConfig, target Tar
 	if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
-	for k, v := range provider.Headers {
+	for k, v := range endpoint.Headers {
 		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
 			req.Header.Set(k, v)
 		}

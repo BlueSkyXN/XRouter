@@ -103,16 +103,60 @@ cp config.example.json config.local.json
 export OPENAI_API_KEY=sk-...
 export OPENROUTER_API_KEY=sk-or-...
 
+# 使用新的 CLI 命令启动
+./dist/xrouter serve -config config.local.json
+
+# 或使用 Makefile
 make run CONFIG=config.local.json
 ```
 
 等价的直接命令：
 
 ```bash
-go run . -config config.local.json
+go run . serve -config config.local.json
 ```
 
 默认监听地址来自配置文件。真实 upstream 调用需要相应 provider key；dry-run 示例不需要真实调用 provider。
+
+## CLI 命令
+
+XRouter v1 提供完整的 CLI 子命令：
+
+```bash
+xrouter serve -config config.example.json    # 启动服务器
+xrouter validate -config config.example.json # 验证配置
+xrouter plan -model xrouter/auto             # 生成执行计划
+xrouter preview -model xrouter/auto          # 预览执行计划
+xrouter doctor                               # 系统健康检查
+xrouter runtime status                       # 运行时状态
+xrouter version                              # 版本信息
+xrouter help                                 # 帮助
+```
+
+向后兼容的旧用法：
+
+```bash
+xrouter -config config.example.json  # 等同于 xrouter serve
+xrouter -version                     # 等同于 xrouter version
+```
+
+## 六层资源模型
+
+XRouter v1 采用六层资源模型：
+
+```text
+Provider        厂商/协议族 + Adapter 能力（不含凭据）
+UpstreamAccount 具体账号 + BaseURL + CredentialRef + Priority + Capacity
+Model           逻辑能力与质量画像（与账号无关）
+Target          Model 在 Account 上的可执行绑定
+Pool            Model Pool / Deployment Pool
+Route           客户端可见 model ID 的策略入口
+```
+
+这种分离使得：
+- 模型选择（Model Routing）和账号选择（Deployment Routing）可以独立优化
+- 多账号调度、并发控制、Cooldown 和故障域分散成为正式能力
+- 配置可以严格编译为不可变 Snapshot，支持原子发布和回滚
 
 ## 测试和构建
 

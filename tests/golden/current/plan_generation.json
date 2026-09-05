@@ -1,0 +1,42 @@
+{
+  "gpt-4o-mini": {
+    "est_cost": 10,
+    "flow_id": "",
+    "max_calls": 2,
+    "max_parallel": 1,
+    "node_count": 2,
+    "plan_type": "direct"
+  },
+  "xrouter/auto": {
+    "est_cost": 2,
+    "flow_id": "",
+    "max_calls": 1,
+    "max_parallel": 1,
+    "node_count": 1,
+    "plan_type": "auto"
+  },
+  "xrouter/mov/best-of-n": {
+    "est_cost": 80,
+    "flow_id": "best_of_n_self_consistency_v1",
+    "max_calls": 4,
+    "max_parallel": 3,
+    "node_count": 4,
+    "plan_type": "mov"
+  },
+  "xrouter/mov/cascade-budget": {
+    "est_cost": 30,
+    "flow_id": "cascade_budget_v1",
+    "max_calls": 3,
+    "max_parallel": 1,
+    "node_count": 3,
+    "plan_type": "mov"
+  },
+  "xrouter/mov/parallel-synth": {
+    "est_cost": 40,
+    "flow_id": "parallel_synthesize_v1",
+    "max_calls": 3,
+    "max_parallel": 2,
+    "node_count": 3,
+    "plan_type": "mov"
+  }
+}

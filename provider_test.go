@@ -17,12 +17,20 @@ func TestProviderKeyOverrideRequiresRequestOverridesEnabled(t *testing.T) {
 
 	cfg := Config{
 		RequestOverrides: RequestOverrideConfig{Enabled: false, AllowProviderKeyOverride: true},
-		Providers: map[string]ProviderConfig{
-			"p": {BaseURL: upstream.URL, APIKey: "server-key", Supports: []string{"chat"}},
+		Providers: map[string]ProviderSpec{
+			"p": {Kind: "test", Adapter: "test_v1", Protocols: []string{"chat"}},
 		},
-		Targets: map[string]TargetConfig{
-			"t": {Provider: "p", Model: "upstream-model"},
+		Accounts: map[string]UpstreamAccountSpec{
+			"p-main": {Provider: "p", BaseURL: upstream.URL, Credential: CredentialRef{Value: "server-key"}, Priority: 100},
 		},
+		Models: map[string]ModelSpec{
+			"upstream-model": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+		},
+		Targets: map[string]TargetSpec{
+			"t": {Model: "upstream-model", Account: "p-main", UpstreamModel: "upstream-model", Protocol: "chat"},
+		},
+		Pools:  make(map[string]PoolSpec),
+		Routes: make(map[string]RouteConfig),
 	}
 	cfg.applyDefaults()
 	s := NewServer(cfg)
@@ -63,12 +71,20 @@ func TestProviderKeyOverrideAllowsHeaderAndBodyWhenEnabled(t *testing.T) {
 
 	cfg := Config{
 		RequestOverrides: RequestOverrideConfig{Enabled: true, AllowProviderKeyOverride: true},
-		Providers: map[string]ProviderConfig{
-			"p": {BaseURL: upstream.URL, APIKey: "server-key", Supports: []string{"chat"}},
+		Providers: map[string]ProviderSpec{
+			"p": {Kind: "test", Adapter: "test_v1", Protocols: []string{"chat"}},
 		},
-		Targets: map[string]TargetConfig{
-			"t": {Provider: "p", Model: "upstream-model"},
+		Accounts: map[string]UpstreamAccountSpec{
+			"p-main": {Provider: "p", BaseURL: upstream.URL, Credential: CredentialRef{Value: "server-key"}, Priority: 100},
 		},
+		Models: map[string]ModelSpec{
+			"upstream-model": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+		},
+		Targets: map[string]TargetSpec{
+			"t": {Model: "upstream-model", Account: "p-main", UpstreamModel: "upstream-model", Protocol: "chat"},
+		},
+		Pools:  make(map[string]PoolSpec),
+		Routes: make(map[string]RouteConfig),
 	}
 	cfg.applyDefaults()
 	s := NewServer(cfg)
@@ -109,12 +125,20 @@ func TestUpstreamResponseBodyLimitReturnsReadError(t *testing.T) {
 
 	cfg := Config{
 		Server: ServerConfig{MaxUpstreamBodyBytes: 4},
-		Providers: map[string]ProviderConfig{
-			"p": {BaseURL: upstream.URL, Supports: []string{"chat"}},
+		Providers: map[string]ProviderSpec{
+			"p": {Kind: "test", Adapter: "test_v1", Protocols: []string{"chat"}},
 		},
-		Targets: map[string]TargetConfig{
-			"t": {Provider: "p", Model: "m"},
+		Accounts: map[string]UpstreamAccountSpec{
+			"p-main": {Provider: "p", BaseURL: upstream.URL, Credential: CredentialRef{Value: "test-key"}, Priority: 100},
 		},
+		Models: map[string]ModelSpec{
+			"m": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+		},
+		Targets: map[string]TargetSpec{
+			"t": {Model: "m", Account: "p-main", UpstreamModel: "m", Protocol: "chat"},
+		},
+		Pools:  make(map[string]PoolSpec),
+		Routes: make(map[string]RouteConfig),
 	}
 	cfg.applyDefaults()
 	s := NewServer(cfg)
@@ -141,14 +165,14 @@ func TestPrepareBodyTranslatesOnlyInternalOpenAIReasoningEffort(t *testing.T) {
 		"reasoning": map[string]any{"effort": "high"},
 		"messages":  []any{map[string]any{"role": "user", "content": "hi"}},
 	}
-	up := prepareBodyForTarget(body, TargetConfig{Provider: "openai", Model: "gpt"}, ProviderConfig{}, APIChat)
+	up := prepareBodyForTarget(body, ResolvedTarget{Provider: "openai", Model: "gpt"}, ResolvedEndpoint{}, APIChat)
 	if _, ok := up["reasoning"].(map[string]any); !ok || up["reasoning_effort"] != nil {
 		t.Fatalf("direct OpenAI body should preserve user reasoning params without translation, got %#v", up)
 	}
 	internal := cloneTopLevelJSONMap(body)
 	internal[internalReasoningEffortKey] = true
 	internal[internalProviderAPIKeysKey] = map[string]string{"openai": "secret-key"}
-	up = prepareBodyForTarget(internal, TargetConfig{Provider: "openai", Model: "gpt"}, ProviderConfig{}, APIChat)
+	up = prepareBodyForTarget(internal, ResolvedTarget{Provider: "openai", Model: "gpt"}, ResolvedEndpoint{}, APIChat)
 	if up["reasoning_effort"] != "high" {
 		t.Fatalf("expected internal reasoning_effort=high, got %#v", up["reasoning_effort"])
 	}
@@ -161,7 +185,7 @@ func TestPrepareBodyTranslatesOnlyInternalOpenAIReasoningEffort(t *testing.T) {
 	if _, ok := up[internalProviderAPIKeysKey]; ok {
 		t.Fatalf("internal provider key marker leaked upstream: %#v", up)
 	}
-	or := prepareBodyForTarget(body, TargetConfig{Provider: "openrouter", Model: "or-model"}, ProviderConfig{}, APIChat)
+	or := prepareBodyForTarget(body, ResolvedTarget{Provider: "openrouter", Model: "or-model"}, ResolvedEndpoint{}, APIChat)
 	if _, ok := or["reasoning"].(map[string]any); !ok {
 		t.Fatalf("expected non-OpenAI reasoning object to be preserved, got %#v", or["reasoning"])
 	}
@@ -175,7 +199,7 @@ func TestPrepareBodyExtraBodyDoesNotOverrideClientFields(t *testing.T) {
 		"response_format": map[string]any{"type": "json_object"},
 		"temperature":     0.2,
 	}
-	target := TargetConfig{
+	target := ResolvedTarget{
 		Provider: "p",
 		Model:    "upstream-model",
 		ExtraBody: map[string]any{
@@ -187,7 +211,7 @@ func TestPrepareBodyExtraBodyDoesNotOverrideClientFields(t *testing.T) {
 		},
 	}
 
-	up := prepareBodyForTarget(body, target, ProviderConfig{}, APIChat)
+	up := prepareBodyForTarget(body, target, ResolvedEndpoint{}, APIChat)
 
 	if up["model"] != "upstream-model" {
 		t.Fatalf("expected only model mapping to change, got %#v", up["model"])
@@ -208,7 +232,7 @@ func TestPrepareBodyExtraBodyDoesNotOverrideClientFields(t *testing.T) {
 		t.Fatalf("non-OpenRouter provider-specific body leaked upstream: %#v", up["provider"])
 	}
 
-	up = prepareBodyForTarget(body, TargetConfig{Provider: "openrouter", Model: "or-model", ExtraBody: target.ExtraBody}, ProviderConfig{}, APIChat)
+	up = prepareBodyForTarget(body, ResolvedTarget{Provider: "openrouter", Model: "or-model", ExtraBody: target.ExtraBody}, ResolvedEndpoint{}, APIChat)
 	if _, ok := up["provider"]; !ok {
 		t.Fatalf("expected new OpenRouter provider extension to be added when absent: %#v", up)
 	}
@@ -223,7 +247,7 @@ func TestListenerPromptRedactsRequestSecrets(t *testing.T) {
 		},
 		internalProviderAPIKeysKey: map[string]string{"p": "internal-secret"},
 	}
-	primary := UpstreamResult{TargetName: "t", Target: TargetConfig{Model: "upstream"}, Status: http.StatusOK, Body: []byte(`{"choices":[{"message":{"content":"ok"}}]}`)}
+	primary := UpstreamResult{TargetName: "t", Target: ResolvedTarget{Model: "upstream"}, Status: http.StatusOK, Body: []byte(`{"choices":[{"message":{"content":"ok"}}]}`)}
 	body := buildListenerBody(original, RouteDecision{RouteName: "xrouter/t"}, APIChat, primary, ListenerConfig{Target: "listener"})
 	msgs := body["messages"].([]any)
 	user := msgs[1].(map[string]any)

@@ -46,7 +46,7 @@ func (s *Server) launchShadowCalls(r *http.Request, body map[string]any, decisio
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			res := s.callTargetBytes(ctx, target, kind, shadowBody, asyncReq)
+			res := s.callTargetWithLease(ctx, target, kind, shadowBody, asyncReq, WorkClassBackground)
 			s.metrics.Record(decision.RouteName+"/shadow", target, res.Status, res.Duration)
 		}()
 	}
@@ -85,7 +85,7 @@ func (s *Server) runSerialListeners(ctx context.Context, r *http.Request, body m
 		}
 		lctx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Millisecond)
 		listenerBody := buildListenerBody(body, decision, kind, primary, listener)
-		res := s.callTargetBytes(lctx, listener.Target, APIChat, listenerBody, r)
+		res := s.callTargetWithLease(lctx, listener.Target, APIChat, listenerBody, r, WorkClassEssential)
 		cancel()
 		s.metrics.Record(decision.RouteName+"/listener", listener.Target, res.Status, res.Duration)
 		entry := map[string]any{

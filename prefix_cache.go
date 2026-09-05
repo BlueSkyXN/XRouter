@@ -86,7 +86,7 @@ func (p *PrefixCacheStore) PrefixKey(body map[string]any, kind APIKind, route Ro
 	return hex.EncodeToString(h[:]), true
 }
 
-func (p *PrefixCacheStore) Scores(key string, candidates []string, targets map[string]TargetConfig, route RouteConfig) map[string]float64 {
+func (p *PrefixCacheStore) Scores(key string, candidates []string, targets map[string]ResolvedTarget, route RouteConfig) map[string]float64 {
 	out := map[string]float64{}
 	if p == nil || key == "" {
 		return out
@@ -129,7 +129,7 @@ func (p *PrefixCacheStore) Scores(key string, candidates []string, targets map[s
 	return out
 }
 
-func (p *PrefixCacheStore) Touch(key, targetName string, target TargetConfig, cachedTokens int) {
+func (p *PrefixCacheStore) Touch(key, targetName string, target ResolvedTarget, cachedTokens int) {
 	if p == nil || key == "" || targetName == "" {
 		return
 	}

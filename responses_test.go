@@ -98,13 +98,21 @@ func TestResponsesNativeRetryableFailureFallsThroughToChatShimOnly(t *testing.T)
 	defer upstream.Close()
 
 	cfg := Config{
-		Providers: map[string]ProviderConfig{
-			"p": {BaseURL: upstream.URL, Supports: []string{"chat", "responses"}},
+		Providers: map[string]ProviderSpec{
+			"p": {Kind: "test", Adapter: "test_v1", Protocols: []string{"chat", "responses"}},
 		},
-		Targets: map[string]TargetConfig{
-			"native": {Provider: "p", Model: "native-model", Capabilities: CapabilityConfig{Responses: true}},
-			"shim":   {Provider: "p", Model: "shim-model"},
+		Accounts: map[string]UpstreamAccountSpec{
+			"p-main": {Provider: "p", BaseURL: upstream.URL, Credential: CredentialRef{Value: "test-key"}, Priority: 100},
 		},
+		Models: map[string]ModelSpec{
+			"native-model": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true, Responses: true}},
+			"shim-model":   {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+		},
+		Targets: map[string]TargetSpec{
+			"native": {Model: "native-model", Account: "p-main", UpstreamModel: "native-model", Protocol: "chat"},
+			"shim":   {Model: "shim-model", Account: "p-main", UpstreamModel: "shim-model", Protocol: "chat"},
+		},
+		Pools: make(map[string]PoolSpec),
 		Routes: map[string]RouteConfig{
 			"xrouter/responses": {Type: "direct", Target: "native", Fallbacks: []string{"shim"}},
 		},
@@ -157,13 +165,21 @@ func TestResponsesNativeRetryableFailureWithStateDoesNotFallThroughToShim(t *tes
 	defer upstream.Close()
 
 	cfg := Config{
-		Providers: map[string]ProviderConfig{
-			"p": {BaseURL: upstream.URL, Supports: []string{"chat", "responses"}},
+		Providers: map[string]ProviderSpec{
+			"p": {Kind: "test", Adapter: "test_v1", Protocols: []string{"chat", "responses"}},
 		},
-		Targets: map[string]TargetConfig{
-			"native": {Provider: "p", Model: "native-model", Capabilities: CapabilityConfig{Responses: true}},
-			"shim":   {Provider: "p", Model: "shim-model"},
+		Accounts: map[string]UpstreamAccountSpec{
+			"p-main": {Provider: "p", BaseURL: upstream.URL, Credential: CredentialRef{Value: "test-key"}, Priority: 100},
 		},
+		Models: map[string]ModelSpec{
+			"native-model": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true, Responses: true}},
+			"shim-model":   {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+		},
+		Targets: map[string]TargetSpec{
+			"native": {Model: "native-model", Account: "p-main", UpstreamModel: "native-model", Protocol: "chat"},
+			"shim":   {Model: "shim-model", Account: "p-main", UpstreamModel: "shim-model", Protocol: "chat"},
+		},
+		Pools: make(map[string]PoolSpec),
 		Routes: map[string]RouteConfig{
 			"xrouter/responses": {Type: "direct", Target: "native", Fallbacks: []string{"shim"}},
 		},
@@ -205,12 +221,19 @@ func TestResponsesShimPreservesBodyProviderKeyOverride(t *testing.T) {
 
 	cfg := Config{
 		RequestOverrides: RequestOverrideConfig{Enabled: true, AllowProviderKeyOverride: true},
-		Providers: map[string]ProviderConfig{
-			"p": {BaseURL: upstream.URL, APIKey: "server-key", Supports: []string{"chat"}},
+		Providers: map[string]ProviderSpec{
+			"p": {Kind: "test", Adapter: "test_v1", Protocols: []string{"chat"}},
 		},
-		Targets: map[string]TargetConfig{
-			"shim": {Provider: "p", Model: "shim-model"},
+		Accounts: map[string]UpstreamAccountSpec{
+			"p-main": {Provider: "p", BaseURL: upstream.URL, Credential: CredentialRef{Value: "server-key"}, Priority: 100},
 		},
+		Models: map[string]ModelSpec{
+			"shim-model": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+		},
+		Targets: map[string]TargetSpec{
+			"shim": {Model: "shim-model", Account: "p-main", UpstreamModel: "shim-model", Protocol: "chat"},
+		},
+		Pools: make(map[string]PoolSpec),
 		Routes: map[string]RouteConfig{
 			"xrouter/responses": {Type: "direct", Target: "shim"},
 		},

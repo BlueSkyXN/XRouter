@@ -1,0 +1,90 @@
+{
+  "chat.auto.json": {
+    "model": "xrouter/auto",
+    "status": "resolved"
+  },
+  "chat.bypass.json": {
+    "model": "xrouter/auto",
+    "status": "resolved"
+  },
+  "chat.direct-alias.json": {
+    "model": "gpt-4o-mini",
+    "status": "resolved"
+  },
+  "chat.force-moa.json": {
+    "model": "xrouter/auto",
+    "status": "resolved"
+  },
+  "chat.judge-router-dry-run.json": {
+    "model": "xrouter/auto",
+    "status": "resolved"
+  },
+  "chat.moa.json": {
+    "model": "xrouter/mov/parallel-synth",
+    "status": "resolved"
+  },
+  "chat.mov.cascade-budget.json": {
+    "model": "xrouter/mov/cascade-budget",
+    "status": "resolved"
+  },
+  "chat.mov.parallel-synth.json": {
+    "model": "xrouter/mov/parallel-synth",
+    "status": "resolved"
+  },
+  "chat.mov.verify-escalate.json": {
+    "model": "xrouter/mov/verify-escalate",
+    "status": "resolved"
+  },
+  "chat.race.boundary-guard.json": {
+    "model": "xrouter/race/boundary-guard",
+    "status": "resolved"
+  },
+  "chat.race.effort-ladder.json": {
+    "model": "xrouter/race/effort-ladder",
+    "status": "resolved"
+  },
+  "chat.race.max-output.json": {
+    "model": "xrouter/race/max-output",
+    "status": "resolved"
+  },
+  "chat.race.serial-escalate.json": {
+    "model": "xrouter/race/serial-escalate",
+    "status": "resolved"
+  },
+  "chat.request-overrides.json": {
+    "model": "xrouter/auto",
+    "status": "resolved"
+  },
+  "chat.single.json": {
+    "model": "xrouter/auto",
+    "status": "resolved"
+  },
+  "chat.smart-router-dry-run.json": {
+    "model": "xrouter/auto",
+    "status": "resolved"
+  },
+  "chat.smart-router-prefix-cache.json": {
+    "model": "xrouter/code/go",
+    "status": "resolved"
+  },
+  "opencode.xrouter.json": {
+    "error": "unknown model or route \"xrouter/xrouter/auto\"",
+    "model": "xrouter/xrouter/auto"
+  },
+  "responses.auto.json": {
+    "model": "xrouter/auto",
+    "status": "resolved"
+  },
+  "responses.race.boundary-guard.json": {
+    "model": "xrouter/race/boundary-guard",
+    "status": "resolved"
+  },
+  "responses.request-overrides.json": {
+    "model": "xrouter/auto",
+    "status": "resolved"
+  },
+  "responses.smart-router.json": {
+    "model": "xrouter/auto",
+    "status": "resolved"
+  }
+}

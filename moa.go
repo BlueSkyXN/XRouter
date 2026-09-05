@@ -111,7 +111,7 @@ func (s *Server) collectReferences(ctx context.Context, r *http.Request, body ma
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			refBody := buildReferenceBody(body, route, i)
-			res := s.callTargetBytes(ctx, targetName, APIChat, refBody, r)
+			res := s.callTargetWithLease(ctx, targetName, APIChat, refBody, r, WorkClassEnhancement)
 			s.metrics.Record(routeName+"/reference", targetName, res.Status, res.Duration)
 			ref := referenceOutput{Target: targetName}
 			if target, ok := s.targetByName(targetName); ok {

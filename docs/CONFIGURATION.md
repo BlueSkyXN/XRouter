@@ -13,14 +13,29 @@ Use this file as the deployment baseline, then create an environment-specific co
 ```json
 {
   "server": {},
+  "admin": {},
   "auth": {},
   "request_overrides": {},
   "routing": {},
   "prefix_cache": {},
   "providers": {},
+  "accounts": {},
+  "models": {},
   "targets": {},
+  "pools": {},
   "routes": {}
 }
+```
+
+XRouter v1 uses a six-layer resource model:
+
+```text
+Provider        厂商/协议族 + Adapter 能力（不含凭据）
+UpstreamAccount 具体账号 + BaseURL + CredentialRef + Priority + Capacity
+Model           逻辑能力与质量画像（与账号无关）
+Target          Model 在 Account 上的可执行绑定
+Pool            Model Pool / Deployment Pool
+Route           客户端可见 model ID 的策略入口
 ```
 
 ## Server
@@ -44,6 +59,30 @@ Use this file as the deployment baseline, then create an environment-specific co
 | `max_request_body_bytes` | Maximum JSON request body size for API handlers. |
 | `max_upstream_body_bytes` | Maximum non-streaming upstream response body size. Exceeding this fails the attempt instead of buffering unbounded data. |
 | `debug` | Enables debug endpoints such as `/debug/prefix-cache`. Keep this `false` for shared deployments unless the endpoint is protected by API keys and intentionally exposed. |
+
+## Admin
+
+```json
+"admin": {
+  "enabled": false,
+  "listen": "127.0.0.1:8081",
+  "api_keys_env": "XROUTER_ADMIN_API_KEYS",
+  "max_request_body_bytes": 33554432
+}
+```
+
+The Admin API provides runtime management endpoints (`/admin/v1/*`) for manifest apply, rollback, export, validation, planning, and inventory queries. Admin is **disabled by default** and must use an **independent listener** separate from the public data plane.
+
+| Field | Meaning |
+|---|---|
+| `enabled` | Whether the admin listener is active. When `false`, no admin server is started. |
+| `listen` | Admin listen address. Defaults to `127.0.0.1:8081` when empty. Should be loopback-only unless explicitly exposed. |
+| `api_keys_env` | Environment variable name for admin API keys (comma-separated). Admin keys must be separate from data-plane `auth.api_keys_env`. |
+| `max_request_body_bytes` | Maximum admin request body size. |
+
+**Important**: When `admin.enabled=true`, admin API keys must be configured. The server fails to start if admin is enabled without keys. Data-plane API keys do not grant admin access; the permission matrix is: anonymous → 401, data key → 403, admin key → authorized.
+
+The admin API is not exposed on the public listener. Accessing `/admin/v1/*` on the public port returns 404.
 
 ## Auth
 
@@ -70,70 +109,170 @@ Authorization: Bearer dev-key-1
 
 ## Providers
 
-A provider is an OpenAI-compatible upstream API base.
+A provider defines a vendor/protocol family and adapter capability. **Providers do not contain credentials.**
 
 ```json
 "providers": {
   "openai": {
-    "base_url": "https://api.openai.com/v1",
-    "api_key_env": "OPENAI_API_KEY",
-    "headers": {},
-    "supports": ["chat", "responses"]
+    "kind": "openai",
+    "adapter": "openai_http_v1",
+    "protocols": ["chat", "responses"]
   },
   "openrouter": {
-    "base_url": "https://openrouter.ai/api/v1",
-    "api_key_env": "OPENROUTER_API_KEY",
-    "headers": {
-      "HTTP-Referer": "https://xrouter.local",
-      "X-OpenRouter-Title": "XRouter"
-    },
-    "supports": ["chat"]
+    "kind": "openrouter",
+    "adapter": "openai_compatible_http_v1",
+    "protocols": ["chat"]
   }
 }
 ```
 
 | Field | Meaning |
 |---|---|
-| `base_url` | Provider base URL without trailing endpoint path assumptions. |
-| `api_key_env` | Environment variable used for provider API key. |
-| `api_key` | Inline key, normally avoided outside local demos. |
-| `headers` | Static headers forwarded to the provider. |
-| `supports` | Capability list: `chat`, `responses`. |
+| `kind` | Provider type: `openai`, `openrouter`, `anthropic`, `gemini`, etc. |
+| `adapter` | Protocol adapter ID for southbound calls. |
+| `protocols` | Supported protocols: `chat`, `responses`. |
+| `error_class` | Default error classification (optional). |
 
-## Targets
+## Accounts
 
-A target binds an internal target ID to a provider and upstream model.
+An account binds a provider to a specific endpoint with credentials and capacity limits.
 
 ```json
-"targets": {
-  "openai-smart": {
+"accounts": {
+  "openai-main": {
     "provider": "openai",
-    "model": "gpt-5.5",
-    "quality": 0.96,
-    "cost_in": 5.0,
-    "cost_out": 15.0,
-    "latency_ms": 1800,
-    "reliability": 0.97,
-    "cache_support_score": 0.8,
-    "capabilities": {
-      "tools": true,
-      "vision": true,
-      "json": true,
-      "responses": true
+    "base_url": "https://api.openai.com/v1",
+    "credential_ref": { "env": "OPENAI_API_KEY" },
+    "priority": 100,
+    "weight": 100,
+    "max_inflight": 10
+  },
+  "openrouter-main": {
+    "provider": "openrouter",
+    "base_url": "https://openrouter.ai/api/v1",
+    "credential_ref": { "env": "OPENROUTER_API_KEY" },
+    "headers": {
+      "HTTP-Referer": "https://xrouter.local",
+      "X-OpenRouter-Title": "XRouter"
     },
-    "tags": ["smart", "reasoning", "code"],
-    "extra_body": {
-      "provider": {
-        "order": ["openai"]
-      }
-    }
+    "priority": 100,
+    "weight": 100,
+    "max_inflight": 10
   }
 }
 ```
 
-Target scores are local policy hints, not provider claims. The smart router uses them as weighted inputs.
+| Field | Meaning |
+|---|---|
+| `provider` | Reference to a provider ID. |
+| `base_url` | Account-specific endpoint URL. |
+| `credential_ref` | Credential source: `env`, `value`, or `file` (exactly one). |
+| `headers` | Static headers forwarded to the upstream. |
+| `priority` | Higher priority accounts are preferred (default 100). |
+| `weight` | Weight for same-priority selection (default 100). |
+| `max_inflight` | Concurrent request limit for this account. |
+| `rpm` / `tpm` | Rate limits (optional, Phase 5 Scheduler). |
+| `enabled` | Account enabled status (default true). |
+| `failure_domain` | Failure isolation: `provider`, `account`, `region`, `endpoint`. |
+
+## Models
+
+A model defines logical capabilities and quality profiles, independent of any account.
+
+```json
+"models": {
+  "gpt-4.1-mini": {
+    "family": "gpt-4.1",
+    "context_window": 1047576,
+    "max_output_tokens": 65536,
+    "capabilities": {
+      "chat": true,
+      "responses": true,
+      "tools": true,
+      "vision": true,
+      "json": true
+    },
+    "quality": 0.72,
+    "reliability": 0.98,
+    "latency_ms": 900,
+    "cache_support_score": 0.8
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `family` | Model family for grouping. |
+| `context_window` | Maximum context tokens. |
+| `max_output_tokens` | Maximum output tokens. |
+| `capabilities` | Supported features: `chat`, `responses`, `tools`, `vision`, `json`, `reasoning`. |
+| `quality` | Quality prior (0.0-1.0). |
+| `reliability` | Reliability prior (0.0-1.0). |
+| `latency_ms` | Expected latency. |
+| `cache_support_score` | Prefix cache affinity (0.0-1.0). |
+| `uncertainty_prior` | Uncertainty prior (0.0-1.0). |
+| `quality_priors` | Task-specific quality overrides. |
+
+## Targets
+
+A target binds a model to an account, creating an executable deployment unit.
+
+```json
+"targets": {
+  "openai-fast": {
+    "model": "gpt-4.1-mini",
+    "account": "openai-main",
+    "upstream_model": "gpt-4.1-mini",
+    "protocol": "chat",
+    "pricing": {
+      "cost_in": 0.4,
+      "cost_out": 1.6
+    },
+    "tags": ["fast", "cheap", "general"]
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `model` | Reference to a model ID. |
+| `account` | Reference to an account ID. |
+| `upstream_model` | Actual model name sent to the upstream (defaults to model ID). |
+| `protocol` | Protocol for this target: `chat`, `responses`. |
+| `pricing` | Cost per 1K tokens: `cost_in`, `cost_out`, `currency`. |
+| `capability_overrides` | Override model capabilities for this target. |
+| `tags` | Tags for keyword rule matching. |
+| `extra_body` | Provider-specific request extensions. |
+| `max_inflight` | Target-level concurrency override. |
+| `failure_domain` | Target-level failure domain override. |
+
+Target scores (quality, reliability, latency, cache_support_score) are inherited from the model. Pricing is specified at the target level.
 
 `extra_body` is for provider-specific request extensions. It can add fields that are absent from the client request, but it does not override client-provided prompt, tool, response format, or generation fields. XRouter still removes provider-specific OpenRouter fields before forwarding to non-OpenRouter providers.
+
+## Pools
+
+A pool groups models or targets for collective routing. **Phase 0: pools are validated but not yet consumed by routes (Phase 4).**
+
+```json
+"pools": {
+  "pool-general": {
+    "kind": "model_pool",
+    "models": ["gpt-4.1-mini", "gpt-5.5", "openrouter-auto"]
+  },
+  "pool-code": {
+    "kind": "target_pool",
+    "targets": ["openai-fast", "openai-smart", "or-sonnet"]
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `kind` | Pool type: `model_pool` or `target_pool`. |
+| `models` | Model IDs for `model_pool`. |
+| `targets` | Target IDs for `target_pool`. |
+| `fallback_order` | Ordered fallback list (optional). |
 
 ## Routing defaults
 

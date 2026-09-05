@@ -1,0 +1,27 @@
+{
+  "count": 22,
+  "ids": [
+    "gpt-4o-mini",
+    "judge-small",
+    "openai-fast",
+    "openai-smart",
+    "or-auto",
+    "or-sonnet",
+    "xrouter/auto",
+    "xrouter/code/*",
+    "xrouter/mov/best-of-n",
+    "xrouter/mov/cascade-budget",
+    "xrouter/mov/dual-path-tool",
+    "xrouter/mov/judge-select",
+    "xrouter/mov/map-reduce",
+    "xrouter/mov/parallel-synth",
+    "xrouter/mov/propose-critique-revise",
+    "xrouter/mov/serial-chain",
+    "xrouter/mov/shadow-eval",
+    "xrouter/mov/verify-escalate",
+    "xrouter/race/boundary-guard",
+    "xrouter/race/effort-ladder",
+    "xrouter/race/max-output",
+    "xrouter/race/serial-escalate"
+  ]
+}

@@ -7,6 +7,12 @@
     "max_upstream_body_bytes": 67108864,
     "debug": false
   },
+  "admin": {
+    "enabled": false,
+    "listen": "127.0.0.1:8081",
+    "api_keys_env": "XROUTER_ADMIN_API_KEYS",
+    "max_request_body_bytes": 33554432
+  },
   "auth": {
     "api_keys_env": "XROUTER_API_KEYS",
     "api_keys": []
@@ -34,129 +40,140 @@
   },
   "providers": {
     "openai": {
-      "base_url": "https://api.openai.com/v1",
-      "api_key_env": "OPENAI_API_KEY",
-      "headers": {},
-      "supports": [
-        "chat",
-        "responses"
-      ]
+      "kind": "openai",
+      "adapter": "openai_http_v1",
+      "protocols": ["chat", "responses"]
     },
     "openrouter": {
+      "kind": "openrouter",
+      "adapter": "openai_compatible_http_v1",
+      "protocols": ["chat"]
+    }
+  },
+  "accounts": {
+    "openai-main": {
+      "provider": "openai",
+      "base_url": "https://api.openai.com/v1",
+      "credential_ref": { "env": "OPENAI_API_KEY" },
+      "priority": 100,
+      "weight": 100,
+      "max_inflight": 10
+    },
+    "openrouter-main": {
+      "provider": "openrouter",
       "base_url": "https://openrouter.ai/api/v1",
-      "api_key_env": "OPENROUTER_API_KEY",
+      "credential_ref": { "env": "OPENROUTER_API_KEY" },
       "headers": {
         "HTTP-Referer": "https://xrouter.local",
         "X-OpenRouter-Title": "XRouter"
       },
-      "supports": [
-        "chat"
-      ]
+      "priority": 100,
+      "weight": 100,
+      "max_inflight": 10
+    }
+  },
+  "models": {
+    "gpt-4.1-mini": {
+      "family": "gpt-4.1",
+      "context_window": 1047576,
+      "max_output_tokens": 65536,
+      "capabilities": { "chat": true, "responses": true, "tools": true, "vision": true, "json": true },
+      "quality": 0.72,
+      "reliability": 0.98,
+      "latency_ms": 900,
+      "cache_support_score": 0.8
+    },
+    "gpt-5.5": {
+      "family": "gpt-5.5",
+      "context_window": 1048576,
+      "max_output_tokens": 65536,
+      "capabilities": { "chat": true, "responses": true, "tools": true, "vision": true, "json": true, "reasoning": true },
+      "quality": 0.96,
+      "reliability": 0.96,
+      "latency_ms": 2600,
+      "cache_support_score": 0.7
+    },
+    "openrouter-auto": {
+      "family": "openrouter",
+      "context_window": 128000,
+      "max_output_tokens": 4096,
+      "capabilities": { "chat": true, "tools": true, "vision": true, "json": true },
+      "quality": 0.84,
+      "reliability": 0.95,
+      "latency_ms": 1800,
+      "cache_support_score": 0.9
+    },
+    "claude-sonnet-4": {
+      "family": "claude-sonnet-4",
+      "context_window": 200000,
+      "max_output_tokens": 8192,
+      "capabilities": { "chat": true, "tools": true, "vision": true, "json": true },
+      "quality": 0.92,
+      "reliability": 0.94,
+      "latency_ms": 2200,
+      "cache_support_score": 0.85
+    },
+    "judge-mini": {
+      "family": "gpt-4.1-mini",
+      "context_window": 1047576,
+      "max_output_tokens": 65536,
+      "capabilities": { "chat": true, "responses": true, "json": true },
+      "quality": 0.7,
+      "reliability": 0.98,
+      "latency_ms": 700,
+      "cache_support_score": 0.4
     }
   },
   "targets": {
     "openai-fast": {
-      "provider": "openai",
       "model": "gpt-4.1-mini",
-      "quality": 0.72,
-      "cost_in": 0.4,
-      "cost_out": 1.6,
-      "latency_ms": 900,
-      "reliability": 0.98,
-      "cache_support_score": 0.8,
-      "capabilities": {
-        "tools": true,
-        "vision": true,
-        "json": true,
-        "responses": true
-      },
-      "tags": [
-        "fast",
-        "cheap",
-        "general"
-      ]
+      "account": "openai-main",
+      "upstream_model": "gpt-4.1-mini",
+      "protocol": "chat",
+      "pricing": { "cost_in": 0.4, "cost_out": 1.6 },
+      "tags": ["fast", "cheap", "general"]
     },
     "openai-smart": {
-      "provider": "openai",
       "model": "gpt-5.5",
-      "quality": 0.96,
-      "cost_in": 5.0,
-      "cost_out": 15.0,
-      "latency_ms": 2600,
-      "reliability": 0.96,
-      "cache_support_score": 0.7,
-      "capabilities": {
-        "tools": true,
-        "vision": true,
-        "json": true,
-        "responses": true
-      },
-      "tags": [
-        "smart",
-        "reasoning",
-        "code"
-      ]
+      "account": "openai-main",
+      "upstream_model": "gpt-5.5",
+      "protocol": "chat",
+      "pricing": { "cost_in": 5.0, "cost_out": 15.0 },
+      "tags": ["smart", "reasoning", "code"]
     },
     "or-auto": {
-      "provider": "openrouter",
-      "model": "openrouter/auto",
-      "quality": 0.84,
-      "cost_in": 2.0,
-      "cost_out": 6.0,
-      "latency_ms": 1800,
-      "reliability": 0.95,
-      "cache_support_score": 0.9,
-      "capabilities": {
-        "tools": true,
-        "vision": true,
-        "json": true,
-        "responses": false
-      },
-      "tags": [
-        "auto",
-        "openrouter"
-      ]
+      "model": "openrouter-auto",
+      "account": "openrouter-main",
+      "upstream_model": "openrouter/auto",
+      "protocol": "chat",
+      "pricing": { "cost_in": 2.0, "cost_out": 6.0 },
+      "tags": ["auto", "openrouter"]
     },
     "or-sonnet": {
-      "provider": "openrouter",
-      "model": "anthropic/claude-sonnet-4",
-      "quality": 0.92,
-      "cost_in": 3.0,
-      "cost_out": 15.0,
-      "latency_ms": 2200,
-      "reliability": 0.94,
-      "cache_support_score": 0.85,
-      "capabilities": {
-        "tools": true,
-        "vision": true,
-        "json": true,
-        "responses": false
-      },
-      "tags": [
-        "smart",
-        "code",
-        "analysis"
-      ]
+      "model": "claude-sonnet-4",
+      "account": "openrouter-main",
+      "upstream_model": "anthropic/claude-sonnet-4",
+      "protocol": "chat",
+      "pricing": { "cost_in": 3.0, "cost_out": 15.0 },
+      "tags": ["smart", "code", "analysis"]
     },
     "judge-small": {
-      "provider": "openai",
-      "model": "gpt-4.1-mini",
-      "quality": 0.7,
-      "cost_in": 0.4,
-      "cost_out": 1.6,
-      "latency_ms": 700,
-      "reliability": 0.98,
-      "cache_support_score": 0.4,
-      "capabilities": {
-        "tools": false,
-        "vision": false,
-        "json": true,
-        "responses": true
-      },
-      "tags": [
-        "judge",
-        "cheap"
-      ]
+      "model": "judge-mini",
+      "account": "openai-main",
+      "upstream_model": "gpt-4.1-mini",
+      "protocol": "chat",
+      "pricing": { "cost_in": 0.4, "cost_out": 1.6 },
+      "tags": ["judge", "cheap"]
+    }
+  },
+  "pools": {
+    "pool-general": {
+      "kind": "model_pool",
+      "models": ["gpt-4.1-mini", "gpt-5.5", "openrouter-auto"]
+    },
+    "pool-code": {
+      "kind": "target_pool",
+      "targets": ["openai-fast", "openai-smart", "or-sonnet"]
     }
   },
   "routes": {

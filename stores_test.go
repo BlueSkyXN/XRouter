@@ -22,7 +22,7 @@ func TestStickyStoreEvictsWhenBounded(t *testing.T) {
 
 func TestPrefixCacheEvictsInBatchesWhenBounded(t *testing.T) {
 	store := NewPrefixCacheStore(PrefixCacheConfig{MaxEntries: 5})
-	target := TargetConfig{Provider: "p"}
+	target := ResolvedTarget{Provider: "p"}
 	for i := 0; i < 8; i++ {
 		store.Touch(fmt.Sprintf("key-%d", i), "target", target, 0)
 	}
@@ -42,16 +42,21 @@ func TestPrefixCacheUpdateFromUsageCanBeDisabled(t *testing.T) {
 	disabled := false
 	cfg := Config{
 		PrefixCache: PrefixCacheConfig{Enabled: true, MinPrefixChars: 1, PrefixChars: 64, TTLSeconds: 3600, UpdateFromUsage: &disabled},
-		Providers:   map[string]ProviderConfig{"p": {BaseURL: "http://example.invalid/v1", Supports: []string{"chat"}}},
-		Targets:     map[string]TargetConfig{"t": {Provider: "p", Model: "m"}},
+		Providers:   map[string]ProviderSpec{"p": {Kind: "test", Adapter: "test_v1", Protocols: []string{"chat"}}},
+		Accounts:    map[string]UpstreamAccountSpec{"p-main": {Provider: "p", BaseURL: "http://example.invalid/v1", Credential: CredentialRef{Value: "test-key"}, Priority: 100}},
+		Models:      map[string]ModelSpec{"m": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}}},
+		Targets:     map[string]TargetSpec{"t": {Model: "m", Account: "p-main", UpstreamModel: "m", Protocol: "chat"}},
+		Pools:       make(map[string]PoolSpec),
+		Routes:      make(map[string]RouteConfig),
 	}
 	cfg.applyDefaults()
+	cfg.Runtime = cfg.Resolve()
 	s := NewServer(cfg)
 	body := map[string]any{"messages": []any{map[string]any{"role": "user", "content": "cacheable prefix"}}}
 	decision := RouteDecision{RouteName: "r", Route: RouteConfig{Type: "direct", Target: "t"}}
 	res := UpstreamResult{
 		TargetName: "t",
-		Target:     cfg.Targets["t"],
+		Target:     cfg.Runtime.Targets["t"],
 		Status:     200,
 		Body:       []byte(`{"usage":{"prompt_tokens_details":{"cached_tokens":123}}}`),
 	}

@@ -19,8 +19,8 @@ func (s *Server) handleResponsesDirectLike(w http.ResponseWriter, r *http.Reques
 		if !ok {
 			continue
 		}
-		p, ok := s.providerForTarget(t)
-		if ok && p.supports(APIResponses) && t.Capabilities.Responses {
+		e, ok := s.endpointForTarget(t)
+		if ok && endpointSupportsKind(e, APIResponses) && t.Capabilities.Responses {
 			nativeTargets = append(nativeTargets, name)
 		} else {
 			shimTargets = append(shimTargets, name)

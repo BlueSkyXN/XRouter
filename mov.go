@@ -224,13 +224,13 @@ func (s *Server) movProposeCritiqueRevise(ctx context.Context, r *http.Request, 
 	if draftTarget == "" || criticTarget == "" || reviserTarget == "" {
 		return UpstreamResult{}, fmt.Errorf("propose_critique_revise requires draft, critic, reviser targets")
 	}
-	draft := s.callTargetBytes(ctx, draftTarget, APIChat, withSystem(body, "Produce a clear first draft."), r)
+	draft := s.callTargetWithLease(ctx, draftTarget, APIChat, withSystem(body, "Produce a clear first draft."), r, WorkClassEssential)
 	if draft.Err != nil || draft.Status < 200 || draft.Status >= 300 {
 		return draft, nil
 	}
 	draftText := textFromResult(draft)
 	critiqueBody := withSystem(body, "Critique this draft for correctness, omissions, and ambiguity.\n\nDRAFT:\n"+draftText)
-	critique := s.callTargetBytes(ctx, criticTarget, APIChat, critiqueBody, r)
+	critique := s.callTargetWithLease(ctx, criticTarget, APIChat, critiqueBody, r, WorkClassEnhancement)
 	critiqueText := textFromResult(critique)
 	finalBody := withSystem(body, "Revise the answer using the draft and critique. Return only the final answer.\n\nDRAFT:\n"+draftText+"\n\nCRITIQUE:\n"+critiqueText)
 	finalDecision := decision
@@ -256,7 +256,7 @@ func (s *Server) movSerialChainRelay(ctx context.Context, r *http.Request, body 
 		if i > 0 {
 			currentBody = withSystem(body, fmt.Sprintf("Continue from the previous model output. Improve it and return the best current answer.\n\nPREVIOUS OUTPUT:\n%s", textFromResult(last)))
 		}
-		last = s.callTargetBytes(ctx, target, APIChat, currentBody, r)
+		last = s.callTargetWithLease(ctx, target, APIChat, currentBody, r, WorkClassEssential)
 		s.metrics.Record(decision.RouteName+"/serial", target, last.Status, last.Duration)
 		if last.Err != nil || last.Status < 200 || last.Status >= 300 {
 			return last, nil
@@ -271,7 +271,7 @@ func (s *Server) movVerifyThenEscalate(ctx context.Context, r *http.Request, bod
 	if primary == "" {
 		return UpstreamResult{}, fmt.Errorf("verify_then_escalate requires primary target")
 	}
-	primaryRes := s.callTargetBytes(ctx, primary, APIChat, body, r)
+	primaryRes := s.callTargetWithLease(ctx, primary, APIChat, body, r, WorkClassEssential)
 	if primaryRes.Err != nil || primaryRes.Status < 200 || primaryRes.Status >= 300 {
 		return primaryRes, nil
 	}
@@ -282,7 +282,7 @@ func (s *Server) movVerifyThenEscalate(ctx context.Context, r *http.Request, bod
 	verifyBody := withSystem(body, "Verify the following answer. Return JSON only: {\"pass\":true|false,\"reason\":\"...\"}.\n\nANSWER:\n"+textFromResult(primaryRes))
 	verifyBody["response_format"] = map[string]any{"type": "json_object"}
 	verifyBody["temperature"] = 0
-	verifyRes := s.callTargetBytes(ctx, verifier, APIChat, verifyBody, r)
+	verifyRes := s.callTargetWithLease(ctx, verifier, APIChat, verifyBody, r, WorkClassEnhancement)
 	if verifyRes.Err == nil && verifyRes.Status >= 200 && verifyRes.Status < 300 && verificationPassed(textFromResult(verifyRes)) {
 		return primaryRes, nil
 	}
@@ -303,7 +303,7 @@ func (s *Server) movCascadeBudget(ctx context.Context, r *http.Request, body map
 	}
 	var last UpstreamResult
 	for _, target := range chain {
-		res := s.callTargetBytes(ctx, target, APIChat, body, r)
+		res := s.callTargetWithLease(ctx, target, APIChat, body, r, WorkClassEnhancement)
 		s.metrics.Record(decision.RouteName+"/cascade", target, res.Status, res.Duration)
 		last = res
 		if cascadeResultAcceptable(res, body, decision.Route.Race) {
@@ -332,9 +332,7 @@ func (s *Server) movShadowEvaluation(ctx context.Context, r *http.Request, body 
 	d := decision
 	d.TargetNames = []string{primary}
 	res := s.callWithFallback(ctx, body, d, APIChat, r)
-	if res.Err == nil && res.Status >= 200 && res.Status < 300 {
-		s.launchShadowCalls(r, body, decision, APIChat, res.TargetName)
-	}
+	// BUG-003 fix: Removed duplicate launchShadowCalls - generic MoV handler (handleMoVChat) already calls it
 	return res, nil
 }
 
@@ -360,7 +358,7 @@ func (s *Server) askJudgeToSelect(ctx context.Context, r *http.Request, body map
 		}
 	}
 	judgeBody := map[string]any{"model": judgeTarget, "stream": false, "temperature": 0, "response_format": map[string]any{"type": "json_object"}, "messages": []any{map[string]any{"role": "user", "content": b.String()}}}
-	res := s.callTargetBytes(ctx, judgeTarget, APIChat, judgeBody, r)
+	res := s.callTargetWithLease(ctx, judgeTarget, APIChat, judgeBody, r, WorkClassEnhancement)
 	if res.Err != nil || res.Status < 200 || res.Status >= 300 {
 		return ""
 	}
@@ -390,7 +388,7 @@ func syntheticChatResult(targetName, model, text, route string) UpstreamResult {
 		model = targetName
 	}
 	body, _ := json.Marshal(map[string]any{"id": randomID("chatcmpl_xrouter"), "object": "chat.completion", "created": 0, "model": model, "choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": text}, "finish_reason": "stop"}}, "xrouter": map[string]any{"route": route, "target": targetName, "synthetic": true}})
-	return UpstreamResult{TargetName: targetName, Target: TargetConfig{Model: model}, Status: http.StatusOK, Headers: map[string]string{"Content-Type": "application/json"}, Body: body}
+	return UpstreamResult{TargetName: targetName, Target: ResolvedTarget{Model: model}, Status: http.StatusOK, Headers: map[string]string{"Content-Type": "application/json"}, Body: body}
 }
 
 func withSystem(body map[string]any, prompt string) map[string]any {

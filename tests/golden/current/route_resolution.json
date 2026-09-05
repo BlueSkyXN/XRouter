@@ -1,0 +1,67 @@
+{
+  "gpt-4o-mini": {
+    "complexity": 0.000625,
+    "is_virtual": true,
+    "route_name": "gpt-4o-mini",
+    "route_type": "direct",
+    "targets": [
+      "openai-fast",
+      "or-auto"
+    ]
+  },
+  "xrouter/auto": {
+    "complexity": 0.000625,
+    "is_virtual": true,
+    "route_name": "xrouter/auto",
+    "route_type": "auto",
+    "targets": [
+      "openai-fast",
+      "or-auto",
+      "or-sonnet",
+      "openai-smart"
+    ]
+  },
+  "xrouter/code/test": {
+    "complexity": 0.000625,
+    "is_virtual": true,
+    "route_name": "xrouter/code/*",
+    "route_type": "auto",
+    "targets": [
+      "openai-smart",
+      "or-sonnet",
+      "openai-fast"
+    ]
+  },
+  "xrouter/mov/judge-select": {
+    "complexity": 0.000625,
+    "is_virtual": true,
+    "route_name": "xrouter/mov/judge-select",
+    "route_type": "mov",
+    "targets": [
+      "openai-fast",
+      "or-sonnet",
+      "openai-smart",
+      "judge-small"
+    ]
+  },
+  "xrouter/mov/parallel-synth": {
+    "complexity": 0.000625,
+    "is_virtual": true,
+    "route_name": "xrouter/mov/parallel-synth",
+    "route_type": "mov",
+    "targets": [
+      "openai-fast",
+      "or-sonnet",
+      "openai-smart"
+    ]
+  },
+  "xrouter/race/max-output": {
+    "complexity": 0.000625,
+    "is_virtual": true,
+    "route_name": "xrouter/race/max-output",
+    "route_type": "mov",
+    "targets": [
+      "openai-smart"
+    ]
+  }
+}

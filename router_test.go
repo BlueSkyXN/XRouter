@@ -12,13 +12,21 @@ import (
 func testServerForRouting() *Server {
 	cfg := Config{
 		RequestOverrides: RequestOverrideConfig{Enabled: true, MaxShadowTargets: 4, MaxListenerTargets: 4},
-		Providers: map[string]ProviderConfig{
-			"p": {BaseURL: "http://example.invalid/v1", Supports: []string{"chat", "responses"}},
+		Providers: map[string]ProviderSpec{
+			"p": {Kind: "test", Adapter: "test_v1", Protocols: []string{"chat", "responses"}},
 		},
-		Targets: map[string]TargetConfig{
-			"cheap": {Provider: "p", Model: "cheap", Quality: 0.4, LatencyMS: 100, Reliability: 0.9, Capabilities: CapabilityConfig{Tools: true, JSON: true, Vision: true, Responses: true}},
-			"smart": {Provider: "p", Model: "smart", Quality: 0.9, LatencyMS: 200, Reliability: 0.9, Capabilities: CapabilityConfig{Tools: true, JSON: true, Vision: true, Responses: true}},
+		Accounts: map[string]UpstreamAccountSpec{
+			"p-main": {Provider: "p", BaseURL: "http://example.invalid/v1", Credential: CredentialRef{Value: "test-key"}, Priority: 100},
 		},
+		Models: map[string]ModelSpec{
+			"cheap": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true, Responses: true, Tools: true, JSON: true, Vision: true}, Quality: 0.4, LatencyMS: 100, Reliability: 0.9},
+			"smart": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true, Responses: true, Tools: true, JSON: true, Vision: true}, Quality: 0.9, LatencyMS: 200, Reliability: 0.9},
+		},
+		Targets: map[string]TargetSpec{
+			"cheap": {Model: "cheap", Account: "p-main", UpstreamModel: "cheap", Protocol: "chat"},
+			"smart": {Model: "smart", Account: "p-main", UpstreamModel: "smart", Protocol: "chat"},
+		},
+		Pools: make(map[string]PoolSpec),
 		Routes: map[string]RouteConfig{
 			"xrouter/auto-single": {Type: "auto", Objective: "cost", MultiModel: "never", Candidates: []string{"cheap", "smart"}},
 			"xrouter/auto":        {Type: "auto", Objective: "balanced", MultiModel: "auto", MoARoute: "xrouter/moa", MoAComplexityThreshold: 0.1, Candidates: []string{"cheap", "smart"}},
@@ -91,13 +99,21 @@ func TestRequestOverrideTargetMustResolveBeforeDryRun(t *testing.T) {
 func TestRequestOverridePassthroughHonorsUnknownModelPolicy(t *testing.T) {
 	cfg := Config{
 		RequestOverrides: RequestOverrideConfig{Enabled: true},
-		Providers: map[string]ProviderConfig{
-			"openrouter": {BaseURL: "http://example.invalid/api/v1", Supports: []string{"chat"}},
-			"p":          {BaseURL: "http://example.invalid/v1", Supports: []string{"chat"}},
+		Providers: map[string]ProviderSpec{
+			"openrouter": {Kind: "openrouter", Adapter: "openai_compatible_http_v1", Protocols: []string{"chat"}},
+			"p":          {Kind: "test", Adapter: "test_v1", Protocols: []string{"chat"}},
 		},
-		Targets: map[string]TargetConfig{
-			"cheap": {Provider: "p", Model: "cheap"},
+		Accounts: map[string]UpstreamAccountSpec{
+			"openrouter-main": {Provider: "openrouter", BaseURL: "http://example.invalid/api/v1", Credential: CredentialRef{Value: "test-key"}, Priority: 100},
+			"p-main":          {Provider: "p", BaseURL: "http://example.invalid/v1", Credential: CredentialRef{Value: "test-key"}, Priority: 100},
 		},
+		Models: map[string]ModelSpec{
+			"cheap": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+		},
+		Targets: map[string]TargetSpec{
+			"cheap": {Model: "cheap", Account: "p-main", UpstreamModel: "cheap", Protocol: "chat"},
+		},
+		Pools: make(map[string]PoolSpec),
 		Routes: map[string]RouteConfig{
 			"xrouter/auto": {Type: "direct", Target: "cheap"},
 		},
@@ -164,14 +180,23 @@ func TestRequestOverrideSideChannelTargetsMustResolve(t *testing.T) {
 func TestRequestOverrideRoutingTargetsLimitRejectsLargeLists(t *testing.T) {
 	cfg := Config{
 		RequestOverrides: RequestOverrideConfig{Enabled: true, MaxRoutingTargets: 2},
-		Providers: map[string]ProviderConfig{
-			"p": {BaseURL: "http://example.invalid/v1", Supports: []string{"chat"}},
+		Providers: map[string]ProviderSpec{
+			"p": {Kind: "test", Adapter: "test_v1", Protocols: []string{"chat"}},
 		},
-		Targets: map[string]TargetConfig{
-			"a": {Provider: "p", Model: "a"},
-			"b": {Provider: "p", Model: "b"},
-			"c": {Provider: "p", Model: "c"},
+		Accounts: map[string]UpstreamAccountSpec{
+			"p-main": {Provider: "p", BaseURL: "http://example.invalid/v1", Credential: CredentialRef{Value: "test-key"}, Priority: 100},
 		},
+		Models: map[string]ModelSpec{
+			"a": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+			"b": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+			"c": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+		},
+		Targets: map[string]TargetSpec{
+			"a": {Model: "a", Account: "p-main", UpstreamModel: "a", Protocol: "chat"},
+			"b": {Model: "b", Account: "p-main", UpstreamModel: "b", Protocol: "chat"},
+			"c": {Model: "c", Account: "p-main", UpstreamModel: "c", Protocol: "chat"},
+		},
+		Pools: make(map[string]PoolSpec),
 		Routes: map[string]RouteConfig{
 			"xrouter/auto": {Type: "auto", Candidates: []string{"a", "b", "c"}},
 		},
@@ -191,10 +216,18 @@ func TestRequestOverrideRoutingTargetsLimitRejectsLargeLists(t *testing.T) {
 
 func TestUnknownModelPolicyRejectDoesNotPassthrough(t *testing.T) {
 	cfg := Config{
-		Providers: map[string]ProviderConfig{
-			"openai":     {BaseURL: "http://example.invalid/v1", Supports: []string{"chat", "responses"}},
-			"openrouter": {BaseURL: "http://example.invalid/api/v1", Supports: []string{"chat"}},
+		Providers: map[string]ProviderSpec{
+			"openai":     {Kind: "openai", Adapter: "openai_http_v1", Protocols: []string{"chat", "responses"}},
+			"openrouter": {Kind: "openrouter", Adapter: "openai_compatible_http_v1", Protocols: []string{"chat"}},
 		},
+		Accounts: map[string]UpstreamAccountSpec{
+			"openai-main":     {Provider: "openai", BaseURL: "http://example.invalid/v1", Credential: CredentialRef{Value: "test-key"}, Priority: 100},
+			"openrouter-main": {Provider: "openrouter", BaseURL: "http://example.invalid/api/v1", Credential: CredentialRef{Value: "test-key"}, Priority: 100},
+		},
+		Models:  make(map[string]ModelSpec),
+		Targets: make(map[string]TargetSpec),
+		Pools:   make(map[string]PoolSpec),
+		Routes:  make(map[string]RouteConfig),
 	}
 	cfg.applyDefaults()
 	s := NewServer(cfg)
@@ -210,10 +243,18 @@ func TestUnknownModelPolicyRejectDoesNotPassthrough(t *testing.T) {
 
 func TestUnknownModelPolicyPassthroughUsesExplicitProvider(t *testing.T) {
 	base := Config{
-		Providers: map[string]ProviderConfig{
-			"openai":     {BaseURL: "http://example.invalid/v1", Supports: []string{"chat", "responses"}},
-			"openrouter": {BaseURL: "http://example.invalid/api/v1", Supports: []string{"chat"}},
+		Providers: map[string]ProviderSpec{
+			"openai":     {Kind: "openai", Adapter: "openai_http_v1", Protocols: []string{"chat", "responses"}},
+			"openrouter": {Kind: "openrouter", Adapter: "openai_compatible_http_v1", Protocols: []string{"chat"}},
 		},
+		Accounts: map[string]UpstreamAccountSpec{
+			"openai-main":     {Provider: "openai", BaseURL: "http://example.invalid/v1", Credential: CredentialRef{Value: "test-key"}, Priority: 100},
+			"openrouter-main": {Provider: "openrouter", BaseURL: "http://example.invalid/api/v1", Credential: CredentialRef{Value: "test-key"}, Priority: 100},
+		},
+		Models:  make(map[string]ModelSpec),
+		Targets: make(map[string]TargetSpec),
+		Pools:   make(map[string]PoolSpec),
+		Routes:  make(map[string]RouteConfig),
 	}
 	body := map[string]any{"model": "anthropic/claude-3-haiku", "messages": []any{map[string]any{"role": "user", "content": "hi"}}}
 	r := httptest.NewRequest("POST", "/v1/chat/completions", nil)
@@ -248,13 +289,21 @@ func TestUnknownModelPolicyPassthroughUsesExplicitProvider(t *testing.T) {
 func TestConfiguredTargetBeatsDefaultRoute(t *testing.T) {
 	cfg := Config{
 		Routing: RoutingConfig{DefaultRoute: "xrouter/default"},
-		Providers: map[string]ProviderConfig{
-			"p": {BaseURL: "http://example.invalid/v1", Supports: []string{"chat"}},
+		Providers: map[string]ProviderSpec{
+			"p": {Kind: "test", Adapter: "test_v1", Protocols: []string{"chat"}},
 		},
-		Targets: map[string]TargetConfig{
-			"target-id":      {Provider: "p", Model: "target-model"},
-			"default-target": {Provider: "p", Model: "default-model"},
+		Accounts: map[string]UpstreamAccountSpec{
+			"p-main": {Provider: "p", BaseURL: "http://example.invalid/v1", Credential: CredentialRef{Value: "test-key"}, Priority: 100},
 		},
+		Models: map[string]ModelSpec{
+			"target-model":  {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+			"default-model": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+		},
+		Targets: map[string]TargetSpec{
+			"target-id":      {Model: "target-model", Account: "p-main", UpstreamModel: "target-model", Protocol: "chat"},
+			"default-target": {Model: "default-model", Account: "p-main", UpstreamModel: "default-model", Protocol: "chat"},
+		},
+		Pools: make(map[string]PoolSpec),
 		Routes: map[string]RouteConfig{
 			"xrouter/default": {Type: "direct", Target: "default-target"},
 		},
@@ -273,13 +322,21 @@ func TestConfiguredTargetBeatsDefaultRoute(t *testing.T) {
 
 func TestPrefixTieBreaksDeterministicallyByRouteName(t *testing.T) {
 	cfg := Config{
-		Providers: map[string]ProviderConfig{
-			"p": {BaseURL: "http://example.invalid/v1", Supports: []string{"chat"}},
+		Providers: map[string]ProviderSpec{
+			"p": {Kind: "test", Adapter: "test_v1", Protocols: []string{"chat"}},
 		},
-		Targets: map[string]TargetConfig{
-			"a": {Provider: "p", Model: "a"},
-			"b": {Provider: "p", Model: "b"},
+		Accounts: map[string]UpstreamAccountSpec{
+			"p-main": {Provider: "p", BaseURL: "http://example.invalid/v1", Credential: CredentialRef{Value: "test-key"}, Priority: 100},
 		},
+		Models: map[string]ModelSpec{
+			"a": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+			"b": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+		},
+		Targets: map[string]TargetSpec{
+			"a": {Model: "a", Account: "p-main", UpstreamModel: "a", Protocol: "chat"},
+			"b": {Model: "b", Account: "p-main", UpstreamModel: "b", Protocol: "chat"},
+		},
+		Pools: make(map[string]PoolSpec),
 		Routes: map[string]RouteConfig{
 			"xrouter/z/*": {Type: "direct", MatchPrefixes: []string{"same/"}, Target: "b"},
 			"xrouter/a/*": {Type: "direct", MatchPrefixes: []string{"same/"}, Target: "a"},
@@ -295,12 +352,19 @@ func TestPrefixTieBreaksDeterministicallyByRouteName(t *testing.T) {
 
 func TestHandleModelsDeduplicatesRouteAndTargetIDs(t *testing.T) {
 	cfg := Config{
-		Providers: map[string]ProviderConfig{
-			"p": {BaseURL: "http://example.invalid/v1", Supports: []string{"chat"}},
+		Providers: map[string]ProviderSpec{
+			"p": {Kind: "test", Adapter: "test_v1", Protocols: []string{"chat"}},
 		},
-		Targets: map[string]TargetConfig{
-			"same-id": {Provider: "p", Model: "upstream"},
+		Accounts: map[string]UpstreamAccountSpec{
+			"p-main": {Provider: "p", BaseURL: "http://example.invalid/v1", Credential: CredentialRef{Value: "test-key"}, Priority: 100},
 		},
+		Models: map[string]ModelSpec{
+			"upstream": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+		},
+		Targets: map[string]TargetSpec{
+			"same-id": {Model: "upstream", Account: "p-main", UpstreamModel: "upstream", Protocol: "chat"},
+		},
+		Pools: make(map[string]PoolSpec),
 		Routes: map[string]RouteConfig{
 			"same-id": {Type: "direct", Target: "same-id"},
 		},
@@ -324,12 +388,19 @@ func TestHandleModelsDeduplicatesRouteAndTargetIDs(t *testing.T) {
 
 func TestReadJSONBodyRejectsTrailingGarbage(t *testing.T) {
 	cfg := Config{
-		Providers: map[string]ProviderConfig{
-			"p": {BaseURL: "http://example.invalid/v1", Supports: []string{"chat"}},
+		Providers: map[string]ProviderSpec{
+			"p": {Kind: "test", Adapter: "test_v1", Protocols: []string{"chat"}},
 		},
-		Targets: map[string]TargetConfig{
-			"t": {Provider: "p", Model: "m"},
+		Accounts: map[string]UpstreamAccountSpec{
+			"p-main": {Provider: "p", BaseURL: "http://example.invalid/v1", Credential: CredentialRef{Value: "test-key"}, Priority: 100},
 		},
+		Models: map[string]ModelSpec{
+			"m": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+		},
+		Targets: map[string]TargetSpec{
+			"t": {Model: "m", Account: "p-main", UpstreamModel: "m", Protocol: "chat"},
+		},
+		Pools: make(map[string]PoolSpec),
 		Routes: map[string]RouteConfig{
 			"xrouter/t": {Type: "direct", Target: "t"},
 		},
@@ -351,12 +422,19 @@ func TestExplainAttachesDecisionMetadata(t *testing.T) {
 	defer upstream.Close()
 	cfg := Config{
 		RequestOverrides: RequestOverrideConfig{Enabled: true},
-		Providers: map[string]ProviderConfig{
-			"p": {BaseURL: upstream.URL, Supports: []string{"chat"}},
+		Providers: map[string]ProviderSpec{
+			"p": {Kind: "test", Adapter: "test_v1", Protocols: []string{"chat"}},
 		},
-		Targets: map[string]TargetConfig{
-			"t": {Provider: "p", Model: "m"},
+		Accounts: map[string]UpstreamAccountSpec{
+			"p-main": {Provider: "p", BaseURL: upstream.URL, Credential: CredentialRef{Value: "test-key"}, Priority: 100},
 		},
+		Models: map[string]ModelSpec{
+			"m": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+		},
+		Targets: map[string]TargetSpec{
+			"t": {Model: "m", Account: "p-main", UpstreamModel: "m", Protocol: "chat"},
+		},
+		Pools: make(map[string]PoolSpec),
 		Routes: map[string]RouteConfig{
 			"xrouter/t": {Type: "direct", Target: "t"},
 		},
@@ -384,7 +462,7 @@ func TestWriteUpstreamResultFiltersHopByHopHeaders(t *testing.T) {
 	rec := httptest.NewRecorder()
 	s.writeUpstreamResult(rec, RouteDecision{RouteName: "r", Route: RouteConfig{Type: "direct"}}, UpstreamResult{
 		TargetName: "t",
-		Target:     TargetConfig{Model: "m"},
+		Target:     ResolvedTarget{Model: "m"},
 		Status:     http.StatusOK,
 		Headers:    map[string]string{"Keep-Alive": "timeout=5", "Upgrade": "websocket", "X-Test": "ok"},
 		Body:       []byte(`{"ok":true}`),
@@ -406,12 +484,19 @@ func TestStreamingNonRetryableUpstreamErrorIsNotAppended(t *testing.T) {
 	defer upstream.Close()
 
 	cfg := Config{
-		Providers: map[string]ProviderConfig{
-			"p": {BaseURL: upstream.URL, Supports: []string{"chat"}},
+		Providers: map[string]ProviderSpec{
+			"p": {Kind: "test", Adapter: "test_v1", Protocols: []string{"chat"}},
 		},
-		Targets: map[string]TargetConfig{
-			"bad": {Provider: "p", Model: "bad-model", Capabilities: CapabilityConfig{Tools: true, JSON: true}},
+		Accounts: map[string]UpstreamAccountSpec{
+			"p-main": {Provider: "p", BaseURL: upstream.URL, Credential: CredentialRef{Value: "test-key"}, Priority: 100},
 		},
+		Models: map[string]ModelSpec{
+			"bad-model": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true, Tools: true, JSON: true}},
+		},
+		Targets: map[string]TargetSpec{
+			"bad": {Model: "bad-model", Account: "p-main", UpstreamModel: "bad-model", Protocol: "chat"},
+		},
+		Pools: make(map[string]PoolSpec),
 		Routes: map[string]RouteConfig{
 			"xrouter/bad": {Type: "direct", Target: "bad"},
 		},
@@ -453,14 +538,23 @@ func TestStreamingNetworkErrorFallsBackToNextTarget(t *testing.T) {
 	defer goodUpstream.Close()
 
 	cfg := Config{
-		Providers: map[string]ProviderConfig{
-			"bad":  {BaseURL: badURL, Supports: []string{"chat"}},
-			"good": {BaseURL: goodUpstream.URL, Supports: []string{"chat"}},
+		Providers: map[string]ProviderSpec{
+			"bad":  {Kind: "test", Adapter: "test_v1", Protocols: []string{"chat"}},
+			"good": {Kind: "test", Adapter: "test_v1", Protocols: []string{"chat"}},
 		},
-		Targets: map[string]TargetConfig{
-			"bad-target":  {Provider: "bad", Model: "bad-model"},
-			"good-target": {Provider: "good", Model: "good-model"},
+		Accounts: map[string]UpstreamAccountSpec{
+			"bad-main":  {Provider: "bad", BaseURL: badURL, Credential: CredentialRef{Value: "test-key"}, Priority: 100},
+			"good-main": {Provider: "good", BaseURL: goodUpstream.URL, Credential: CredentialRef{Value: "test-key"}, Priority: 100},
 		},
+		Models: map[string]ModelSpec{
+			"bad-model":  {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+			"good-model": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+		},
+		Targets: map[string]TargetSpec{
+			"bad-target":  {Model: "bad-model", Account: "bad-main", UpstreamModel: "bad-model", Protocol: "chat"},
+			"good-target": {Model: "good-model", Account: "good-main", UpstreamModel: "good-model", Protocol: "chat"},
+		},
+		Pools: make(map[string]PoolSpec),
 		Routes: map[string]RouteConfig{
 			"xrouter/fallback-stream": {Type: "direct", Target: "bad-target", Fallbacks: []string{"good-target"}},
 		},
@@ -505,12 +599,19 @@ func TestStreamingClientDoesNotTimeoutAfterHeaders(t *testing.T) {
 
 	cfg := Config{
 		Server: ServerConfig{RequestTimeoutMS: 25},
-		Providers: map[string]ProviderConfig{
-			"p": {BaseURL: upstream.URL, Supports: []string{"chat"}},
+		Providers: map[string]ProviderSpec{
+			"p": {Kind: "test", Adapter: "test_v1", Protocols: []string{"chat"}},
 		},
-		Targets: map[string]TargetConfig{
-			"slow": {Provider: "p", Model: "slow-model"},
+		Accounts: map[string]UpstreamAccountSpec{
+			"p-main": {Provider: "p", BaseURL: upstream.URL, Credential: CredentialRef{Value: "test-key"}, Priority: 100},
 		},
+		Models: map[string]ModelSpec{
+			"slow-model": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+		},
+		Targets: map[string]TargetSpec{
+			"slow": {Model: "slow-model", Account: "p-main", UpstreamModel: "slow-model", Protocol: "chat"},
+		},
+		Pools: make(map[string]PoolSpec),
 		Routes: map[string]RouteConfig{
 			"xrouter/slow-stream": {Type: "direct", Target: "slow"},
 		},
@@ -538,12 +639,19 @@ func TestStreamingClientDoesNotTimeoutAfterHeaders(t *testing.T) {
 func TestRequestBodyLimitRejectsOversizedJSON(t *testing.T) {
 	cfg := Config{
 		Server: ServerConfig{MaxRequestBodyBytes: 16},
-		Providers: map[string]ProviderConfig{
-			"p": {BaseURL: "http://example.invalid/v1", Supports: []string{"chat"}},
+		Providers: map[string]ProviderSpec{
+			"p": {Kind: "test", Adapter: "test_v1", Protocols: []string{"chat"}},
 		},
-		Targets: map[string]TargetConfig{
-			"t": {Provider: "p", Model: "m"},
+		Accounts: map[string]UpstreamAccountSpec{
+			"p-main": {Provider: "p", BaseURL: "http://example.invalid/v1", Credential: CredentialRef{Value: "test-key"}, Priority: 100},
 		},
+		Models: map[string]ModelSpec{
+			"m": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+		},
+		Targets: map[string]TargetSpec{
+			"t": {Model: "m", Account: "p-main", UpstreamModel: "m", Protocol: "chat"},
+		},
+		Pools: make(map[string]PoolSpec),
 		Routes: map[string]RouteConfig{
 			"xrouter/t": {Type: "direct", Target: "t"},
 		},
@@ -627,5 +735,104 @@ func TestDebugPrefixCacheUsesConfiguredAPIKeys(t *testing.T) {
 	handler.ServeHTTP(authorizedRec, authorizedReq)
 	if authorizedRec.Code != http.StatusOK {
 		t.Fatalf("expected authenticated debug prefix-cache to return 200, got %d: %s", authorizedRec.Code, authorizedRec.Body.String())
+	}
+}
+
+// ========== TASK-005 Regression Tests (FIND-009, VAL-008) ==========
+
+// VAL-008: Overlapping prefix routes always select the longest match.
+func TestOverlappingPrefixLongestMatch(t *testing.T) {
+	routes := map[string]RouteConfig{
+		"demo": {
+			Type:          "direct",
+			Kind:          "direct",
+			MatchPrefixes: []string{"demo/"},
+			Target:        "short",
+		},
+		"demo-long": {
+			Type:          "direct",
+			Kind:          "direct",
+			MatchPrefixes: []string{"demo/long/"},
+			Target:        "long",
+		},
+	}
+
+	// Run 100 iterations to check determinism across map ordering.
+	for i := 0; i < 100; i++ {
+		route, name, ok := ResolveRouteFromConfig(routes, "demo/long/test")
+		if !ok {
+			t.Fatalf("iteration %d: route not found", i)
+		}
+		if name != "demo-long" {
+			t.Fatalf("iteration %d: expected demo-long (longest prefix), got %s", i, name)
+		}
+		if route.Target != "long" {
+			t.Fatalf("iteration %d: expected target 'long', got %s", i, route.Target)
+		}
+	}
+}
+
+// VAL-008: Exact match takes precedence over prefix.
+func TestExactMatchOverPrefix(t *testing.T) {
+	routes := map[string]RouteConfig{
+		"exact-model": {
+			Type:   "direct",
+			Kind:   "direct",
+			Target: "exact-target",
+		},
+		"prefix-route": {
+			Type:          "direct",
+			Kind:          "direct",
+			MatchPrefixes: []string{"exact"},
+			Target:        "prefix-target",
+		},
+	}
+
+	route, name, ok := ResolveRouteFromConfig(routes, "exact-model")
+	if !ok {
+		t.Fatal("route not found")
+	}
+	if name != "exact-model" {
+		t.Fatalf("expected exact-model, got %s", name)
+	}
+	if route.Target != "exact-target" {
+		t.Fatalf("expected exact-target, got %s", route.Target)
+	}
+}
+
+// VAL-008: Equal-length prefix resolved by stable name tie-break.
+func TestEqualPrefixStableTieBreak(t *testing.T) {
+	routes := map[string]RouteConfig{
+		"beta": {
+			Type:          "direct",
+			Kind:          "direct",
+			MatchPrefixes: []string{"test/"},
+			Target:        "beta-target",
+		},
+		"alpha": {
+			Type:          "direct",
+			Kind:          "direct",
+			MatchPrefixes: []string{"test/"},
+			Target:        "alpha-target",
+		},
+	}
+
+	// Run 100 times: same result every time.
+	var firstName string
+	for i := 0; i < 100; i++ {
+		_, name, ok := ResolveRouteFromConfig(routes, "test/something")
+		if !ok {
+			t.Fatalf("iteration %d: route not found", i)
+		}
+		if firstName == "" {
+			firstName = name
+		}
+		if name != firstName {
+			t.Fatalf("iteration %d: inconsistent result %s vs %s", i, name, firstName)
+		}
+	}
+	// "alpha" < "beta" alphabetically, so alpha should win.
+	if firstName != "alpha" {
+		t.Fatalf("expected alpha (alphabetical tie-break), got %s", firstName)
 	}
 }

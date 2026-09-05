@@ -49,12 +49,22 @@ func TestVerifyThenEscalateForcesJSONVerifierResponseFormat(t *testing.T) {
 	}))
 	defer upstream.Close()
 	cfg := Config{
-		Providers: map[string]ProviderConfig{"p": {BaseURL: upstream.URL, Supports: []string{"chat"}}},
-		Targets: map[string]TargetConfig{
-			"primary":  {Provider: "p", Model: "primary-model"},
-			"verifier": {Provider: "p", Model: "verifier-model"},
-			"final":    {Provider: "p", Model: "final-model"},
+		Providers: map[string]ProviderSpec{"p": {Kind: "test", Adapter: "test_v1", Protocols: []string{"chat"}}},
+		Accounts: map[string]UpstreamAccountSpec{
+			"p-main": {Provider: "p", BaseURL: upstream.URL, Credential: CredentialRef{Value: "test-key"}, Priority: 100},
 		},
+		Models: map[string]ModelSpec{
+			"primary-model":  {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+			"verifier-model": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+			"final-model":    {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+		},
+		Targets: map[string]TargetSpec{
+			"primary":  {Model: "primary-model", Account: "p-main", UpstreamModel: "primary-model", Protocol: "chat"},
+			"verifier": {Model: "verifier-model", Account: "p-main", UpstreamModel: "verifier-model", Protocol: "chat"},
+			"final":    {Model: "final-model", Account: "p-main", UpstreamModel: "final-model", Protocol: "chat"},
+		},
+		Pools:  make(map[string]PoolSpec),
+		Routes: make(map[string]RouteConfig),
 	}
 	cfg.applyDefaults()
 	s := NewServer(cfg)
@@ -86,11 +96,20 @@ func TestCascadeBudgetEscalatesOnObservableQualityGate(t *testing.T) {
 	}))
 	defer upstream.Close()
 	cfg := Config{
-		Providers: map[string]ProviderConfig{"p": {BaseURL: upstream.URL, Supports: []string{"chat"}}},
-		Targets: map[string]TargetConfig{
-			"cheap": {Provider: "p", Model: "cheap-model"},
-			"smart": {Provider: "p", Model: "smart-model"},
+		Providers: map[string]ProviderSpec{"p": {Kind: "test", Adapter: "test_v1", Protocols: []string{"chat"}}},
+		Accounts: map[string]UpstreamAccountSpec{
+			"p-main": {Provider: "p", BaseURL: upstream.URL, Credential: CredentialRef{Value: "test-key"}, Priority: 100},
 		},
+		Models: map[string]ModelSpec{
+			"cheap-model": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+			"smart-model": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+		},
+		Targets: map[string]TargetSpec{
+			"cheap": {Model: "cheap-model", Account: "p-main", UpstreamModel: "cheap-model", Protocol: "chat"},
+			"smart": {Model: "smart-model", Account: "p-main", UpstreamModel: "smart-model", Protocol: "chat"},
+		},
+		Pools:  make(map[string]PoolSpec),
+		Routes: make(map[string]RouteConfig),
 	}
 	cfg.applyDefaults()
 	s := NewServer(cfg)

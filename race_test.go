@@ -129,14 +129,24 @@ func TestFastestAcceptableRaceCancelsSlowerAttempts(t *testing.T) {
 	}))
 	defer slow.Close()
 	cfg := Config{
-		Providers: map[string]ProviderConfig{
-			"fast": {BaseURL: fast.URL, Supports: []string{"chat"}},
-			"slow": {BaseURL: slow.URL, Supports: []string{"chat"}},
+		Providers: map[string]ProviderSpec{
+			"fast": {Kind: "test", Adapter: "test_v1", Protocols: []string{"chat"}},
+			"slow": {Kind: "test", Adapter: "test_v1", Protocols: []string{"chat"}},
 		},
-		Targets: map[string]TargetConfig{
-			"fast": {Provider: "fast", Model: "fast"},
-			"slow": {Provider: "slow", Model: "slow"},
+		Accounts: map[string]UpstreamAccountSpec{
+			"fast-main": {Provider: "fast", BaseURL: fast.URL, Credential: CredentialRef{Value: "test-key"}, Priority: 100},
+			"slow-main": {Provider: "slow", BaseURL: slow.URL, Credential: CredentialRef{Value: "test-key"}, Priority: 100},
 		},
+		Models: map[string]ModelSpec{
+			"fast": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+			"slow": {Family: "test", Capabilities: ModelCapabilitySpec{Chat: true}},
+		},
+		Targets: map[string]TargetSpec{
+			"fast": {Model: "fast", Account: "fast-main", UpstreamModel: "fast", Protocol: "chat"},
+			"slow": {Model: "slow", Account: "slow-main", UpstreamModel: "slow", Protocol: "chat"},
+		},
+		Pools:  make(map[string]PoolSpec),
+		Routes: make(map[string]RouteConfig),
 	}
 	cfg.applyDefaults()
 	s := NewServer(cfg)
