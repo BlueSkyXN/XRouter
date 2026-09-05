@@ -18,6 +18,7 @@ Read these files in order when onboarding or reviewing a change:
 | [OPERATIONS.md](OPERATIONS.md) | Local runbook, production deployment baseline, smoke checks, and troubleshooting. |
 | [OPENAI_COMPATIBILITY.md](OPENAI_COMPATIBILITY.md) | OpenAI-compatible endpoint support and explicit compatibility limits. |
 | [TESTING_AND_CI.md](TESTING_AND_CI.md) | Local validation commands and GitHub Actions coverage. |
+| [PERFORMANCE.md](PERFORMANCE.md) | 代码瘦身范围、实测前后数据、复测步骤与不变的行为边界。 |
 | [RELEASING.md](RELEASING.md) | Tag-driven release packaging and GHCR publication behavior. |
 
 ## Strategy And Routing

@@ -95,6 +95,7 @@ Provider credentials 应优先通过环境变量注入，例如 `OPENAI_API_KEY`
 ## 文档入口
 
 - `docs/README.md`：文档地图、阅读顺序和文档维护规则。
+- `docs/PERFORMANCE.md`：代码瘦身、性能前后对比和复测方法；不改变既有算法目标。
 - `docs/OPERATIONS.md`：本地启动、生产部署基线、smoke checks、日志和排障。
 - `docs/CONFIGURATION.md`：配置 schema、route kind、provider/target、request override。
 - `docs/OPENAI_COMPATIBILITY.md`：OpenAI-compatible API 支持边界。
@@ -339,9 +340,9 @@ Canonical runnable config 是 `config.example.json`。启用 request-level overr
 }
 ```
 
-## 当前验证状态
+## 本地检查
 
-本包已经从早期 Go implementation 迁移为 root Go module，并补齐 CI、release packaging、Docker、examples 和文档入口。本地已验证：
+本项目为 root Go module。以下是可运行的本地检查命令，不代表每次提交都执行过所有环境测试；本轮范围见 `docs/PERFORMANCE.md`，交接包的实际结果见 `local/README_CURRENT.md`：
 
 ```text
 gofmt -l ./*.go
@@ -349,7 +350,6 @@ scripts/check-docs.sh
 make vet
 go test ./...
 go test -race -count=1 ./...
-actionlint
 make release-snapshot VERSION=v0.0.0-local
 make build
 ./dist/xrouter -version
