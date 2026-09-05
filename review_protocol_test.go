@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -297,5 +299,29 @@ func TestReviewTPMIncludesTargetDefaultsAndRejectsInvalidBounds(t *testing.T) {
 	}
 	if calls.Load() != 0 || s.scheduler.Stats()["active_leases"] != 0 {
 		t.Fatal("over-budget work reached upstream")
+	}
+}
+
+func TestReviewResponsesPreservesFailureWithoutShim(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			var calls atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				writeJSON(w, status, map[string]any{"error": map[string]any{"message": "native-failure-preserved"}})
+			}))
+			defer upstream.Close()
+			c := testConfigWithUpstream(upstream.URL, map[string]string{"native": "m"})
+			target := c.Targets["native"]
+			target.Protocol = "responses"
+			c.Targets["native"] = target
+			s := NewServer(c)
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest("POST", "/v1/responses", bytes.NewBufferString(`{"model":"native","input":"hello"}`))
+			s.routes().ServeHTTP(w, r)
+			if w.Code != status || !strings.Contains(w.Body.String(), "native-failure-preserved") || calls.Load() != 1 {
+				t.Fatalf("lost native failure: status=%d calls=%d body=%s", w.Code, calls.Load(), w.Body.String())
+			}
+		})
 	}
 }

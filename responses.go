@@ -47,7 +47,9 @@ func (s *Server) handleResponsesDirectLike(w http.ResponseWriter, r *http.Reques
 			s.writeUpstreamResult(w, nd, result)
 			return
 		}
-		if requiresNativeState {
+		if requiresNativeState || len(shimTargets) == 0 {
+			// With no legal shim candidate, retain the final native failure.
+			// In particular, do not turn an upstream 429/503 into a local 502.
 			s.writeResponsesNativeFailure(w, nd, result)
 			return
 		}
