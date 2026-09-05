@@ -416,18 +416,21 @@ func (a *AdminAPI) handlePlan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"route":         routeName,
-		"plan_id":       result.Plan.PlanID,
-		"plan_type":     result.Plan.PlanType,
-		"flow_id":       result.Plan.FlowID,
-		"max_calls":     result.Plan.MaxCalls,
-		"max_parallel":  result.Plan.MaxParallel,
-		"est_cost":      result.Plan.EstCost,
-		"est_latency":   result.Plan.EstLatency,
-		"nodes":         result.Plan.Nodes,
-		"features":      result.Features,
-		"eligibility":   result.Eligibility,
-		"model_routing": result.ModelRouting,
+		"route":          routeName,
+		"plan_id":        result.Plan.PlanID,
+		"plan_type":      result.Plan.PlanType,
+		"flow_id":        result.Plan.FlowID,
+		"max_calls":      result.Plan.MaxCalls,
+		"max_parallel":   result.Plan.MaxParallel,
+		"bound_scope":    result.Plan.BoundScope,
+		"estimate_basis": result.Plan.EstimateBasis,
+		"observations":   "empty_static_snapshot",
+		"est_cost":       result.Plan.EstCost,
+		"est_latency":    result.Plan.EstLatency,
+		"nodes":          result.Plan.Nodes,
+		"features":       result.Features,
+		"eligibility":    result.Eligibility,
+		"model_routing":  result.ModelRouting,
 	})
 }
 

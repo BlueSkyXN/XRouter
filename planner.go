@@ -5,9 +5,10 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
-// ========== Phase 4: Pure Planner + 两阶段 Smart Router ==========
+// ========== Pure Planner: current target-based routing; full two-stage design in docs/design ==========
 
 // CanonicalRequest 是规范化的请求表示
 type CanonicalRequest struct {
@@ -63,9 +64,9 @@ type HardEligibilityResult struct {
 	Filtered []FilteredCandidate // 被过滤掉的候选及原因
 }
 
-// ModelRoutingResult 模型路由结果（阶段一）
+// ModelRoutingResult retains its legacy name; current IDs refer to scored Targets.
 type ModelRoutingResult struct {
-	SelectedModels []string // 选中的模型（按分数排序）
+	SelectedModels []string // Current selected Target IDs, ordered by score.
 	Scores         map[string]float64
 	ScoreBreakdown map[string]ScoreBreakdown
 }
@@ -85,7 +86,7 @@ type ScoreBreakdown struct {
 	Components  map[string]float64 // 其他组件
 }
 
-// DeploymentRoutingResult 部署路由结果（阶段二）
+// DeploymentRoutingResult describes target/account assignments; it is not a live Pool/P2C scheduler.
 type DeploymentRoutingResult struct {
 	SelectedTargets  []string          // 选中的 target（按优先级排序）
 	AccountSelection map[string]string // target -> account 映射
@@ -100,13 +101,15 @@ type TypedPlan struct {
 	FlowID        string
 	PlanType      string // direct/smart/moa/mov/race
 	Nodes         []PlanNode
-	MaxCalls      int     // 静态上界：最大调用数
+	MaxCalls      int     // Core plan size only; excludes probes, side work and protocol retries.
 	MaxParallel   int     // 静态上界：最大并行数
-	EstCost       float64 // 预估成本
-	EstLatency    int64   // 预估延迟 (ms)
+	EstCost       float64 // Legacy sum of target price rates, not estimated request currency.
+	EstLatency    int64   // Maximum target latency prior, not the plan critical path.
 	Variant       string  // full/reduced/single_strong/single_fast
 	Degraded      bool
 	DegradeReason string
+	BoundScope    string // core_strategy_only: excludes router judge, listeners, shadows and native/shim attempts
+	EstimateBasis string // legacy relative indices, not a request cost or deadline prediction
 }
 
 // PlanNode 计划节点
@@ -127,7 +130,7 @@ type PlannerMode string
 
 const (
 	ModePlan    PlannerMode = "plan"    // 零外部调用，纯静态规划
-	ModePreview PlannerMode = "preview" // 可选 Probe，不改变状态
+	ModePreview PlannerMode = "preview" // Currently static; bounded probes remain a target design.
 	ModeExecute PlannerMode = "execute" // 正常执行
 )
 
@@ -166,18 +169,26 @@ func (p *PurePlanner) BuildCanonicalRequest(requestID, modelID string, body map[
 		cr.Temperature = &temp
 	}
 
-	// 提取 max_tokens
-	switch v := body["max_tokens"].(type) {
-	case float64:
-		maxTokens := int(v)
-		cr.MaxTokens = &maxTokens
-	case int:
-		cr.MaxTokens = &v
+	// Preserve the protocol's explicit generation cap; this is not a bill estimate.
+	tokenKeys := []string{"max_completion_tokens", "max_tokens"}
+	if kind == APIResponses {
+		tokenKeys = []string{"max_output_tokens"}
 	}
-
-	// 提取 response_format
+	for _, key := range tokenKeys {
+		if n := anyToInt(body[key]); n > 0 {
+			cr.MaxTokens = &n
+			break
+		}
+	}
 	if rf, ok := body["response_format"].(map[string]any); ok {
 		cr.ResponseFormat = stringFromAny(rf["type"])
+	}
+	if kind == APIResponses {
+		if text, ok := body["text"].(map[string]any); ok {
+			if format, ok := text["format"].(map[string]any); ok {
+				cr.ResponseFormat = stringFromAny(format["type"])
+			}
+		}
 	}
 
 	// 提取 tools
@@ -185,6 +196,9 @@ func (p *PurePlanner) BuildCanonicalRequest(requestID, modelID string, body map[
 		cr.HasTools = true
 		for _, t := range tools {
 			if tm, ok := t.(map[string]any); ok {
+				if name, ok := tm["name"].(string); ok {
+					cr.Tools = append(cr.Tools, name)
+				}
 				if fn, ok := tm["function"].(map[string]any); ok {
 					if name, ok := fn["name"].(string); ok {
 						cr.Tools = append(cr.Tools, name)
@@ -225,8 +239,9 @@ func extractMessages(body map[string]any, kind APIKind) []CanonicalMessage {
 			for _, item := range input {
 				if m, ok := item.(map[string]any); ok {
 					msg := CanonicalMessage{
-						Role:    stringFromAny(m["role"]),
-						Content: contentToText(m["content"]),
+						Role:      stringFromAny(m["role"]),
+						Content:   contentToText(m["content"]),
+						HasImages: contentNeedsVision(m["content"]),
 					}
 					messages = append(messages, msg)
 				} else if s, ok := item.(string); ok {
@@ -244,8 +259,9 @@ func extractMessages(body map[string]any, kind APIKind) []CanonicalMessage {
 			for _, m := range msgs {
 				if mm, ok := m.(map[string]any); ok {
 					msg := CanonicalMessage{
-						Role:    stringFromAny(mm["role"]),
-						Content: contentToText(mm["content"]),
+						Role:      stringFromAny(mm["role"]),
+						Content:   contentToText(mm["content"]),
+						HasImages: contentNeedsVision(mm["content"]),
 					}
 					messages = append(messages, msg)
 				}
@@ -257,48 +273,46 @@ func extractMessages(body map[string]any, kind APIKind) []CanonicalMessage {
 }
 
 // ExtractFeatures 从规范化请求中提取特征
+// ExtractFeatures uses the same protocol predicates and complexity formula as
+// auto.go. Static and execute modes differ in observations, not request meaning.
 func (p *PurePlanner) ExtractFeatures(cr *CanonicalRequest) *RequestFeatures {
+	body := cr.RawBody
+	if body == nil {
+		body = map[string]any{}
+		msgs := []any{}
+		for _, msg := range cr.Messages {
+			content := any(msg.Content)
+			if msg.HasImages {
+				content = []any{map[string]any{"type": "text", "text": msg.Content}, map[string]any{"type": "image_url"}}
+			}
+			msgs = append(msgs, map[string]any{"role": msg.Role, "content": content})
+		}
+		if cr.APIKind == APIResponses {
+			body["input"] = msgs
+		} else {
+			body["messages"] = msgs
+		}
+		if cr.HasTools {
+			body["tools"] = []any{map[string]any{"type": "function"}}
+		}
+		if cr.ToolChoice != "" {
+			body["tool_choice"] = cr.ToolChoice
+		}
+		if cr.ResponseFormat != "" {
+			body["response_format"] = map[string]any{"type": cr.ResponseFormat}
+		}
+	}
+	live := analyzeRequest(body, cr.APIKind)
 	features := &RequestFeatures{
-		NeedsTools: cr.HasTools,
+		Text: live.Text, TextLength: utf8.RuneCountInString(live.Text),
+		NeedsTools: live.NeedsTools, NeedsJSON: live.NeedsJSON,
+		HasImages: live.NeedsVision, NeedsVision: live.NeedsVision,
+		Complexity:     live.Complexity,
+		NeedsReasoning: cr.Reasoning != nil && cr.Reasoning.Effort != "",
 	}
-
-	// 合并所有消息文本
-	var textParts []string
-	for _, msg := range cr.Messages {
-		if msg.Content != "" {
-			textParts = append(textParts, msg.Content)
-		}
-		if msg.HasImages {
-			features.HasImages = true
-		}
-	}
-	features.Text = strings.Join(textParts, "\n")
-	features.TextLength = len(features.Text)
-
-	// 检测代码块
-	features.HasCode = strings.Contains(features.Text, "```") ||
-		strings.Contains(features.Text, "func ") ||
-		strings.Contains(features.Text, "def ") ||
-		strings.Contains(features.Text, "class ")
-
-	// 检测视觉需求
-	features.NeedsVision = features.HasImages
-
-	// 检测 JSON 需求
-	features.NeedsJSON = cr.ResponseFormat == "json_object" || cr.ResponseFormat == "json_schema"
-
-	// 检测推理需求
-	features.NeedsReasoning = cr.Reasoning != nil && cr.Reasoning.Effort != ""
-
-	// 提取任务标签
+	features.HasCode = strings.Contains(features.Text, "```") || strings.Contains(features.Text, "func ") || strings.Contains(features.Text, "def ") || strings.Contains(features.Text, "class ")
 	features.TaskLabels = extractTaskLabels(features.Text, features.HasCode)
-
-	// 计算复杂度
-	features.Complexity = computeComplexity(features)
-
-	// 提取关键词
 	features.Keywords = extractKeywords(features.Text)
-
 	return features
 }
 
@@ -327,48 +341,6 @@ func extractTaskLabels(text string, hasCode bool) []string {
 	}
 
 	return labels
-}
-
-// computeComplexity 计算请求复杂度
-func computeComplexity(features *RequestFeatures) float64 {
-	score := 0.0
-
-	// 文本长度贡献
-	if features.TextLength > 1000 {
-		score += 0.2
-	} else if features.TextLength > 500 {
-		score += 0.1
-	}
-
-	// 代码贡献
-	if features.HasCode {
-		score += 0.3
-	}
-
-	// 工具需求贡献
-	if features.NeedsTools {
-		score += 0.2
-	}
-
-	// 推理需求贡献
-	if features.NeedsReasoning {
-		score += 0.2
-	}
-
-	// 任务标签贡献
-	for _, label := range features.TaskLabels {
-		switch label {
-		case "code", "analysis", "math":
-			score += 0.1
-		}
-	}
-
-	// 限制在 0-1 范围
-	if score > 1.0 {
-		score = 1.0
-	}
-
-	return score
 }
 
 // extractKeywords 提取关键词
@@ -496,6 +468,7 @@ func (p *PurePlanner) ModelRouting(eligible []string, route RouteConfig, feature
 			continue
 		}
 
+		target.Name = targetID
 		breakdown := p.scoreTarget(target, route, weights, features, maxCost, maxLatency, sticky == targetID)
 		scored = append(scored, scoredTarget{
 			Name:      targetID,
@@ -549,156 +522,13 @@ func (p *PurePlanner) computeMaxCostLatency(candidates []string) (float64, float
 
 // scoreTarget 计算目标分数（可解释）
 func (p *PurePlanner) scoreTarget(target ResolvedTarget, route RouteConfig, weights SmartWeights, features *RequestFeatures, maxCost, maxLatency float64, isSticky bool) ScoreBreakdown {
-	breakdown := ScoreBreakdown{
-		Components: make(map[string]float64),
-	}
-
-	// 质量分数
-	breakdown.Quality = clamp01(target.Quality)
-
-	// 成本分数（越低越好）
-	cost := target.CostIn + target.CostOut
-	breakdown.Cost = 1.0 - clamp01(cost/maxCost)
-
-	// 延迟分数（越低越好）
-	breakdown.Latency = 1.0 - clamp01(target.LatencyMS/maxLatency)
-
-	// 可靠性分数
-	breakdown.Reliability = clamp01(target.Reliability)
-
-	// 能力匹配分数
-	breakdown.Capability = p.capabilityFitScore(target, features)
-
-	// 缓存分数
-	breakdown.Cache = clamp01(target.CacheSupportScore)
-
-	// Sticky 分数
-	if isSticky {
-		breakdown.Sticky = 1.0
-	}
-
-	// 关键词规则分数
-	breakdown.Keyword = p.keywordRuleScore(route.KeywordRules, target, features.Text)
-
-	// 计算总分
-	breakdown.Total = breakdown.Quality*weights.Quality +
-		breakdown.Cost*weights.Cost +
-		breakdown.Latency*weights.Latency +
-		breakdown.Reliability*weights.Reliability +
-		breakdown.Capability*weights.Capability +
-		breakdown.Cache*weights.Cache +
-		breakdown.Sticky*weights.Sticky +
-		breakdown.Judge*weights.Judge +
-		breakdown.Keyword
-
-	// 记录组件
-	breakdown.Components["quality"] = breakdown.Quality * weights.Quality
-	breakdown.Components["cost"] = breakdown.Cost * weights.Cost
-	breakdown.Components["latency"] = breakdown.Latency * weights.Latency
-	breakdown.Components["reliability"] = breakdown.Reliability * weights.Reliability
-	breakdown.Components["capability"] = breakdown.Capability * weights.Capability
-	breakdown.Components["cache"] = breakdown.Cache * weights.Cache
-	breakdown.Components["sticky"] = breakdown.Sticky * weights.Sticky
-	breakdown.Components["judge"] = breakdown.Judge * weights.Judge
-	breakdown.Components["keyword"] = breakdown.Keyword
-
-	return breakdown
-}
-
-// capabilityFitScore 计算能力匹配分数
-func (p *PurePlanner) capabilityFitScore(target ResolvedTarget, features *RequestFeatures) float64 {
-	score := 0.5
-	need := 0
-	fit := 0
-
-	if features.NeedsTools {
-		need++
-		if target.Capabilities.Tools {
-			fit++
-		}
-	}
-	if features.NeedsVision {
-		need++
-		if target.Capabilities.Vision {
-			fit++
-		}
-	}
-	if features.NeedsJSON {
-		need++
-		if target.Capabilities.JSON {
-			fit++
-		}
-	}
-	if features.NeedsReasoning {
-		need++
-		// Reasoning 能力检查（如果有）
-		fit++ // 暂时假设都支持
-	}
-
-	if need > 0 {
-		score = float64(fit) / float64(need)
-	}
-
-	return score
-}
-
-// keywordRuleScore 计算关键词规则分数
-func (p *PurePlanner) keywordRuleScore(rules []KeywordRule, target ResolvedTarget, content string) float64 {
-	if len(rules) == 0 {
-		return 0
-	}
-
-	score := 0.0
-	contentLower := strings.ToLower(content)
-
-	for _, rule := range rules {
-		matched := false
-
-		// 检查 any 关键词
-		for _, kw := range rule.Any {
-			if strings.Contains(contentLower, strings.ToLower(kw)) {
-				matched = true
-				break
-			}
-		}
-
-		// 检查 all 关键词
-		if !matched && len(rule.All) > 0 {
-			allMatched := true
-			for _, kw := range rule.All {
-				if !strings.Contains(contentLower, strings.ToLower(kw)) {
-					allMatched = false
-					break
-				}
-			}
-			matched = allMatched
-		}
-
-		if matched {
-			// 检查 target 是否有匹配的 tag
-			if len(rule.Tags) > 0 {
-				hasTag := false
-				for _, tag := range rule.Tags {
-					for _, t := range target.Tags {
-						if strings.EqualFold(tag, t) {
-							hasTag = true
-							break
-						}
-					}
-					if hasTag {
-						break
-					}
-				}
-				if hasTag {
-					score += rule.Boost
-				}
-			} else {
-				score += rule.Boost
-			}
-		}
-	}
-
-	return score
+	f := requestFeatures{Text: features.Text, NeedsTools: features.NeedsTools, NeedsJSON: features.NeedsJSON, NeedsVision: features.NeedsVision, Complexity: features.Complexity}
+	// Pure planning has no cache observation and never invokes a judge.
+	b := sharedScoreBreakdown(target, weights, features.Complexity, maxCost, maxLatency, 0, 0, isSticky, f)
+	b.Keyword = keywordRuleScore(route.KeywordRules, target, target.Name, features.Text)
+	b.Components["keyword"] = b.Keyword
+	b.Total += b.Keyword
+	return b
 }
 
 // ========== Typed Plan Compiler ==========
@@ -706,14 +536,16 @@ func (p *PurePlanner) keywordRuleScore(rules []KeywordRule, target ResolvedTarge
 // CompileTypedPlan 编译类型化执行计划
 func (p *PurePlanner) CompileTypedPlan(route RouteConfig, modelResult *ModelRoutingResult, mode PlannerMode) *TypedPlan {
 	plan := &TypedPlan{
-		PlanID:      randomID("plan_"),
-		Route:       &route,
-		RouteID:     route.Kind,
-		PlanType:    route.Type,
-		Nodes:       make([]PlanNode, 0),
-		MaxCalls:    1,
-		MaxParallel: 1,
-		Variant:     "full",
+		PlanID:        randomID("plan_"),
+		Route:         &route,
+		RouteID:       route.Kind,
+		PlanType:      route.Type,
+		Nodes:         make([]PlanNode, 0),
+		MaxCalls:      1,
+		MaxParallel:   1,
+		Variant:       "full",
+		BoundScope:    "core_strategy_only",
+		EstimateBasis: "est_cost=sum_target_price_rates; est_latency=max_target_latency_ms; neither_is_a_request_budget",
 	}
 
 	switch route.Type {
@@ -979,7 +811,18 @@ func (p *PurePlanner) Plan(req PlanRequest, route RouteConfig, sticky string) Pl
 		sort.Strings(candidates)
 	}
 
-	result.Eligibility = p.CheckHardEligibility(candidates, result.Features, req.APIKind)
+	result.Eligibility = p.CheckHardEligibility(uniqueStrings(candidates), result.Features, req.APIKind)
+	if route.Type == "auto" {
+		kept := make([]string, 0, len(result.Eligibility.Eligible))
+		for _, id := range result.Eligibility.Eligible {
+			if targetSatisfiesRequiredKeywordRules(route.KeywordRules, p.catalog.Targets[id], id, result.Features.Text) {
+				kept = append(kept, id)
+			} else {
+				result.Eligibility.Filtered = append(result.Eligibility.Filtered, FilteredCandidate{Target: id, Reason: "required_keyword_rule"})
+			}
+		}
+		result.Eligibility.Eligible = kept
+	}
 	if len(result.Eligibility.Eligible) == 0 {
 		result.Err = fmt.Errorf("no eligible candidates after hard filters")
 		return result
@@ -992,7 +835,7 @@ func (p *PurePlanner) Plan(req PlanRequest, route RouteConfig, sticky string) Pl
 			result.Err = fmt.Errorf("direct primary target %q is ineligible", primary)
 			return result
 		}
-		result.ModelRouting.SelectedModels = append([]string{primary}, result.ModelRouting.SelectedModels...)
+		result.ModelRouting.SelectedModels = uniqueStrings(append([]string{primary}, result.ModelRouting.SelectedModels...))
 	}
 	result.Plan = p.CompileTypedPlan(route, result.ModelRouting, req.Mode)
 	result.Decision = p.buildDecisionEvent(req, route, result)
@@ -1076,6 +919,41 @@ func StaticPlan(cfg Config, req PlanRequest) (PlanResult, string) {
 		result.Plan = planner.CompileResolvedPlan(decision)
 	} else {
 		result.Plan = planner.CompileTypedPlan(decision.Route, &ModelRoutingResult{}, ModePlan)
+	}
+	result.Eligibility = &HardEligibilityResult{Eligible: []string{}, Filtered: []FilteredCandidate{}}
+	result.ModelRouting = &ModelRoutingResult{SelectedModels: []string{}, Scores: map[string]float64{}, ScoreBreakdown: map[string]ScoreBreakdown{}}
+	if decision.Route.Type == "auto" {
+		route := decision.Route
+		if controls.Objective != "" {
+			route.Objective = controls.Objective
+		}
+		ids := append([]string{}, route.Candidates...)
+		if len(ids) == 0 {
+			for id := range cfg.Runtime.Targets {
+				ids = append(ids, id)
+			}
+			sort.Strings(ids)
+		}
+		result.Eligibility = planner.CheckHardEligibility(uniqueStrings(ids), result.Features, req.APIKind)
+		kept := []string{}
+		for _, id := range result.Eligibility.Eligible {
+			if targetSatisfiesRequiredKeywordRules(route.KeywordRules, cfg.Runtime.Targets[id], id, result.Features.Text) {
+				kept = append(kept, id)
+			} else {
+				result.Eligibility.Filtered = append(result.Eligibility.Filtered, FilteredCandidate{Target: id, Reason: "required_keyword_rule"})
+			}
+		}
+		result.Eligibility.Eligible = kept
+		result.ModelRouting = planner.ModelRouting(kept, route, result.Features, "")
+	} else {
+		// Fixed direct / flow roles have no model-ranking decision.
+		result.Eligibility.Eligible = append([]string{}, decision.TargetNames...)
+	}
+	result.Decision = planner.buildDecisionEvent(req, decision.Route, result)
+	result.Decision.RouteID = decision.RouteName
+	result.Decision.Complexity = decision.Complexity
+	if len(decision.TargetNames) > 0 {
+		result.Decision.SelectedTarget = decision.TargetNames[0]
 	}
 	result.Plan.RouteID = decision.RouteName
 	if len(result.Plan.Nodes) == 0 {

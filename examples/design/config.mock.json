@@ -1,0 +1,351 @@
+{
+  "server": {
+    "listen": "127.0.0.1:18080",
+    "request_timeout_ms": 15000
+  },
+  "admin": {
+    "enabled": true,
+    "listen": "127.0.0.1:18081",
+    "api_keys_env": "XROUTER_DEMO_ADMIN_KEYS"
+  },
+  "auth": {
+    "api_keys": [
+      "demo-client-key"
+    ]
+  },
+  "request_overrides": {
+    "enabled": true,
+    "allow_provider_key_override": false
+  },
+  "routing": {
+    "unknown_model_policy": "reject"
+  },
+  "prefix_cache": {
+    "enabled": false
+  },
+  "providers": {
+    "mock": {
+      "kind": "openai",
+      "adapter": "openai_http_v1",
+      "protocols": [
+        "chat",
+        "responses"
+      ]
+    }
+  },
+  "accounts": {
+    "mock-local": {
+      "provider": "mock",
+      "base_url": "http://127.0.0.1:18090/v1",
+      "credential_ref": {
+        "value": "demo-only-not-a-real-key"
+      },
+      "max_inflight": 12,
+      "priority": 100,
+      "weight": 100
+    }
+  },
+  "models": {
+    "fast": {
+      "family": "mock-fast",
+      "context_window": 32768,
+      "max_output_tokens": 4096,
+      "capabilities": {
+        "chat": true,
+        "responses": true,
+        "tools": true,
+        "json": true,
+        "vision": true
+      },
+      "quality": 0.6,
+      "reliability": 0.95,
+      "latency_ms": 100
+    },
+    "deep": {
+      "family": "mock-deep",
+      "context_window": 32768,
+      "max_output_tokens": 4096,
+      "capabilities": {
+        "chat": true,
+        "responses": true,
+        "tools": true,
+        "json": true,
+        "vision": true
+      },
+      "quality": 0.9,
+      "reliability": 0.95,
+      "latency_ms": 400
+    },
+    "critic": {
+      "family": "mock-critic",
+      "context_window": 32768,
+      "max_output_tokens": 4096,
+      "capabilities": {
+        "chat": true,
+        "responses": true,
+        "tools": true,
+        "json": true,
+        "vision": true
+      },
+      "quality": 0.75,
+      "reliability": 0.95,
+      "latency_ms": 200
+    },
+    "judge": {
+      "family": "mock-judge",
+      "context_window": 32768,
+      "max_output_tokens": 4096,
+      "capabilities": {
+        "chat": true,
+        "responses": true,
+        "tools": true,
+        "json": true,
+        "vision": true
+      },
+      "quality": 0.7,
+      "reliability": 0.95,
+      "latency_ms": 100
+    }
+  },
+  "targets": {
+    "fast": {
+      "model": "fast",
+      "account": "mock-local",
+      "upstream_model": "fast",
+      "protocol": "chat",
+      "pricing": {
+        "cost_in": 0.002,
+        "cost_out": 0.006
+      },
+      "tags": [
+        "code",
+        "demo"
+      ]
+    },
+    "deep": {
+      "model": "deep",
+      "account": "mock-local",
+      "upstream_model": "deep",
+      "protocol": "chat",
+      "pricing": {
+        "cost_in": 0.004,
+        "cost_out": 0.012
+      },
+      "tags": [
+        "code",
+        "demo"
+      ]
+    },
+    "critic": {
+      "model": "critic",
+      "account": "mock-local",
+      "upstream_model": "critic",
+      "protocol": "chat",
+      "pricing": {
+        "cost_in": 0.006,
+        "cost_out": 0.018000000000000002
+      },
+      "tags": [
+        "code",
+        "demo"
+      ]
+    },
+    "judge": {
+      "model": "judge",
+      "account": "mock-local",
+      "upstream_model": "judge",
+      "protocol": "chat",
+      "pricing": {
+        "cost_in": 0.008,
+        "cost_out": 0.024
+      },
+      "tags": [
+        "code",
+        "demo"
+      ]
+    }
+  },
+  "pools": {},
+  "routes": {
+    "demo/direct": {
+      "kind": "direct_alias",
+      "target": "fast",
+      "fallbacks": [
+        "deep"
+      ]
+    },
+    "demo/auto": {
+      "kind": "smart_router",
+      "candidates": [
+        "fast",
+        "deep"
+      ],
+      "objective": "balanced",
+      "multi_model": "never"
+    },
+    "demo/parallel_synthesize": {
+      "kind": "mov",
+      "flow": "parallel_synthesize_v1",
+      "references": [
+        "fast",
+        "critic"
+      ],
+      "aggregator": "deep",
+      "parallelism": 2,
+      "allow_partial": false
+    },
+    "demo/parallel_judge_select": {
+      "kind": "mov",
+      "flow": "parallel_judge_select_v1",
+      "candidates": [
+        "fast",
+        "deep"
+      ],
+      "judge": {
+        "target": "judge"
+      },
+      "allow_partial": true
+    },
+    "demo/best_of_n_self_consistency": {
+      "kind": "mov",
+      "flow": "best_of_n_self_consistency_v1",
+      "target": "fast",
+      "aggregator": "deep",
+      "parallelism": 3
+    },
+    "demo/propose_critique_revise": {
+      "kind": "mov",
+      "flow": "propose_critique_revise_v1",
+      "candidates": [
+        "fast",
+        "critic",
+        "deep"
+      ],
+      "aggregator": "deep"
+    },
+    "demo/serial_chain_relay": {
+      "kind": "mov",
+      "flow": "serial_chain_relay_v1",
+      "candidates": [
+        "fast",
+        "critic"
+      ],
+      "aggregator": "deep"
+    },
+    "demo/map_reduce_specialists": {
+      "kind": "mov",
+      "flow": "map_reduce_specialists_v1",
+      "references": [
+        "fast",
+        "critic"
+      ],
+      "aggregator": "deep",
+      "allow_partial": false
+    },
+    "demo/verify_then_escalate": {
+      "kind": "mov",
+      "flow": "verify_then_escalate_v1",
+      "candidates": [
+        "fast",
+        "judge",
+        "deep"
+      ],
+      "aggregator": "deep",
+      "judge": {
+        "target": "judge"
+      }
+    },
+    "demo/cascade_budget": {
+      "kind": "mov",
+      "flow": "cascade_budget_v1",
+      "target": "fast",
+      "candidates": [
+        "fast",
+        "deep"
+      ]
+    },
+    "demo/dual_path_tool_acting": {
+      "kind": "mov",
+      "flow": "dual_path_tool_acting_v1",
+      "target": "fast",
+      "serial_listeners": [
+        {
+          "name": "observer",
+          "target": "critic",
+          "sample_rate": 1,
+          "timeout_ms": 2000,
+          "include_response": false
+        }
+      ]
+    },
+    "demo/shadow_evaluation": {
+      "kind": "mov",
+      "flow": "shadow_evaluation_v1",
+      "target": "fast",
+      "shadow_targets": [
+        "deep"
+      ]
+    },
+    "demo/parallel_race_max_output": {
+      "kind": "mov",
+      "flow": "parallel_race_max_output_v1",
+      "race": {
+        "targets": [
+          "fast",
+          "deep"
+        ],
+        "replicas": 2
+      },
+      "parallelism": 2,
+      "candidates": [
+        "fast",
+        "deep"
+      ]
+    },
+    "demo/boundary_guard_race": {
+      "kind": "mov",
+      "flow": "boundary_guard_race_v1",
+      "race": {
+        "targets": [
+          "fast",
+          "deep"
+        ],
+        "replicas": 2,
+        "selection": "boundary_aware"
+      },
+      "parallelism": 2,
+      "candidates": [
+        "fast",
+        "deep"
+      ]
+    },
+    "demo/effort_ladder_race": {
+      "kind": "mov",
+      "flow": "effort_ladder_race_v1",
+      "race": {
+        "targets": [
+          "deep"
+        ],
+        "efforts": [
+          "medium",
+          "high"
+        ]
+      },
+      "parallelism": 2,
+      "candidates": [
+        "deep"
+      ]
+    },
+    "demo/serial_boundary_escalate": {
+      "kind": "mov",
+      "flow": "serial_boundary_escalate_v1",
+      "target": "fast",
+      "fallbacks": [
+        "deep"
+      ],
+      "race": {
+        "selection": "boundary_aware"
+      }
+    }
+  }
+}

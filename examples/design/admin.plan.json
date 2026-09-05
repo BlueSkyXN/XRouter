@@ -1,0 +1,13 @@
+{
+  "model": "demo/auto",
+  "kind": "chat",
+  "body": {
+    "messages": [
+      {
+        "role": "user",
+        "content": "debug 并发代码"
+      }
+    ],
+    "max_tokens": 256
+  }
+}

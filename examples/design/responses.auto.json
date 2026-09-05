@@ -1,0 +1,17 @@
+{
+  "model": "demo/auto",
+  "instructions": "回答简短。",
+  "input": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "证明这里保留了嵌套输入。"
+        }
+      ]
+    }
+  ],
+  "max_output_tokens": 256,
+  "stream": false
+}

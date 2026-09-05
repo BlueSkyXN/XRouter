@@ -1,0 +1,11 @@
+{
+  "model": "demo/serial_chain_relay",
+  "messages": [
+    {
+      "role": "user",
+      "content": "说明这个流程会怎样处理一条请求。"
+    }
+  ],
+  "stream": false,
+  "max_tokens": 256
+}

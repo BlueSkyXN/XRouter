@@ -331,6 +331,9 @@ func (s *Server) movCascadeBudget(ctx context.Context, r *http.Request, body map
 	if decision.Route.Target != "" {
 		chain = append([]string{decision.Route.Target}, chain...)
 	}
+	// The explicit primary may also appear in candidates/fallbacks. It is a
+	// cascade stage, not a sampling replica; never charge for it twice.
+	chain = uniqueStrings(chain)
 	if len(chain) == 0 {
 		return UpstreamResult{}, fmt.Errorf("cascade_budget requires target/candidates")
 	}

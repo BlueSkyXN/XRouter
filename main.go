@@ -255,15 +255,18 @@ func runPlan(args []string) {
 
 	// 输出计划
 	output := map[string]any{
-		"route":        routeName,
-		"plan_id":      result.Plan.PlanID,
-		"plan_type":    result.Plan.PlanType,
-		"flow_id":      result.Plan.FlowID,
-		"max_calls":    result.Plan.MaxCalls,
-		"max_parallel": result.Plan.MaxParallel,
-		"est_cost":     result.Plan.EstCost,
-		"est_latency":  result.Plan.EstLatency,
-		"nodes":        result.Plan.Nodes,
+		"route":          routeName,
+		"plan_id":        result.Plan.PlanID,
+		"plan_type":      result.Plan.PlanType,
+		"flow_id":        result.Plan.FlowID,
+		"max_calls":      result.Plan.MaxCalls,
+		"max_parallel":   result.Plan.MaxParallel,
+		"bound_scope":    result.Plan.BoundScope,
+		"estimate_basis": result.Plan.EstimateBasis,
+		"observations":   "empty_static_snapshot",
+		"est_cost":       result.Plan.EstCost,
+		"est_latency":    result.Plan.EstLatency,
+		"nodes":          result.Plan.Nodes,
 	}
 
 	enc := json.NewEncoder(os.Stdout)

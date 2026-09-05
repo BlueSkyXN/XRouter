@@ -143,20 +143,39 @@ func targetCompatibleWithFeatures(t ResolvedTarget, features requestFeatures, ki
 	return true
 }
 
-func scoreTargetV3WithFeatures(t ResolvedTarget, route RouteConfig, objective string, complexity, maxCost, maxLatency, cacheScore, judgeScore float64, sticky bool, features requestFeatures) float64 {
-	costScore := 1.0 - math.Min(1, (t.CostIn+t.CostOut)/maxCost)
-	latencyScore := 1.0 - math.Min(1, t.LatencyMS/maxLatency)
-	quality := clamp01(t.Quality)
-	reliability := clamp01(t.Reliability)
-	capability := capabilityFitScoreWithFeatures(t, features)
-	w := defaultSmartWeights(objective, route.Weights)
-	score := w.Quality*quality + w.Cost*costScore + w.Latency*latencyScore + w.Reliability*reliability + w.Capability*capability + w.Cache*cacheScore + w.Judge*judgeScore
+// sharedScoreBreakdown preserves the deployed v3 formula. Cache is supplied
+// evidence, never the model's advertised cache-support prior on its own.
+func sharedScoreBreakdown(t ResolvedTarget, w SmartWeights, complexity, maxCost, maxLatency, cacheScore, judgeScore float64, sticky bool, features requestFeatures) ScoreBreakdown {
+	b := ScoreBreakdown{Components: make(map[string]float64)}
+	b.Quality = clamp01(t.Quality)
+	b.Cost = 1.0 - math.Min(1, (t.CostIn+t.CostOut)/maxCost)
+	b.Latency = 1.0 - math.Min(1, t.LatencyMS/maxLatency)
+	b.Reliability = clamp01(t.Reliability)
+	b.Capability = capabilityFitScoreWithFeatures(t, features)
+	b.Cache, b.Judge = cacheScore, judgeScore
 	if sticky {
-		score += w.Sticky
+		b.Sticky = 1
 	}
-	// Complex prompts should tilt toward quality even when the objective is not pure quality.
-	score += 0.12 * complexity * quality
-	return score
+	b.Components["quality"] = w.Quality * b.Quality
+	b.Components["cost"] = w.Cost * b.Cost
+	b.Components["latency"] = w.Latency * b.Latency
+	b.Components["reliability"] = w.Reliability * b.Reliability
+	b.Components["capability"] = w.Capability * b.Capability
+	b.Components["cache"] = w.Cache * b.Cache
+	b.Components["judge"] = w.Judge * b.Judge
+	b.Components["sticky"] = w.Sticky * b.Sticky
+	b.Components["complexity"] = 0.12 * complexity * b.Quality
+	// Keep the original arithmetic order; never sum a map in nondeterministic order.
+	b.Total = w.Quality*b.Quality + w.Cost*b.Cost + w.Latency*b.Latency + w.Reliability*b.Reliability + w.Capability*b.Capability + w.Cache*b.Cache + w.Judge*b.Judge
+	if sticky {
+		b.Total += w.Sticky
+	}
+	b.Total += b.Components["complexity"]
+	return b
+}
+
+func scoreTargetV3WithFeatures(t ResolvedTarget, route RouteConfig, objective string, complexity, maxCost, maxLatency, cacheScore, judgeScore float64, sticky bool, features requestFeatures) float64 {
+	return sharedScoreBreakdown(t, defaultSmartWeights(objective, route.Weights), complexity, maxCost, maxLatency, cacheScore, judgeScore, sticky, features).Total
 }
 
 func capabilityFitScoreWithFeatures(t ResolvedTarget, features requestFeatures) float64 {
