@@ -272,7 +272,7 @@ func (s *Server) movProposeCritiqueRevise(ctx context.Context, r *http.Request, 
 }
 
 func (s *Server) movSerialChainRelay(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
-	chain := uniqueStrings(append(append([]string{}, decision.Route.Candidates...), decision.Route.References...))
+	chain := append(append([]string{}, decision.Route.Candidates...), decision.Route.References...)
 	if decision.Route.Target != "" {
 		chain = append([]string{decision.Route.Target}, chain...)
 	}
@@ -312,22 +312,24 @@ func (s *Server) movVerifyThenEscalate(ctx context.Context, r *http.Request, bod
 	if verifier == "" {
 		return primaryRes, nil
 	}
-	verifyBody := withSystem(body, "Verify the following answer. Return JSON only: {\"pass\":true|false,\"reason\":\"...\"}.\n\nANSWER:\n"+textFromResult(primaryRes))
+	primaryText := textFromResult(primaryRes)
+	verifyBody := withSystem(body, "Verify the following answer. Return JSON only: {\"pass\":true|false,\"reason\":\"...\"}.\n\nANSWER:\n"+primaryText)
 	verifyBody["response_format"] = map[string]any{"type": "json_object"}
 	verifyBody["temperature"] = 0
 	verifyRes := s.callTargetWithLease(ctx, verifier, APIChat, verifyBody, r, WorkClassEnhancement)
-	if verifyRes.Err == nil && verifyRes.Status >= 200 && verifyRes.Status < 300 && verificationPassed(textFromResult(verifyRes)) {
+	verifyText := textFromResult(verifyRes)
+	if verifyRes.Err == nil && verifyRes.Status >= 200 && verifyRes.Status < 300 && verificationPassed(verifyText) {
 		return primaryRes, nil
 	}
 	escalation := firstNonEmpty(route.Aggregator, nthAvailable(2, route.Candidates, route.References), primary)
-	finalBody := withSystem(body, "The initial answer did not pass verification or verification failed. Produce a stronger final answer.\n\nINITIAL ANSWER:\n"+textFromResult(primaryRes)+"\n\nVERIFIER:\n"+textFromResult(verifyRes))
+	finalBody := withSystem(body, "The initial answer did not pass verification or verification failed. Produce a stronger final answer.\n\nINITIAL ANSWER:\n"+primaryText+"\n\nVERIFIER:\n"+verifyText)
 	finalDecision := decision
 	finalDecision.TargetNames = []string{escalation}
 	return s.callWithFallback(ctx, finalBody, finalDecision, APIChat, r), nil
 }
 
 func (s *Server) movCascadeBudget(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
-	chain := uniqueStrings(append(append([]string{}, decision.Route.Candidates...), decision.Route.Fallbacks...))
+	chain := append(append([]string{}, decision.Route.Candidates...), decision.Route.Fallbacks...)
 	if decision.Route.Target != "" {
 		chain = append([]string{decision.Route.Target}, chain...)
 	}

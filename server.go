@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -448,15 +447,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) validAPIKey(token string) bool {
-	if token == "" {
-		return false
-	}
-	for key := range s.apiKeys {
-		if subtle.ConstantTimeCompare([]byte(token), []byte(key)) == 1 {
-			return true
-		}
-	}
-	return false
+	return keyMatches(token, s.apiKeys)
 }
 
 func (s *Server) handlePrefixCacheSnapshot(w http.ResponseWriter, r *http.Request) {

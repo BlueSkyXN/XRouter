@@ -140,8 +140,8 @@ func firstNonEmpty(vals ...string) string {
 
 func firstNonEmptyList(lists ...[]string) []string {
 	for _, xs := range lists {
-		if len(uniqueStrings(xs)) > 0 {
-			return uniqueStrings(xs)
+		if normalized := uniqueStrings(xs); len(normalized) > 0 {
+			return normalized
 		}
 	}
 	return nil

@@ -81,7 +81,7 @@ func (s *Server) movSerialBoundaryEscalate(ctx context.Context, r *http.Request,
 		first.Body = addRaceMetadata(first.Body, decision.RouteName, attempts[0], attempts, route.Race)
 		return first, nil
 	}
-	escalations := uniqueStrings(append(append([]string{}, route.Fallbacks...), route.References...))
+	escalations := append(append([]string{}, route.Fallbacks...), route.References...)
 	if route.Aggregator != "" {
 		escalations = append([]string{route.Aggregator}, escalations...)
 	}
@@ -372,8 +372,10 @@ func metricsFromResult(res UpstreamResult, cfg RaceConfig) raceMetrics {
 		numberAt(obj, "usage", "output_tokens_details", "reasoning_tokens"),
 		numberAt(obj, "usage", "reasoning_output_tokens"),
 		numberAt(obj, "token_count", "reasoning_output_tokens"),
-		findNumberByKey(obj, "reasoning_output_tokens"),
 	)
+	if m.ReasoningTokens == 0 {
+		m.ReasoningTokens = firstPositiveNumber(findNumberByKey(obj, "reasoning_output_tokens"))
+	}
 	m.FinishReason = firstNonEmpty(
 		stringAt(obj, "choices", "0", "finish_reason"),
 		stringAt(obj, "incomplete_details", "reason"),
@@ -414,13 +416,16 @@ func approxTokenCount(s string) int {
 	if s == "" {
 		return 0
 	}
-	words := len(strings.Fields(s))
-	runes := utf8.RuneCountInString(s)
-	cjk := 0
-	other := 0
+	words, cjk, other := 0, 0, 0
+	inWord := false
 	for _, r := range s {
 		if unicode.IsSpace(r) {
+			inWord = false
 			continue
+		}
+		if !inWord {
+			words++
+			inWord = true
 		}
 		if unicode.In(r, unicode.Han, unicode.Hangul, unicode.Hiragana, unicode.Katakana) {
 			cjk++
@@ -430,7 +435,7 @@ func approxTokenCount(s string) int {
 	}
 	byChars := cjk + int(math.Ceil(float64(other)/4.0))
 	if byChars <= 0 {
-		byChars = int(math.Ceil(float64(runes) / 4.0))
+		byChars = int(math.Ceil(float64(utf8.RuneCountInString(s)) / 4.0))
 	}
 	if words > byChars {
 		return words

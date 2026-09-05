@@ -86,15 +86,7 @@ func (a *AdminAPI) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (a *AdminAPI) validAdminKey(token string) bool {
-	if token == "" {
-		return false
-	}
-	for key := range a.adminKeys {
-		if subtle.ConstantTimeCompare([]byte(token), []byte(key)) == 1 {
-			return true
-		}
-	}
-	return false
+	return keyMatches(token, a.adminKeys)
 }
 
 // readAdminBody reads the request body with size limit.

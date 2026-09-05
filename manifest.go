@@ -120,14 +120,6 @@ func (mc *ManifestCompiler) CompileFromFile(path string) CompileResult {
 func detectReferenceCycles(cfg Config) []string {
 	var problems []string
 
-	// 检测 Pool 循环引用
-	for poolID, pool := range cfg.Pools {
-		visited := make(map[string]bool)
-		if hasCycle(poolID, pool, cfg.Pools, visited) {
-			problems = append(problems, fmt.Sprintf("pool %q has circular reference", poolID))
-		}
-	}
-
 	// 检测 Route → MoA Route 循环
 	for routeID, route := range cfg.Routes {
 		if route.MoARoute != "" {
@@ -140,16 +132,6 @@ func detectReferenceCycles(cfg Config) []string {
 
 	sort.Strings(problems)
 	return problems
-}
-
-func hasCycle(poolID string, pool PoolSpec, pools map[string]PoolSpec, visited map[string]bool) bool {
-	if visited[poolID] {
-		return true
-	}
-	visited[poolID] = true
-
-	// Pool 目前不引用其他 Pool，但预留扩展
-	return false
 }
 
 func hasRouteCycle(routeID, moaRoute string, routes map[string]RouteConfig, visited map[string]bool) bool {
@@ -296,10 +278,8 @@ func persistableConfig(cfg Config) error {
 				return fmt.Errorf("non_persistable_secret: account %q contains an inline credential header", id)
 			}
 		}
-		if u, err := urlForPersistence(a.BaseURL); err != nil {
+		if _, err := urlForPersistence(a.BaseURL); err != nil {
 			return fmt.Errorf("non_persistable_secret: account %q: %w", id, err)
-		} else {
-			_ = u
 		}
 	}
 	return nil
