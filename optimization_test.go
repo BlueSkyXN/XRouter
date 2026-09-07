@@ -137,7 +137,12 @@ func TestOptimizationScoreArithmetic(t *testing.T) {
 		want += contribution["complexity"]
 		got := scoreTargetV3WithFeatures(target, route, route.Objective, features.Complexity, 12, 2000, cache, judge, sticky, features)
 		explained := sharedScoreBreakdown(target, w, features.Complexity, 12, 2000, cache, judge, sticky, features)
-		if math.Float64bits(got) != math.Float64bits(want) || math.Float64bits(explained.Total) != math.Float64bits(want) {
+		// Ranking and explanation must stay bit-identical to each other. Against the
+		// inline oracle, allow at most 1 ULP: the compiler may fuse multiply-add
+		// chains differently in this test body than in targetScore, which can shift
+		// the final bit without any arithmetic reordering in the source.
+		withinOneULP := func(a, b float64) bool { return a == b || math.Nextafter(a, b) == b }
+		if got != explained.Total || !withinOneULP(got, want) || !withinOneULP(explained.Total, want) {
 			t.Fatalf("formula case %d: %g/%g != %g", i, got, explained.Total, want)
 		}
 		if len(explained.Components) != 9 || explained.Components["complexity"] != contribution["complexity"] {
