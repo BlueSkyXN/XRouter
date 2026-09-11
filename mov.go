@@ -174,7 +174,7 @@ func (s *Server) movParallelJudgeSelect(ctx context.Context, r *http.Request, bo
 	selected := firstUsableReference(refs)
 	if route.Judge.Target != "" || route.Aggregator != "" {
 		judgeTarget := firstNonEmpty(route.Judge.Target, route.Aggregator)
-		if pick := s.askJudgeToSelect(ctx, r, body, judgeTarget, refs); pick != "" {
+		if pick := s.askJudgeToSelect(ctx, r, body, judgeTarget, refs, decision.RouteName); pick != "" {
 			for _, ref := range refs {
 				if ref.Target == pick && ref.Err == "" {
 					selected = ref
@@ -258,12 +258,14 @@ func (s *Server) movProposeCritiqueRevise(ctx context.Context, r *http.Request, 
 		return UpstreamResult{}, fmt.Errorf("propose_critique_revise requires draft, critic, reviser targets")
 	}
 	draft := s.callTargetWithLease(ctx, draftTarget, APIChat, withSystem(body, "Produce a clear first draft."), r, WorkClassEssential)
+	s.metrics.RecordResult(ctx, decision.RouteName+"/draft", draftTarget, draft)
 	if draft.Err != nil || draft.Status < 200 || draft.Status >= 300 {
 		return draft, nil
 	}
 	draftText := textFromResult(draft)
 	critiqueBody := withSystem(body, "Critique this draft for correctness, omissions, and ambiguity.\n\nDRAFT:\n"+draftText)
 	critique := s.callTargetWithLease(ctx, criticTarget, APIChat, critiqueBody, r, WorkClassEnhancement)
+	s.metrics.RecordResult(ctx, decision.RouteName+"/critic", criticTarget, critique)
 	critiqueText := textFromResult(critique)
 	finalBody := withSystem(body, "Revise the answer using the draft and critique. Return only the final answer.\n\nDRAFT:\n"+draftText+"\n\nCRITIQUE:\n"+critiqueText)
 	finalDecision := decision
@@ -290,7 +292,7 @@ func (s *Server) movSerialChainRelay(ctx context.Context, r *http.Request, body 
 			currentBody = withSystem(body, fmt.Sprintf("Continue from the previous model output. Improve it and return the best current answer.\n\nPREVIOUS OUTPUT:\n%s", textFromResult(last)))
 		}
 		last = s.callTargetWithLease(ctx, target, APIChat, currentBody, r, WorkClassEssential)
-		s.metrics.Record(decision.RouteName+"/serial", target, last.Status, last.Duration)
+		s.metrics.RecordResult(ctx, decision.RouteName+"/serial", target, last)
 		if last.Err != nil || last.Status < 200 || last.Status >= 300 {
 			return last, nil
 		}
@@ -305,6 +307,7 @@ func (s *Server) movVerifyThenEscalate(ctx context.Context, r *http.Request, bod
 		return UpstreamResult{}, fmt.Errorf("verify_then_escalate requires primary target")
 	}
 	primaryRes := s.callTargetWithLease(ctx, primary, APIChat, body, r, WorkClassEssential)
+	s.metrics.RecordResult(ctx, decision.RouteName+"/verify-primary", primary, primaryRes)
 	if primaryRes.Err != nil || primaryRes.Status < 200 || primaryRes.Status >= 300 {
 		return primaryRes, nil
 	}
@@ -317,6 +320,7 @@ func (s *Server) movVerifyThenEscalate(ctx context.Context, r *http.Request, bod
 	verifyBody["response_format"] = map[string]any{"type": "json_object"}
 	verifyBody["temperature"] = 0
 	verifyRes := s.callTargetWithLease(ctx, verifier, APIChat, verifyBody, r, WorkClassEnhancement)
+	s.metrics.RecordResult(ctx, decision.RouteName+"/verifier", verifier, verifyRes)
 	verifyText := textFromResult(verifyRes)
 	if verifyRes.Err == nil && verifyRes.Status >= 200 && verifyRes.Status < 300 && verificationPassed(verifyText) {
 		return primaryRes, nil
@@ -342,7 +346,7 @@ func (s *Server) movCascadeBudget(ctx context.Context, r *http.Request, body map
 	var last UpstreamResult
 	for _, target := range chain {
 		res := s.callTargetWithLease(ctx, target, APIChat, body, r, WorkClassEnhancement)
-		s.metrics.Record(decision.RouteName+"/cascade", target, res.Status, res.Duration)
+		s.metrics.RecordResult(ctx, decision.RouteName+"/cascade", target, res)
 		last = res
 		if cascadeResultAcceptable(res, body, decision.Route.Race) {
 			return res, nil
@@ -374,7 +378,7 @@ func (s *Server) movShadowEvaluation(ctx context.Context, r *http.Request, body 
 	return res, nil
 }
 
-func (s *Server) askJudgeToSelect(ctx context.Context, r *http.Request, body map[string]any, judgeTarget string, refs []referenceOutput) string {
+func (s *Server) askJudgeToSelect(ctx context.Context, r *http.Request, body map[string]any, judgeTarget string, refs []referenceOutput, routeName string) string {
 	if judgeTarget == "" {
 		return ""
 	}
@@ -396,7 +400,9 @@ func (s *Server) askJudgeToSelect(ctx context.Context, r *http.Request, body map
 		}
 	}
 	judgeBody := map[string]any{"model": judgeTarget, "stream": false, "temperature": 0, "response_format": map[string]any{"type": "json_object"}, "messages": []any{map[string]any{"role": "user", "content": b.String()}}}
+	inheritProviderAPIKeys(judgeBody, body)
 	res := s.callTargetWithLease(ctx, judgeTarget, APIChat, judgeBody, r, WorkClassEnhancement)
+	s.metrics.RecordResult(ctx, routeName+"/judge", judgeTarget, res)
 	if res.Err != nil || res.Status < 200 || res.Status >= 300 {
 		return ""
 	}

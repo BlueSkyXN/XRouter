@@ -143,4 +143,5 @@ if errors:
 PY
 
 python3 scripts/check-design-docs.py
+python3 scripts/test_check_design_docs.py
 echo "docs and repository contracts passed"

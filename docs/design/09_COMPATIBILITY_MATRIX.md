@@ -28,12 +28,12 @@
 | CAP-011 · 协议生成上限保留 | **本次修正**：读取两种协议 cap 与 json.Number。 | 预算估算不改客户端参数。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`planner.go` |
 | CAP-012 · 复杂度版本与透明公式 | **部分实现**：v3 marker 公式保留，不称概率。 | Profile 归一化多信号版本。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`auto.go` |
 | CAP-013 · 必需工具/图像/JSON条件 | **已实现**：当前协议能力与 required keyword 排除。 | 新增 JSON Schema/native-state 等细粒度条件。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`auto.go` |
-| CAP-014 · Context/输出上限可行性 | **目标待实现**：字段已存在但未统一进入选模硬条件。 | 超上下文/输出上限的目标不可选。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`types.go` |
-| CAP-015 · 原生 Responses 必需条件 | **部分实现**：有限 shim 明确拒绝不可表达结构。 | 选模前 native-required 过滤。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`responses.go` |
+| CAP-014 · Context/输出上限可行性 | **部分实现**：Auto/静态已按保守输入估算和显式输出cap筛选；完整多模态/历史/计划节点仍缺。 | 超上下文/输出上限的目标不可选。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`types.go` |
+| CAP-015 · 原生 Responses 必需条件 | **部分实现**：流式/previous_response_id/conversation做原生硬过滤，有限shim拒绝不可表达结构。 | 选模前 native-required 过滤。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`responses.go` |
 | CAP-016 · 任务质量向量 | **目标待实现**：有先验字段，不具备完整 task quality_fit 路径。 | 默认质量+任务信号加权，未填回退。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`types.go` |
 | CAP-017 · 能力余量/模型不确定性 | **目标待实现**：当前简单能力 fit 与质量先验。 | context_headroom 与样本量不确定性。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`auto.go` |
 | CAP-018 · Model → Pool → Target | **目标待实现**：当前 Target 直接排序，名称不是完成证明。 | 先逻辑选模，再部署选择。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`planner.go` |
-| CAP-019 · 旧版权重与算术顺序 | **本次修正**：共用公式，按旧顺序相加不遍历 map 求和。 | 新归一化公式独立版本，保留对照。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`auto.go` |
+| CAP-019 · 旧版权重与算术顺序 | **本次修正**：默认v3算术保留；可选fixed_scale_v1及明确objective覆盖，不自动迁移。 | 新归一化公式独立版本，保留对照。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`auto.go` |
 | CAP-020 · 关键词 Any/All/Require | **本次修正**：静态解释与实际规则一致。 | 修正项封顶及版本化。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`auto.go` |
 | CAP-021 · 确定性排序 | **部分实现**：旧版稳定输入顺序，同条件静态/在线一致。 | 量化六位后多键排序须显式迁移。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`auto.go` |
 
@@ -43,7 +43,7 @@
 |---|---|---|---|
 | CAP-022 · 显式 fallback | **已实现**：主候选排序后追加，不参与归一化。 | 跨故障域与费用/时间约束。 | A-02 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`auto.go` |
 | CAP-023 · 不可重试错误停止 | **已实现**：普通不可重试4xx不继续备用。 | 全类错误归因与声明可接受输出策略。 | A-02 / [08_SCHEDULER_STANDARD](reference/v1-design/08_SCHEDULER_STANDARD.md)；`provider.go` |
-| CAP-024 · 可靠性观测 | **部分实现**：EWMA、冷却及评分修正，不是校准概率。 | 归因后的 Beta 先验后验。 | A-02 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`metrics.go` |
+| CAP-024 · 可靠性观测 | **部分实现**：EWMA排除取消/本地拒绝/普通客户端4xx；有冷却修正，不是校准概率。 | 归因后的 Beta 先验后验。 | A-02 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`metrics.go` |
 | CAP-025 · TTFT/total p95 评分 | **目标待实现**：当前先验与 EWMA 指标，不是完整分位平滑。 | 分位统计、先验平滑与排队时间。 | A-02 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`metrics.go` |
 | CAP-026 · 费用单位与请求估算 | **部分实现**：当前每1K价率，plan 只算价率指标。 | 明确单位、缓存费用、unknown价率、预期token。 | A-07 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`types.go` |
 | CAP-027 · 同层 Weighted P2C | **目标待实现**：选择 helper 未构成实际 Model Pool 在线选择。 | 最高可用优先层，权重采两点比较负载。 | A-02 / [08_SCHEDULER_STANDARD](reference/v1-design/08_SCHEDULER_STANDARD.md)；`scheduler.go` |
@@ -56,11 +56,11 @@
 
 | ID / 能力 | 当前状态与行为 | 完整目标（不删减） | 下一任务 / 依据 |
 |---|---|---|---|
-| CAP-032 · Router Judge 基本调用 | **部分实现**：可选分数信号及候选子集。 | margin/复杂度/风险/预算触发，固定schema和弃权。 | A-03 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`judge.go` |
+| CAP-032 · Router Judge 基本调用 | **部分实现**：可选分数与候选子集；显式无效置信度弃权，不按坏JSON子串猜选。 | margin/复杂度/风险/预算触发，固定schema和弃权。 | A-03 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`judge.go` |
 | CAP-033 · Responses Judge 输入 | **本次修正**：Judge 使用 Responses 文本，不空读 messages。 | 协议特征与摘要统一。 | A-00 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`judge.go` |
 | CAP-034 · Judge 选择不被二次规划覆盖 | **已实现**：CompileResolvedPlan 使用实际决策。 | 后续共用 planner 仍保证选择连续。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`planner.go` |
 | CAP-035 · Semantic Top-M 索引与弃权 | **目标待实现**：没有完整在线语义证据路径。 | 归一化点积，0.65 max+0.35 mean，阈值/margin。 | A-03 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`planner.go` |
-| CAP-036 · 多模型条件化激活 | **部分实现**：主要 never/always/auto 与复杂度阈值。 | ambiguity/risk/uncertainty/value/degradation+预算。 | A-03 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`router.go` |
+| CAP-036 · 多模型条件化激活 | **部分实现**：never/always/auto与复杂度阈值；auto先排除不兼容的流式/shim升级。 | ambiguity/risk/uncertainty/value/degradation+预算。 | A-03 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`router.go` |
 | CAP-037 · sample/budget_guarded | **目标待实现**：未实现完整五模式。 | 稳定HMAC采样，always也受硬预算约束。 | A-03 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`router.go` |
 | CAP-038 · 任务到 Flow Policy | **部分实现**：配置指定 MoA/MoV 路由。 | 基于证据的可配置选择，不写死复杂即MoA。 | A-03 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`router.go` |
 
@@ -89,7 +89,7 @@
 | CAP-052 · fastest_acceptable取消 | **已实现**：首次可接受返回并取消其他本地尝试。 | 费用不假设取消即免费，补流式边界。 | A-08 / [07_FLOW_CONTRACTS](reference/v1-design/07_FLOW_CONTRACTS.md)；`race.go` |
 | CAP-053 · Acceptance/Selection分离 | **部分实现**：优先未退化成功；无可接受时可返退化200。 | 明确 Guard 三态与全拒绝策略。 | A-08 / [07_FLOW_CONTRACTS](reference/v1-design/07_FLOW_CONTRACTS.md)；`race.go` |
 | CAP-054 · hedged/judge-after-race | **目标待实现**：当前无这两种完整新flow。 | 延迟启动、可选Judge，均计上界和成本。 | A-08 / [07_FLOW_CONTRACTS](reference/v1-design/07_FLOW_CONTRACTS.md)；`race.go` |
-| CAP-055 · 工具/JSON/Stream Guard | **目标待实现**：有局部输出检测，不是通用完整Guard。 | 工具无文本、JSON schema与首事件检查。 | A-08 / [07_FLOW_CONTRACTS](reference/v1-design/07_FLOW_CONTRACTS.md)；`race.go` |
+| CAP-055 · 工具/JSON/Stream Guard | **部分实现**：已检查Chat包络与基本function tool_calls；仍非完整JSON Schema/工具/流式Guard。 | 工具无文本、JSON schema与首事件检查。 | A-08 / [07_FLOW_CONTRACTS](reference/v1-design/07_FLOW_CONTRACTS.md)；`race.go` |
 
 ## 计划与预算
 

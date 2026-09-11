@@ -51,26 +51,36 @@ v5 不具备后来的 required keyword 硬过滤，所以对 v5 比较只对照�
 
 这些断言证明已写的条件，不是穷尽所有输入。级联去重是本次有意修正的执行差异，不在上述评分探针范围内，单独用回归与提交说明记录。
 
+2026-09-08 的 `algorithm_correctness_test.go` 另覆盖七类反例：请求 objective 覆盖（header/body与静态计划）、自动升级的流式/原生状态可行性、模型 context/output 筛选、取消与本地拒绝的健康归因、Judge 无效置信度、Race 格式错误200、固定尺度在加入被支配候选前后的稳定性。`go test -run '^TestCorrectness' -count=1 ./...` 是对应的局部回归入口。固定尺度是显式新版本；旧差分只能证明默认 v3 未被顺手改动，不能证明新公式质量更好。
+
+2026-09-11 的 `review_regression_test.go` 覆盖禁用备选账号后的 Direct/Auto 执行与显式覆盖拒绝、Auto 模式与多模型策略组合、MoV 中间调用的计数/健康样本、慢速 JSON 上传及 keep-alive、MoA Responses 输入错误分类。入口为 `go test -run '^TestReviewFix' -count=1 ./...`。这是当前激活/失败处理和观测遗漏的修补，不新增算法版本、不改变评分公式或调用预算，也不补造尚未实现的完整设计目标。
+
 ## 4. 文档本身也要可检查
 
-`scripts/check-docs.sh` 递归检查新手册链接与 examples JSON；`scripts/check-design-docs.py` 检查原稿副本字节摘要、能力清单状态/任务引用、关键代码路径、十类 MoV/四类 Race 示例齐全。历史原稿保持原样，旧相对路径可能引用原资料包外层，因此不把其历史链接当成当前公开链接检查。
+`scripts/check-docs.sh` 递归检查新手册链接与 examples JSON；`scripts/check-design-docs.py` 检查原稿副本字节摘要、能力清单状态/任务引用、关键代码路径、十类 MoV/四类 Race 示例齐全。能力清单的 `rows` 必须为非空数组，JSON 与第 9 章对照表的 ID 集合、状态必须一致，两侧 ID 不得重复。`scripts/check-docs.sh` 同时执行 `scripts/test_check_design_docs.py`，防止空清单、漏项或状态漂移被误判为通过。历史原稿保持原样，旧相对路径可能引用原资料包外层，因此不把其历史链接当成当前公开链接检查。
 
 这只能检查结构一致性，不能自动证明公式描述正确。公式仍需要与代码/差分结果逐项对应；阶段设计还需要人工理解和实现测试。
 
 ## 5. 本地完整复测
 
+以下命令在当前 checkout 的项目根执行，不需要交付包的 `local/`。先记录 `git rev-parse HEAD` 和 `git status --short`；工作区有改动时，提交 SHA 不能单独代表本次被测源码。
+
 ```bash
 unset UPDATE_GOLDEN
+gofmt -l ./*.go
 scripts/check-docs.sh
 go vet ./...
 go test -count=1 ./...
 go test -race -count=3 -shuffle=on ./...
 make build
+./dist/xrouter -version
 scripts/smoke-local.sh
 python3 scripts/smoke-design.py
 ```
 
 除了 Go 测试内的 httptest，上述 `smoke-design.py` 会实际启动编译后二进制与独立 Python mock，检查文档中的 18 个 HTTP 样例（16 Chat、1 Responses、1 Admin plan）。这仍是本地模拟，不是正式上游验收。
+
+报告逐项列出本次实际执行结果；未重跑的检查单列历史记录，不写成“本次全部通过”。本地验证、当前 HEAD 的远端 CI、Release/产物、部署与真实 provider/UAT 分开汇报。A-00～A-09 的完成情况按第 8 章验收条件判断，不以测试全绿或能力行数换算完成率。
 
 完整交付包额外提供 `local/design-20260905/tools/accept-local.sh`，加入三组差分、原稿摘要、Admin/重启演练与本机记录。Golden 默认只比较；缺失预期应失败，不能把修改预期文件作为消除测试失败的默认办法。
 

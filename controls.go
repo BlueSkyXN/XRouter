@@ -43,6 +43,9 @@ func (s *Server) controlsFromRequest(r *http.Request, body map[string]any) (XRou
 	if v, ok := x["judge_enabled"]; ok {
 		b := boolFromAny(v)
 		c.JudgeEnabled = &b
+	} else if v := strings.TrimSpace(r.Header.Get("x-xrouter-judge-enabled")); v != "" {
+		b := boolFromAny(v)
+		c.JudgeEnabled = &b
 	}
 	c.ShadowTargets, err = boundedControlList("shadow_targets", firstNonEmptyList(listFromAny(x["shadow_targets"]), splitCSV(r.Header.Get("x-xrouter-shadow-targets"))), s.cfg.RequestOverrides.MaxShadowTargets)
 	if err != nil {
@@ -88,6 +91,8 @@ func applyControlsToRoute(route RouteConfig, c XRouterControls) RouteConfig {
 	}
 	if c.Objective != "" {
 		route.Objective = c.Objective
+		// 请求 objective 显式选择预设；不能被加载期已展开的旧权重覆盖。
+		route.Weights = defaultSmartWeights(c.Objective, SmartWeights{})
 	}
 	if c.MultiModel != "" {
 		route.MultiModel = c.MultiModel

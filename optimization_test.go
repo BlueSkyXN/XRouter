@@ -136,7 +136,7 @@ func TestOptimizationScoreArithmetic(t *testing.T) {
 		contribution := map[string]float64{"complexity": 0.12 * features.Complexity * q}
 		want += contribution["complexity"]
 		got := scoreTargetV3WithFeatures(target, route, route.Objective, features.Complexity, 12, 2000, cache, judge, sticky, features)
-		explained := sharedScoreBreakdown(target, w, features.Complexity, 12, 2000, cache, judge, sticky, features)
+		explained := sharedScoreBreakdown(target, w, features.Complexity, 12, 2000, cache, judge, sticky, features, nil)
 		// Ranking and explanation must stay bit-identical to each other. Against the
 		// inline oracle, allow at most 1 ULP: the compiler may fuse multiply-add
 		// chains differently in this test body than in targetScore, which can shift

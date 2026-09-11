@@ -48,7 +48,12 @@ func (s *Server) handleMoAResponses(w http.ResponseWriter, r *http.Request, body
 		writeError(w, http.StatusBadRequest, "unsupported_state", "MoA Responses shim cannot handle previous_response_id or conversation")
 		return
 	}
-	chatRes, err := callMoAAsResponse(r.Context(), s, r, body, decision)
+	chatBody, err := responsesToChatBody(body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "responses_shim_error", err.Error())
+		return
+	}
+	chatRes, err := s.executeMoAChat(r.Context(), r, chatBody, decision)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "moa_error", err.Error())
 		return
@@ -121,7 +126,7 @@ func (s *Server) collectReferences(ctx context.Context, r *http.Request, body ma
 			defer func() { <-sem }()
 			refBody := buildReferenceBody(body, route, i)
 			res := s.callTargetWithLease(ctx, targetName, APIChat, refBody, r, WorkClassEssential)
-			s.metrics.Record(routeName+"/reference", targetName, res.Status, res.Duration)
+			s.metrics.RecordResult(ctx, routeName+"/reference", targetName, res)
 			ref := referenceOutput{Target: targetName}
 			if target, ok := s.targetByName(targetName); ok {
 				ref.Model = target.Model

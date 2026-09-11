@@ -74,6 +74,8 @@ Recommended production config posture:
 | `prefix_cache.hash_salt` | Use a high-entropy deployment-specific value when stable prefix hash keys are required. |
 | Rate limiting | Enforce per-IP or per-key limits in the fronting proxy, load balancer, or platform gateway. |
 
+When per-request provider-key overrides are explicitly enabled, both header and body keys also cover matching-provider Judge and listener calls, not just the final answer. Unmatched providers still use their configured credentials. Keep this billing scope in mind when enabling auxiliary calls; keys are not included in model prompts. A per-request `x-xrouter-judge-enabled: false` disables the routing Judge unless an explicit body `xrouter.judge_enabled` value takes precedence.
+
 ## Docker
 
 Build locally:
@@ -221,5 +223,13 @@ Revision files and the current/previous pointer are private files created with t
 ### Operating boundaries
 
 The event recorder is an in-memory bounded ring (4096 records by default); it is not a durable event database. Metrics expose admission, scheduler and dropped-event counters. Attempt events include request/revision/account/work-class information but do not implement a complete persistent per-plan-node trace. The counters and account limits are local to one process.
+
+After the 2026-09-08 correctness patch, execution counters and health samples are distinct: local capacity/budget rejection, canceled work and non-retryable client 4xx do not demote upstream health. An error counter alone is therefore not proof that a target is unhealthy. Existing normalization stays `candidate_max_v3`; opt-in `fixed_scale_v1` and its rollback procedure are documented in [Configuration](CONFIGURATION.md#score-normalization-and-compatibility). No existing runtime configuration is migrated automatically. Context screening uses a conservative payload-byte estimate rather than exact provider tokenization; investigate its static exclusion reason before treating an upstream as unavailable.
+
+The 2026-09-11 boundary fixes also record MoV draft, critic, verification-primary, verifier and selection-Judge calls in request/latency counters and Target health observations. Scheduler call budgets and account health accounting are unchanged; these calls must not be charged twice. Disabling an optional account no longer invalidates a Direct/Auto route with usable remaining choices. Incomplete public request-body uploads now terminate at the request deadline with HTTP 408 before admission. No configuration/schema migration or scoring-formula change is required.
+
+Runtime replacement isolates target scoring observations as well as account health. Replacing an endpoint, resolved credential or target calling identity must not leave the new upstream demoted by the old one. In-flight old requests keep their old observation view; their completions still contribute to cumulative metrics but cannot contaminate a replacement identity. Same-identity refreshes retain observations. For regression validation, `go test -run '^TestRuntimeBoundary' -count=1 ./...` covers refusal-history round trips, health identity changes, late completions, rollback and failed apply without real provider calls.
+
+Dynamic passthrough has the same health boundary: policy and account-priority/weight changes are evaluated against the account actually selected for the model ID. The focused regression also covers passthrough provider/account switches and late first results from streaming and non-streaming calls; no real upstream credentials are required.
 
 Use a maintained Go toolchain for deployments. CI and release jobs select `stable`; the Docker build defaults to Go 1.27 and Alpine 3.24 as of this update. Changing the `GO_VERSION` build argument is supported. A successful cross-build is not proof that the binary has been run on that operating system; run the smoke/restart checks on the destination platform. Do not deploy old locally cached binaries merely because their filenames match a current release archive.

@@ -6,6 +6,8 @@
 
 本次完成：澄清当前算法、保留原目标、统一静态/在线特征与评分、补足 Admin 解释、修复 Responses Judge 输入、级联重复 primary、提供可运行模拟样例和旧版差分工具。**不是完成了下表所有任务。**
 
+2026-09-08 后续正确性修复补充：Auto 协议可行性、模型限额的保守筛选、objective 覆盖、取消/本地拒绝的健康归因、Judge 零置信度弃权与 Race 响应格式检查；另提供显式 `fixed_scale_v1`，默认旧评分仍保留。这些局部修复由 `algorithm_correctness_test.go` 验证，**不把 A-01～A-09 标为完成**，也没有实施现有配置的评分迁移。
+
 下一阶段按依赖实施，不先重写全部目录、引入新数据库或新运行后台。保留旧算法路径可对照，但只保留一个正在执行的配置解释体系，不再让 CLI/Panel/在线各算各的。
 
 ```text
@@ -34,7 +36,7 @@ A-07 的预算接口需要先确定，完整 flow 再接入；可以先实现基
 
 输入：六类资源、任务 quality priors、Profile、route scope。修改 `config.go`、`types.go`、`planner.go`、`server.go`，必要时按功能拆出内部文件，不引入空适配层。
 
-产出：不可变 Model/Target/Pool 编译关系、能力 bitset、context/native Responses/output feasibility、task quality vector、算法版本字段和旧配置迁移。一个 Model 的十个账号不能在逻辑选模阶段相当于十票。context 字段要真正影响候选筛选，而不仅返回到 Explain。
+产出：不可变 Model/Target/Pool 编译关系、能力 bitset、完整 context/native Responses/output feasibility、task quality vector、算法版本字段和旧配置迁移。一个 Model 的十个账号不能在逻辑选模阶段相当于十票。已有 Auto/静态保守 context/output 筛选仍需补齐 provider/多模态/有状态历史及全部计划节点，不能只返回到 Explain 或把局部检查当成完整证明。
 
 完成测试：同模型多部署不改变逻辑模型先验；context不足必排除；显式 false 能力不被默认覆盖；同名/前缀冲突按版本定义；空/未知 Pool 有明确错误；编译性能与 10/100/1000 候选数据可复现。当前字段已有但尚未接通的能力不计作完成。
 

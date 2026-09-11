@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -26,6 +27,15 @@ func writeError(w http.ResponseWriter, status int, code, msg string) {
 }
 
 func readJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64) (map[string]any, error) {
+	if deadline, ok := r.Context().Deadline(); ok {
+		controller := http.NewResponseController(w)
+		if err := controller.SetReadDeadline(deadline); err == nil {
+			// Close 必须先于清除 deadline，防止关闭时排空慢速请求体再次阻塞。
+			defer controller.SetReadDeadline(time.Time{})
+		} else if !errors.Is(err, http.ErrNotSupported) {
+			return nil, err
+		}
+	}
 	defer r.Body.Close()
 	if maxBytes > 0 {
 		r.Body = http.MaxBytesReader(w, r.Body, maxBytes)

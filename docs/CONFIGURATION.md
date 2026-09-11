@@ -55,7 +55,7 @@ Route           客户端可见 model ID 的策略入口
 |---|---|
 | `listen` | Go `net/http` listen address. |
 | `state_dir` | Optional local directory for current/previous runtime revisions. Empty means file-managed startup with no durable apply/rollback history. |
-| `request_timeout_ms` | Whole public request deadline, including routing, upstream calls and streaming bodies. Also bounds upstream response-header waiting. A client cancellation ends the request earlier. |
+| `request_timeout_ms` | Whole public request deadline, including request-body reading, routing, upstream calls and streaming bodies. Also bounds upstream response-header waiting. An incomplete request-body upload times out with HTTP 408 before admission or upstream work. A client cancellation ends the request earlier. |
 | `read_header_timeout_ms` | HTTP server read-header timeout. |
 | `max_request_body_bytes` | Maximum JSON request body size for API handlers. |
 | `max_upstream_body_bytes` | Maximum non-streaming upstream response body size. Exceeding this fails the attempt instead of buffering unbounded data. |
@@ -176,6 +176,8 @@ An account binds a provider to a specific endpoint with credentials and capacity
 | `enabled` | Account enabled status (default true). |
 | `failure_domain` | Reserved grouping metadata. It does not currently enforce cross-domain placement or failover. |
 
+Disabling an account removes its targets from executable choices. Configured Direct/Auto targets, candidates and fallbacks backed by that account are skipped without invalidating other usable choices; a disabled Direct primary can use its remaining configured fallback. An all-disabled route still fails, and explicitly requesting a disabled target (including a request override) remains an error. Missing target references are not silently ignored. Required-role validation for MoA/MoV is unchanged.
+
 ## Models
 
 A model defines logical capabilities and quality profiles, independent of any account.
@@ -204,8 +206,8 @@ A model defines logical capabilities and quality profiles, independent of any ac
 | Field | Meaning |
 |---|---|
 | `family` | Model family for grouping. |
-| `context_window` | Maximum context tokens. |
-| `max_output_tokens` | Maximum output tokens. |
+| `context_window` | Nonnegative context limit. Auto/static eligibility compares the conservative input estimate plus an explicit output cap against a positive value; zero means unspecified. |
+| `max_output_tokens` | Nonnegative output limit. Auto/static eligibility excludes targets below the request's explicit generation cap; zero means unspecified. |
 | `capabilities` | Supported features: `chat`, `responses`, `tools`, `vision`, `json`, `reasoning`. |
 | `quality` | Quality prior (0.0-1.0). |
 | `reliability` | Reliability prior (0.0-1.0). |
@@ -371,11 +373,33 @@ Selects exactly one target using filters and scoring.
 
 Capability filters for tools, JSON output, and vision are hard filters. If every configured candidate is incompatible with the request, XRouter returns a route error instead of falling back to an incompatible target.
 
+Auto uses the serialized UTF-8 byte count of request input fields (`messages`, `instructions`, `input`, `tools`, `tool_choice`, `response_format`, `text`) as a conservative input-token estimate. It is not an exact tokenizer and can exclude requests that would fit a provider's actual token count. Image/file/audio tokenization and stored Responses history remain provider-specific and are not fully bounded by this estimate. The estimate and its basis are exposed in static features. Chat reads `max_completion_tokens` before `max_tokens`; Responses reads `max_output_tokens`. Unknown limits do not become zero capacity, and eligibility never rewrites the client's generation parameters. These checks also apply to Auto fallback candidates; Direct remains a fixed mapping.
+
+### Score normalization and compatibility
+
+An omitted `score_normalization` retains `candidate_max_v3`, including its candidate-relative cost/latency denominators. For stable scales independent of unrelated candidates, explicitly configure:
+
+```json
+"score_normalization": {
+  "version": "fixed_scale_v1",
+  "cost_scale": 20,
+  "latency_scale_ms": 2600
+}
+```
+
+Both scales must be finite and positive. These are illustrative scales, not calibrated model-quality settings. `cost_scale` has the same units as `pricing.cost_in + pricing.cost_out` (the existing per-1K-token price-rate index); it is **not a request spending limit**. The new fits are `exp(-(cost_in + cost_out)/cost_scale)` and `exp(-latency_ms/latency_scale_ms)`. Health's latency penalty also uses the fixed latency scale. Other weights, keyword/cache/Judge signals and tie order are unchanged. Static plans identify the explicit scoring version. Unknown versions and fixed scales attached to `candidate_max_v3` are rejected.
+
+To migrate, set the explicit version and scales on selected routes, compare static plans and task-level measurements, then apply the intended configuration through the existing runtime workflow. Existing routes are not automatically migrated; removing the profile or selecting `candidate_max_v3` restores legacy normalization. Loading this profile into an older binary is unsupported; remove the new field before a binary downgrade. Request-level `objective` selects that objective's entire preset weight vector, including when config loading has materialized default/custom weights. Without an objective override, configured weights remain unchanged. `request_overrides.enabled=false` still disables the override.
+
 Keyword rules are score adjustments by default. When a matching rule sets `require: true`, it becomes a hard target/tag gate: only candidates listed in `targets` or carrying one of the rule `tags` remain eligible. Startup validation rejects `require: true` rules that do not declare `targets` or `tags`.
 
 The smart router also folds recent in-memory target health into scoring. Repeated retryable failures temporarily demote a target behind other compatible candidates, while keeping it available as a later fallback.
 
+Local scheduling/validation rejections, client or Race cancellations, and ordinary non-retryable client 4xx errors are not upstream reliability samples. Execution counters can still record those outcomes. Real attempted upstream timeouts, network errors, 429/5xx and successes continue to update health.
+
 When `judge.candidates` is non-empty, the judge-router prompt and score map are limited to the intersection of the route candidates and that list. Other candidates remain eligible through normal weighted scoring, but they do not receive judge-score boosts.
+
+An explicit zero, null, negative or out-of-range Judge confidence means abstention and discards its score map. Missing confidence retains the legacy `0.75` target-score default. Malformed JSON is not searched for candidate-name substrings; a bare exact target name remains supported for compatibility. This is not a calibrated confidence or a new low-confidence threshold policy.
 
 ### Prefix route
 
@@ -477,6 +501,10 @@ x-xrouter-judge-enabled: true
 x-xrouter-session-id: tenant-a/thread-123
 ```
 
+`xrouter.judge_enabled` and `x-xrouter-judge-enabled` both support explicit `true`/`false`. An explicitly supplied body value takes precedence over the header, including `false`; when neither is supplied, the route's setting remains unchanged. Both are ignored when `request_overrides.enabled=false`.
+
+`mode: auto` selects the entry routing mode; it does not undo an allowed upgrade to MoA/MoV. Combining it with `multi_model: always` uses the configured multi-model path, including a linked `moa_route`. `multi_model: never`, the request-override gate, and the streaming/native-state compatibility rules retain their existing behavior.
+
 `request_overrides.max_routing_targets` bounds request-provided `targets`, `candidates`, and `references` lists before routing or multi-model orchestration starts. The default is `32`. Oversized lists are rejected instead of being truncated silently. `max_shadow_targets` and `max_listener_targets` similarly bound request-provided side-channel work.
 
 Request-provided target references are resolved before dry-run output or upstream calls. Unknown or disallowed `target`, `targets`, `candidates`, `references`, `aggregator`, listener, judge, race, and fallback targets fail route resolution instead of producing a dry-run decision that would later fail at execution time. `mode: "passthrough"` is still governed by `routing.unknown_model_policy`; with the default `reject` policy it cannot forward an unknown model ID.
@@ -498,6 +526,8 @@ Equivalent headers:
 x-xrouter-provider-key-openai: sk-...
 x-xrouter-provider-key-openrouter: sk-or-...
 ```
+
+Header and body overrides apply consistently to the answer, routing Judge, MoV selection Judge and serial listeners. Derived requests inherit only the parsed internal provider-key map, not the original routing controls. Provider-scoped keys apply only to matching providers; header precedence and both `request_overrides.enabled` and `allow_provider_key_override` checks remain in force. Internal credentials are removed from upstream JSON and never inserted into Judge/listener prompts.
 
 `config.example.json` keeps `request_overrides.allow_provider_key_override=false`. Only enable provider key override when the caller trust boundary is clear. In hosted shared deployments, prefer server-side provider credentials plus XRouter API keys.
 
@@ -565,6 +595,10 @@ The current process-wide defaults are 100 admitted public requests, 50 queued re
 `accounts.<id>.max_inflight` and `targets.<id>.max_inflight` are enforced across strategies. `rpm` and `tpm` use a per-account fixed 60-second window beginning with the first admitted attempt; they are not rolling windows and are not shared across gateway replicas. Zero leaves that particular limit unset. TPM reserves the prepared JSON payload's byte count plus an output-token bound and reconciles returned non-streaming `usage.total_tokens` when available. This is conservative local accounting, not provider billing or exact multimodal tokenization. Supply a reasonable explicit output bound for TPM-enabled accounts. Streaming does not parse SSE usage and retains its reservation.
 
 Five consecutive retryable failures open an account breaker for the cooldown period (60 seconds by default). After cooldown it becomes available again; this version does not implement a single-probe half-open stage. Health persists across reloads for unchanged endpoint/credential identity. A replaced endpoint starts fresh. `failure_domain` remains metadata, and executable Pool routing is rejected. Define explicit Targets/fallbacks for alternate accounts.
+
+Auto's target-level EWMA/cooldown is also bound to the request's runtime view. Endpoint, resolved credential, header/protocol support, account, logical/upstream model, target protocol or `extra_body` changes start fresh target observations; unchanged targets retain observations within the bounded store, including late completions from older requests. Changes only to routing weights, price or quality priors do not reset observed health. Superseded requests cannot write into the replacement target's observations. Cumulative request/latency metrics and scheduler counters remain shared. Failed apply does not switch observations; rollback to a different calling identity starts fresh instead of resurrecting an earlier view's cooldown. This changes observation lifetime, not the `candidate_max_v3` or `fixed_scale_v1` formulas or configuration schema.
+
+This identity check uses the same target resolver as execution, including dynamic passthrough targets that are absent from `targets`. Changing the passthrough provider policy or account priority/weight so that a different account is selected starts fresh observations for that target. Changes to an unrelated endpoint or priority values that keep the same selected account do not discard its observations. Streaming and non-streaming attempts establish a bounded observation slot before calling upstream, so their first late results can be retained across same-identity reloads.
 
 
 ## Algorithm explanation fields and teaching config

@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -14,6 +16,8 @@ type statusRecorder struct {
 	status      int
 	wroteHeader bool
 }
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
 func (r *statusRecorder) WriteHeader(code int) {
 	if r.wroteHeader {
@@ -61,6 +65,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, kind AP
 
 	body, err := readJSONBody(rec, r, s.cfg.Server.MaxRequestBodyBytes)
 	if err != nil {
+		var timeout net.Error
+		if errors.As(err, &timeout) && timeout.Timeout() {
+			writeError(rec, http.StatusRequestTimeout, "request_timeout", "request body read deadline exceeded")
+			return
+		}
 		writeError(rec, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
@@ -276,16 +285,20 @@ func (s *Server) materializeRouteDecision(model, routeName string, configured Ro
 	switch route.Type {
 	case "direct":
 		if route.Target == "" {
-			if len(route.Candidates) > 0 {
-				route.Target = route.Candidates[0]
+			candidates := s.withoutDisabledTargets(route.Candidates)
+			if len(candidates) == 0 {
+				candidates = s.withoutDisabledTargets(route.Fallbacks)
+			}
+			if len(candidates) > 0 {
+				route.Target = candidates[0]
 				decision.Route = route
 			} else {
 				return decision, fmt.Errorf("direct route %q missing target", routeName)
 			}
 		}
-		decision.TargetNames = append([]string{route.Target}, route.Fallbacks...)
+		decision.TargetNames = s.withoutDisabledTargets(append([]string{route.Target}, route.Fallbacks...))
 	case "auto":
-		if s.shouldUseMoA(route, controls, complexity) {
+		if s.shouldUseMoA(route, controls, complexity) && (route.MultiModel != "auto" || multiModelRequestCompatible(body, kind)) {
 			moaRoute, rn, err := s.moaRouteForAuto(routeName, route, controls)
 			if err != nil {
 				return decision, err
@@ -338,6 +351,11 @@ func (s *Server) validateControlsRuntimeTargetRefs(controls XRouterControls) err
 		names   []string
 		context string
 	}{
+		{[]string{controls.Target}, "request override target"},
+		{controls.Targets, "request override targets"},
+		{controls.Candidates, "request override candidates"},
+		{controls.References, "request override references"},
+		{[]string{controls.Aggregator}, "request override aggregator"},
 		{controls.ShadowTargets, "request override shadow_targets"},
 		{controls.ListenerTargets, "request override listener_targets"},
 	}
@@ -350,15 +368,26 @@ func (s *Server) validateControlsRuntimeTargetRefs(controls XRouterControls) err
 }
 
 func (s *Server) validateRouteRuntimeTargetRefs(routeName string, route RouteConfig) error {
-	if err := s.validateRuntimeTargetRefs([]string{route.Target}, fmt.Sprintf("route %q target", routeName)); err != nil {
+	validateChoices := s.validateRuntimeTargetRefs
+	if route.Type == "direct" || route.Type == "auto" {
+		// 禁用是可用性状态，不是坏引用；其他 flow 的必需角色校验保持不变。
+		validateChoices = func(names []string, context string) error {
+			return s.validateRuntimeTargetRefs(s.withoutDisabledTargets(names), context)
+		}
+	}
+	if err := validateChoices([]string{route.Target}, fmt.Sprintf("route %q target", routeName)); err != nil {
+		return err
+	}
+	if err := validateChoices(route.Candidates, fmt.Sprintf("route %q candidates", routeName)); err != nil {
+		return err
+	}
+	if err := validateChoices(route.Fallbacks, fmt.Sprintf("route %q fallbacks", routeName)); err != nil {
 		return err
 	}
 	checks := []struct {
 		names   []string
 		context string
 	}{
-		{route.Candidates, fmt.Sprintf("route %q candidates", routeName)},
-		{route.Fallbacks, fmt.Sprintf("route %q fallbacks", routeName)},
 		{route.References, fmt.Sprintf("route %q references", routeName)},
 		{[]string{route.Aggregator}, fmt.Sprintf("route %q aggregator", routeName)},
 		{route.ShadowTargets, fmt.Sprintf("route %q shadow_targets", routeName)},
@@ -383,6 +412,19 @@ func (s *Server) validateRouteRuntimeTargetRefs(routeName string, route RouteCon
 		}
 	}
 	return nil
+}
+
+func (s *Server) withoutDisabledTargets(names []string) []string {
+	out := make([]string, 0, len(names))
+	for _, name := range uniqueStrings(names) {
+		if target, configured := s.cfg.Targets[name]; configured {
+			if account, ok := s.cfg.Accounts[target.Account]; ok && !boolPtrValue(account.Enabled, true) {
+				continue
+			}
+		}
+		out = append(out, name)
+	}
+	return out
 }
 
 func (s *Server) validateRuntimeTargetRefs(names []string, context string) error {
@@ -424,7 +466,24 @@ func (s *Server) shouldUseMoA(route RouteConfig, controls XRouterControls, compl
 	}
 }
 
+// 可选升级不能破坏原单模型请求的兼容性；显式多模型仍返回协议错误。
+func multiModelRequestCompatible(body map[string]any, kind APIKind) bool {
+	if getBool(body, "stream") {
+		return false
+	}
+	if kind == APIResponses {
+		if responsesRequiresNativeState(body) {
+			return false
+		}
+		_, err := responsesToChatBody(body)
+		return err == nil
+	}
+	return true
+}
+
 func (s *Server) moaRouteForAuto(autoRouteName string, route RouteConfig, controls XRouterControls) (RouteConfig, string, error) {
+	// 入口 mode 已由 Auto 消费，不能再把升级后的 MoA/MoV 改回 Auto。
+	controls.Mode = ""
 	if route.MoARoute != "" {
 		moa, ok := s.cfg.Routes[route.MoARoute]
 		if !ok {
@@ -446,6 +505,7 @@ func (s *Server) moaRouteForAuto(autoRouteName string, route RouteConfig, contro
 	}
 	moa := route
 	moa.Type = "moa"
+	moa.Kind = "moa"
 	moa = applyControlsToRoute(moa, controls)
 	if moa.Aggregator == "" || len(moa.References) == 0 {
 		return RouteConfig{Type: "auto"}, autoRouteName, nil
@@ -485,7 +545,7 @@ func (s *Server) handleStreamWithFallback(w http.ResponseWriter, r *http.Request
 	var last UpstreamResult
 	for _, targetName := range decision.TargetNames {
 		res := s.streamTarget(r.Context(), w, targetName, kind, body, r)
-		s.metrics.Record(decision.RouteName, targetName, res.Status, res.Duration)
+		s.metrics.RecordResult(r.Context(), decision.RouteName, targetName, res)
 		last = res
 		if res.Wrote {
 			if res.Err == nil && res.Status >= 200 && res.Status < 300 && sid != "" && decision.Route.Type == "auto" {

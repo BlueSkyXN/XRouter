@@ -42,18 +42,22 @@ type ReasoningParams struct {
 
 // RequestFeatures 从请求中提取的特征
 type RequestFeatures struct {
-	Text           string // 合并后的文本内容
-	TextLength     int
-	HasCode        bool     // 包含代码块
-	HasImages      bool     // 包含图像
-	NeedsTools     bool     // 需要工具调用
-	NeedsVision    bool     // 需要视觉能力
-	NeedsJSON      bool     // 需要 JSON 输出
-	NeedsReasoning bool     // 需要推理能力
-	Complexity     float64  // 0.0-1.0 复杂度评估
-	TaskLabels     []string // 任务标签：code/analysis/creative/general 等
-	RiskLabels     []string // 风险标签
-	Keywords       []string // 提取的关键词
+	Text                    string // 合并后的文本内容
+	TextLength              int
+	HasCode                 bool     // 包含代码块
+	HasImages               bool     // 包含图像
+	NeedsTools              bool     // 需要工具调用
+	NeedsVision             bool     // 需要视觉能力
+	NeedsJSON               bool     // 需要 JSON 输出
+	NeedsReasoning          bool     // 需要推理能力
+	Complexity              float64  // 0.0-1.0 复杂度评估
+	TaskLabels              []string // 任务标签：code/analysis/creative/general 等
+	RiskLabels              []string // 风险标签
+	Keywords                []string // 提取的关键词
+	EstimatedInputTokens    int
+	MaxOutputTokens         int
+	TokenEstimateBasis      string
+	RequiresNativeResponses bool
 }
 
 // HardEligibilityResult 硬资格检查结果
@@ -93,21 +97,22 @@ type DeploymentRoutingResult struct {
 
 // TypedPlan 类型化执行计划
 type TypedPlan struct {
-	Route         *RouteConfig `json:"-"`
-	PlanID        string
-	RouteID       string
-	FlowID        string
-	PlanType      string // direct/smart/moa/mov/race
-	Nodes         []PlanNode
-	MaxCalls      int     // Core plan size only; excludes probes, side work and protocol retries.
-	MaxParallel   int     // 静态上界：最大并行数
-	EstCost       float64 // Legacy sum of target price rates, not estimated request currency.
-	EstLatency    int64   // Maximum target latency prior, not the plan critical path.
-	Variant       string  // full/reduced/single_strong/single_fast
-	Degraded      bool
-	DegradeReason string
-	BoundScope    string // core_strategy_only: excludes router judge, listeners, shadows and native/shim attempts
-	EstimateBasis string // legacy relative indices, not a request cost or deadline prediction
+	Route          *RouteConfig `json:"-"`
+	PlanID         string
+	RouteID        string
+	FlowID         string
+	PlanType       string // direct/smart/moa/mov/race
+	Nodes          []PlanNode
+	MaxCalls       int     // Core plan size only; excludes probes, side work and protocol retries.
+	MaxParallel    int     // 静态上界：最大并行数
+	EstCost        float64 // Legacy sum of target price rates, not estimated request currency.
+	EstLatency     int64   // Maximum target latency prior, not the plan critical path.
+	Variant        string  // full/reduced/single_strong/single_fast
+	Degraded       bool
+	DegradeReason  string
+	BoundScope     string // core_strategy_only: excludes router judge, listeners, shadows and native/shim attempts
+	EstimateBasis  string // legacy relative indices, not a request cost or deadline prediction
+	ScoringVersion string `json:",omitempty"`
 }
 
 // PlanNode 计划节点
@@ -160,15 +165,8 @@ func (p *PurePlanner) BuildCanonicalRequest(requestID, modelID string, body map[
 	}
 
 	// Preserve the protocol's explicit generation cap; this is not a bill estimate.
-	tokenKeys := []string{"max_completion_tokens", "max_tokens"}
-	if kind == APIResponses {
-		tokenKeys = []string{"max_output_tokens"}
-	}
-	for _, key := range tokenKeys {
-		if n := anyToInt(body[key]); n > 0 {
-			cr.MaxTokens = &n
-			break
-		}
+	if n := requestOutputTokenCap(body, kind); n > 0 {
+		cr.MaxTokens = &n
 	}
 	if rf, ok := body["response_format"].(map[string]any); ok {
 		cr.ResponseFormat = stringFromAny(rf["type"])
@@ -287,14 +285,27 @@ func (p *PurePlanner) ExtractFeatures(cr *CanonicalRequest) *RequestFeatures {
 		if cr.ResponseFormat != "" {
 			body["response_format"] = map[string]any{"type": cr.ResponseFormat}
 		}
+		body["stream"] = cr.Stream
+		if cr.MaxTokens != nil {
+			key := "max_completion_tokens"
+			if cr.APIKind == APIResponses {
+				key = "max_output_tokens"
+			}
+			body[key] = *cr.MaxTokens
+		}
 	}
 	live := analyzeRequest(body, cr.APIKind)
+	live.EstimatedInputTokens = estimateRequestInputTokens(body)
 	features := &RequestFeatures{
 		Text: live.Text, TextLength: utf8.RuneCountInString(live.Text),
 		NeedsTools: live.NeedsTools, NeedsJSON: live.NeedsJSON,
 		HasImages: live.NeedsVision, NeedsVision: live.NeedsVision,
-		Complexity:     live.Complexity,
-		NeedsReasoning: cr.Reasoning != nil && cr.Reasoning.Effort != "",
+		Complexity:              live.Complexity,
+		NeedsReasoning:          cr.Reasoning != nil && cr.Reasoning.Effort != "",
+		EstimatedInputTokens:    live.EstimatedInputTokens,
+		MaxOutputTokens:         live.MaxOutputTokens,
+		TokenEstimateBasis:      "request_json_utf8_bytes; not provider tokenization, image tokens or stored Responses history",
+		RequiresNativeResponses: live.RequiresNativeResponses,
 	}
 	features.HasCode = strings.Contains(features.Text, "```") || strings.Contains(features.Text, "func ") || strings.Contains(features.Text, "def ") || strings.Contains(features.Text, "class ")
 	features.TaskLabels = extractTaskLabels(features.Text, features.HasCode)
@@ -382,35 +393,10 @@ func (p *PurePlanner) CheckHardEligibility(candidates []string, features *Reques
 			continue
 		}
 
-		if !targetAllowsKind(target, kind) && !(kind == APIResponses && targetAllowsKind(target, APIChat)) {
-			result.Filtered = append(result.Filtered, FilteredCandidate{Target: targetID, Reason: "protocol_or_capability_not_supported"})
-			continue
-		}
-
-		// 检查工具支持
-		if features.NeedsTools && !target.Capabilities.Tools {
-			result.Filtered = append(result.Filtered, FilteredCandidate{
-				Target: targetID,
-				Reason: "tools_required_but_not_supported",
-			})
-			continue
-		}
-
-		// 检查视觉支持
-		if features.NeedsVision && !target.Capabilities.Vision {
-			result.Filtered = append(result.Filtered, FilteredCandidate{
-				Target: targetID,
-				Reason: "vision_required_but_not_supported",
-			})
-			continue
-		}
-
-		// 检查 JSON 支持
-		if features.NeedsJSON && !target.Capabilities.JSON {
-			result.Filtered = append(result.Filtered, FilteredCandidate{
-				Target: targetID,
-				Reason: "json_required_but_not_supported",
-			})
+		live := requestFeatures{NeedsTools: features.NeedsTools, NeedsVision: features.NeedsVision, NeedsJSON: features.NeedsJSON,
+			EstimatedInputTokens: features.EstimatedInputTokens, MaxOutputTokens: features.MaxOutputTokens, RequiresNativeResponses: features.RequiresNativeResponses}
+		if reason := targetIneligibilityReason(target, live, kind); reason != "" {
+			result.Filtered = append(result.Filtered, FilteredCandidate{Target: targetID, Reason: reason})
 			continue
 		}
 
@@ -443,7 +429,7 @@ func (p *PurePlanner) ModelRouting(eligible []string, route RouteConfig, feature
 		}
 
 		// Static planning has no cache observation and never invokes a judge.
-		breakdown := sharedScoreBreakdown(target, weights, features.Complexity, maxCost, maxLatency, 0, 0, sticky == targetID, liveFeatures)
+		breakdown := sharedScoreBreakdown(target, weights, features.Complexity, maxCost, maxLatency, 0, 0, sticky == targetID, liveFeatures, route.ScoreNormalization)
 		breakdown.Keyword = scoreKeywordMatches(matches, target, targetID)
 		breakdown.Components["keyword"] = breakdown.Keyword
 		breakdown.Total += breakdown.Keyword
@@ -505,6 +491,9 @@ func (p *PurePlanner) CompileTypedPlan(route RouteConfig, modelResult *ModelRout
 		Variant:       "full",
 		BoundScope:    "core_strategy_only",
 		EstimateBasis: "est_cost=sum_target_price_rates; est_latency=max_target_latency_ms; neither_is_a_request_budget",
+	}
+	if route.ScoreNormalization != nil {
+		plan.ScoringVersion = route.ScoreNormalization.Version
 	}
 
 	switch route.Type {

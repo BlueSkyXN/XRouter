@@ -187,6 +187,7 @@
     "xrouter/auto": {
       "kind": "smart_router",
       "objective": "balanced",
+      "score_normalization": { "version": "candidate_max_v3" },
       "multi_model": "auto",
       "moa_route": "xrouter/mov/parallel-synth",
       "moa_complexity_threshold": 0.72,

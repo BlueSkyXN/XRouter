@@ -57,6 +57,8 @@ r = (x - b_0) \bmod s
 
 Race 不应只按“谁更长”选，因为最长输出不必然最好。XRouter v5 使用可配置综合分：
 
+2026-09-08 正确性修复后，排名前先检查 Chat completion 的 JSON 包络、非空 choices/message 和实际文本、refusal 或合法 function tool_calls。HTTP 200 的乱码、空对象和缺失输出不能获胜；无合法结果且选中的是格式错误的 2xx 时返回 502。合法但命中退化信号的结果仍按旧策略处理，不把这项修复称为完整质量验证。主动取消的尝试仍可出现在执行记录中，但不再作为上游健康失败样本。
+
 ```latex
 score_i =
   w_v V_i

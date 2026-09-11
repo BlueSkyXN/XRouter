@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,105 +9,95 @@ import (
 )
 
 func (s *Server) handleResponsesDirectLike(w http.ResponseWriter, r *http.Request, body map[string]any, decision RouteDecision) {
-	stream := getBool(body, "stream")
-	requiresNativeState := responsesRequiresNativeState(body)
-	var nativeTargets []string
-	var shimTargets []string
+	if getBool(body, "stream") {
+		streamDecision := decision
+		streamDecision.TargetNames = nil
+		for _, name := range decision.TargetNames {
+			t, ok := s.targetByName(name)
+			if !ok {
+				continue
+			}
+			if e, ok := s.endpointForTarget(t); ok && targetSupportsKind(t, e, APIResponses) {
+				streamDecision.TargetNames = append(streamDecision.TargetNames, name)
+			}
+		}
+		if len(streamDecision.TargetNames) == 0 {
+			writeError(w, http.StatusBadRequest, "unsupported_streaming", "Responses shim does not support stream=true; use a native responses target or set stream=false")
+			return
+		}
+		s.handleStreamWithFallback(w, r, body, streamDecision, APIResponses, sessionIDWithControls(r, body, decision.Controls))
+		return
+	}
+
+	chatBody, shimErr := responsesToChatBody(body)
+	var result UpstreamResult
+	attempted := false
+	// 保留已解析的主备顺序；协议只决定当前目标怎样调用，不重新排序。
 	for _, name := range decision.TargetNames {
 		t, ok := s.targetByName(name)
 		if !ok {
 			continue
 		}
 		e, ok := s.endpointForTarget(t)
-		if ok && targetSupportsKind(t, e, APIResponses) {
-			nativeTargets = append(nativeTargets, name)
-		} else if ok && targetSupportsKind(t, e, APIChat) {
-			shimTargets = append(shimTargets, name)
+		if !ok {
+			continue
 		}
-	}
-	if len(nativeTargets) > 0 {
-		nd := decision
-		nd.TargetNames = nativeTargets
-		if stream {
-			s.handleStreamWithFallback(w, r, body, nd, APIResponses, sessionIDWithControls(r, body, decision.Controls))
-			return
-		}
-		result := s.callWithFallback(r.Context(), body, nd, APIResponses, r)
-		if result.Err == nil && result.Status >= 200 && result.Status < 300 {
-			s.launchShadowCalls(r, body, decision, APIResponses, result.TargetName)
-			result = s.runSerialListeners(r.Context(), r, body, decision, APIResponses, result)
-			if sid := sessionIDWithControls(r, body, decision.Controls); sid != "" && decision.Route.Type == "auto" {
-				s.sticky.Set(sid, result.TargetName, time.Duration(decision.Route.StickyTTLSeconds)*time.Second)
+		kind, payload := APIResponses, body
+		if !targetSupportsKind(t, e, APIResponses) {
+			if shimErr != nil || !targetSupportsKind(t, e, APIChat) {
+				continue
 			}
-			s.writeUpstreamResult(w, nd, result)
-			return
+			kind, payload = APIChat, chatBody
 		}
-		if result.Status > 0 && !retryableStatus(result.Status) {
-			s.writeUpstreamResult(w, nd, result)
-			return
+		d := decision
+		d.TargetNames = []string{name}
+		result = s.callWithFallback(r.Context(), payload, d, kind, r)
+		attempted = true
+		if result.Err != nil || result.Status < 200 || result.Status >= 300 {
+			if (result.Status > 0 && !retryableStatus(result.Status)) || r.Context().Err() != nil {
+				break
+			}
+			continue
 		}
-		if requiresNativeState || len(shimTargets) == 0 {
-			// With no legal shim candidate, retain the final native failure.
-			// In particular, do not turn an upstream 429/503 into a local 502.
-			s.writeResponsesNativeFailure(w, nd, result)
-			return
+		if kind == APIChat {
+			wrapped, err := chatCompletionToResponse(result.Body, body, result.Target.Model, decision.RouteName, result.TargetName)
+			if err != nil {
+				writeError(w, http.StatusBadGateway, "responses_wrap_error", err.Error())
+				return
+			}
+			result.Body = wrapped
+			result.Status = http.StatusOK
+			result.Headers = map[string]string{"Content-Type": "application/json", "x-xrouter-responses-shim": "true"}
 		}
-		// Retryable native failure can fall through to shim candidates.
-	}
-	if stream {
-		writeError(w, http.StatusBadRequest, "unsupported_streaming", "Responses shim does not support stream=true; use a native responses target or set stream=false")
+		s.launchShadowCalls(r, payload, decision, kind, result.TargetName)
+		result = s.runSerialListeners(r.Context(), r, body, decision, APIResponses, result)
+		if sid := sessionIDWithControls(r, body, decision.Controls); sid != "" && decision.Route.Type == "auto" {
+			s.sticky.Set(sid, result.TargetName, time.Duration(decision.Route.StickyTTLSeconds)*time.Second)
+		}
+		s.writeUpstreamResult(w, decision, result)
 		return
 	}
-	if requiresNativeState {
+	if attempted {
+		// 没有可用后继目标时，保留最后一次上游状态/正文，而非改成本地兼容错误。
+		s.writeResponsesFailure(w, decision, result)
+		return
+	}
+	if responsesRequiresNativeState(body) {
 		writeError(w, http.StatusBadRequest, "unsupported_state", "Responses shim cannot handle previous_response_id or conversation; select a native OpenAI Responses target")
 		return
 	}
-	chatBody, err := responsesToChatBody(body)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "responses_shim_error", err.Error())
+	if shimErr != nil {
+		writeError(w, http.StatusBadRequest, "responses_shim_error", shimErr.Error())
 		return
 	}
-	shimDecision := decision
-	shimDecision.TargetNames = shimTargets
-	if len(shimDecision.TargetNames) == 0 {
-		writeError(w, http.StatusBadGateway, "no_shim_target", "no compatible Chat target is available for the Responses shim")
-		return
-	}
-	res := s.callWithFallback(r.Context(), chatBody, shimDecision, APIChat, r)
-	if res.Err != nil && res.Status == 0 {
-		writeError(w, http.StatusBadGateway, "upstream_error", res.Err.Error())
-		return
-	}
-	if res.Status < 200 || res.Status >= 300 {
-		s.writeUpstreamResult(w, shimDecision, res)
-		return
-	}
-	wrapped, err := chatCompletionToResponse(res.Body, body, res.Target.Model, decision.RouteName, res.TargetName)
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "responses_wrap_error", err.Error())
-		return
-	}
-	wrappedResult := UpstreamResult{
-		TargetName: res.TargetName,
-		Target:     res.Target,
-		Status:     http.StatusOK,
-		Headers:    map[string]string{"Content-Type": "application/json", "x-xrouter-responses-shim": "true"},
-		Body:       wrapped,
-		Duration:   res.Duration,
-	}
-	s.launchShadowCalls(r, chatBody, shimDecision, APIChat, res.TargetName)
-	wrappedResult = s.runSerialListeners(r.Context(), r, body, decision, APIResponses, wrappedResult)
-	if sid := sessionIDWithControls(r, body, decision.Controls); sid != "" && decision.Route.Type == "auto" {
-		s.sticky.Set(sid, res.TargetName, time.Duration(decision.Route.StickyTTLSeconds)*time.Second)
-	}
-	s.writeUpstreamResult(w, decision, wrappedResult)
+	writeError(w, http.StatusBadGateway, "no_shim_target", "no compatible Chat target is available for the Responses shim")
 }
 
 func responsesRequiresNativeState(body map[string]any) bool {
 	return body["previous_response_id"] != nil || body["conversation"] != nil
 }
 
-func (s *Server) writeResponsesNativeFailure(w http.ResponseWriter, decision RouteDecision, result UpstreamResult) {
+func (s *Server) writeResponsesFailure(w http.ResponseWriter, decision RouteDecision, result UpstreamResult) {
 	if result.Err != nil && result.Status == 0 {
 		writeError(w, http.StatusBadGateway, "upstream_error", result.Err.Error())
 		return
@@ -117,7 +106,7 @@ func (s *Server) writeResponsesNativeFailure(w http.ResponseWriter, decision Rou
 		s.writeUpstreamResult(w, decision, result)
 		return
 	}
-	writeError(w, http.StatusBadGateway, "upstream_error", "all native Responses targets failed")
+	writeError(w, http.StatusBadGateway, "upstream_error", "all compatible Responses targets failed")
 }
 
 func responsesToChatBody(body map[string]any) (map[string]any, error) {
@@ -274,10 +263,11 @@ func responseInputToMessages(input any) ([]any, error) {
 				default:
 					return nil, fmt.Errorf("unsupported Responses message role %q", role)
 				}
-				if err := validateResponsesShimContent(m["content"]); err != nil {
+				message, err := responsesMessageToChat(role, m["content"])
+				if err != nil {
 					return nil, err
 				}
-				out = append(out, map[string]any{"role": role, "content": normalizeResponsesContent(m["content"])})
+				out = append(out, message)
 			default:
 				return nil, fmt.Errorf("input type %q requires a native Responses target", typ)
 			}
@@ -290,6 +280,38 @@ func responseInputToMessages(input any) ([]any, error) {
 		return nil, fmt.Errorf("responses input must be a string or array")
 	}
 }
+
+func responsesMessageToChat(role string, content any) (map[string]any, error) {
+	var refusals []string
+	if parts, ok := content.([]any); ok {
+		remaining := make([]any, 0, len(parts))
+		for _, item := range parts {
+			part, _ := item.(map[string]any)
+			if stringFromAny(part["type"]) != "refusal" {
+				remaining = append(remaining, item)
+				continue
+			}
+			refusal, ok := part["refusal"].(string)
+			if role != "assistant" || !ok {
+				return nil, fmt.Errorf("refusal content requires an assistant message and a string refusal")
+			}
+			refusals = append(refusals, refusal)
+		}
+		content = remaining
+	}
+	if err := validateResponsesShimContent(content); err != nil {
+		return nil, err
+	}
+	message := map[string]any{"role": role, "content": normalizeResponsesContent(content)}
+	if len(refusals) > 0 {
+		message["refusal"] = strings.Join(refusals, "\n")
+		if parts, ok := content.([]any); ok && len(parts) == 0 {
+			message["content"] = nil
+		}
+	}
+	return message, nil
+}
+
 func validateResponsesShimContent(content any) error {
 	if _, ok := content.(string); ok {
 		return nil
@@ -372,7 +394,8 @@ func chatCompletionToResponse(raw []byte, original map[string]any, upstreamModel
 	if !ok {
 		return nil, fmt.Errorf("upstream Chat response has no choices")
 	}
-	if _, ok := firstChatMessage(chat); !ok {
+	message, ok := firstChatMessage(chat)
+	if !ok {
 		return nil, fmt.Errorf("upstream Chat response has no message")
 	}
 	status := "completed"
@@ -386,6 +409,7 @@ func chatCompletionToResponse(raw []byte, original map[string]any, upstreamModel
 		incomplete = map[string]any{"reason": reason}
 	}
 	text := extractChatText(chat)
+	refusal, _ := message["refusal"].(string)
 	created := time.Now().Unix()
 	if c, ok := chat["created"].(json.Number); ok {
 		if i, err := c.Int64(); err == nil {
@@ -408,15 +432,20 @@ func chatCompletionToResponse(raw []byte, original map[string]any, upstreamModel
 	}
 	toolCalls := extractChatToolCalls(chat)
 	output := make([]any, 0, 1+len(toolCalls))
-	if text != "" || len(toolCalls) == 0 {
+	if text != "" || refusal != "" || len(toolCalls) == 0 {
+		content := make([]any, 0, 2)
+		if text != "" || (refusal == "" && len(toolCalls) == 0) {
+			content = append(content, map[string]any{"type": "output_text", "text": text, "annotations": []any{}})
+		}
+		if refusal != "" {
+			content = append(content, map[string]any{"type": "refusal", "refusal": refusal})
+		}
 		output = append(output, map[string]any{
-			"type":   "message",
-			"id":     randomID("msg_xrouter"),
-			"status": status,
-			"role":   "assistant",
-			"content": []any{
-				map[string]any{"type": "output_text", "text": text, "annotations": []any{}},
-			},
+			"type":    "message",
+			"id":      randomID("msg_xrouter"),
+			"status":  status,
+			"role":    "assistant",
+			"content": content,
 		})
 	}
 	output = append(output, toolCalls...)
@@ -519,13 +548,4 @@ func extractChatToolCalls(chat map[string]any) []any {
 		})
 	}
 	return out
-}
-
-func callMoAAsResponse(ctx context.Context, s *Server, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
-	chatBody, err := responsesToChatBody(body)
-	if err != nil {
-		return UpstreamResult{}, err
-	}
-	chatBody["model"] = body["model"]
-	return s.executeMoAChat(ctx, r, chatBody, decision)
 }

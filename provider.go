@@ -19,6 +19,14 @@ const (
 	internalProviderAPIKeysKey = "_xrouter_internal_provider_api_keys"
 )
 
+// 派生请求只继承入口解析后的凭据，不复制路由控制字段或把凭据放进 prompt。
+func inheritProviderAPIKeys(derived, original map[string]any) map[string]any {
+	if keys, ok := original[internalProviderAPIKeysKey]; ok {
+		derived[internalProviderAPIKeysKey] = keys
+	}
+	return derived
+}
+
 func (s *Server) targetByName(name string) (ResolvedTarget, bool) {
 	if t, ok := s.configuredTargetByName(name); ok {
 		return t, true
@@ -193,15 +201,24 @@ func (s *Server) finishTargetLease(ctx context.Context, lease *Lease, res Upstre
 		}
 	}
 	// A client cancellation is not evidence that an account is unhealthy.
-	if s.deployment != nil && !errors.Is(ctx.Err(), context.Canceled) {
+	if s.deployment != nil && shouldRecordUpstreamHealth(ctx, res) {
 		s.deployment.RecordResult(lease.AccountID, res.Err == nil && res.Status >= 200 && res.Status < 300, res.Duration, res.Err != nil || retryableStatus(res.Status))
 	}
+}
+
+func shouldRecordUpstreamHealth(ctx context.Context, res UpstreamResult) bool {
+	if !res.UpstreamAttempted || errors.Is(res.Err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		return false
+	}
+	// 普通客户端/配置 4xx 不作为上游可靠性样本。
+	return res.Err != nil || (res.Status >= 200 && res.Status < 300) || retryableStatus(res.Status)
 }
 func (s *Server) callTargetWithLease(ctx context.Context, targetName string, kind APIKind, body map[string]any, incoming *http.Request, class WorkClass) UpstreamResult {
 	lease, target, err := s.acquireTargetLease(ctx, targetName, kind, body, class)
 	if err != nil {
 		return UpstreamResult{TargetName: targetName, Target: target, Err: err}
 	}
+	s.metrics.prepareTargetStats(targetName)
 	res := s.callTargetBytesUnleased(ctx, targetName, kind, body, incoming)
 	s.finishTargetLease(ctx, lease, res)
 	s.emitLeaseAttempt(incoming, lease, kind, res)
@@ -243,14 +260,14 @@ func (s *Server) callTargetBytesUnleased(ctx context.Context, targetName string,
 	applyProviderHeaders(req, endpoint, target, incoming, body, s.cfg.RequestOverrides.Enabled && s.cfg.RequestOverrides.AllowProviderKeyOverride)
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
+		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err, UpstreamAttempted: true}
 	}
 	defer resp.Body.Close()
 	data, readErr := readLimitedResponseBody(resp.Body, s.cfg.Server.MaxUpstreamBodyBytes)
 	if readErr != nil {
-		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Headers: flattenHeaders(resp.Header), Duration: time.Since(start), Err: readErr}
+		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Headers: flattenHeaders(resp.Header), Duration: time.Since(start), Err: readErr, UpstreamAttempted: true}
 	}
-	return UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), Body: data, Duration: time.Since(start)}
+	return UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), Body: data, Duration: time.Since(start), UpstreamAttempted: true}
 }
 
 // Emit one terminal event for the same attempt ID tracked by its lease.
@@ -281,6 +298,7 @@ func (s *Server) streamTarget(ctx context.Context, w http.ResponseWriter, target
 	if err != nil {
 		return UpstreamResult{TargetName: targetName, Target: target, Err: err}
 	}
+	s.metrics.prepareTargetStats(targetName)
 	res := s.streamTargetUnleased(ctx, w, targetName, kind, body, incoming)
 	s.finishTargetLease(ctx, lease, res)
 	s.emitLeaseAttempt(incoming, lease, kind, res)
@@ -315,12 +333,12 @@ func (s *Server) streamTargetUnleased(ctx context.Context, w http.ResponseWriter
 	applyProviderHeaders(req, endpoint, target, incoming, body, s.cfg.RequestOverrides.Enabled && s.cfg.RequestOverrides.AllowProviderKeyOverride)
 	resp, err := s.streamClient.Do(req)
 	if err != nil {
-		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
+		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err, UpstreamAttempted: true}
 	}
 	defer resp.Body.Close()
 	if retryableStatus(resp.StatusCode) {
 		data, readErr := readLimitedResponseBody(resp.Body, s.cfg.Server.MaxUpstreamBodyBytes)
-		return UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), Body: data, Duration: time.Since(start), Err: readErr}
+		return UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), Body: data, Duration: time.Since(start), Err: readErr, UpstreamAttempted: true}
 	}
 	copyResponseHeaders(w, resp.Header)
 	w.Header().Set("x-xrouter-target", targetName)
@@ -331,7 +349,7 @@ func (s *Server) streamTargetUnleased(ctx context.Context, w http.ResponseWriter
 		writer = flushWriter{w: w, f: f}
 	}
 	_, copyErr := io.Copy(writer, resp.Body)
-	return UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), Duration: time.Since(start), Wrote: true, Err: copyErr}
+	return UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), Duration: time.Since(start), Wrote: true, Err: copyErr, UpstreamAttempted: true}
 }
 
 func prepareBodyForTarget(body map[string]any, target ResolvedTarget, endpoint ResolvedEndpoint, kind APIKind) map[string]any {

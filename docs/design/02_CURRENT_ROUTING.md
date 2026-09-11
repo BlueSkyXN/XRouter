@@ -34,6 +34,8 @@ exact route → 最长 prefix（match_prefixes 与 route 名末尾 * 一起比�
 
 当前多模型检查早于完整候选排名，不具备目标设计中根据 top1/top2 差距计算 ambiguity 的完整逻辑。当前激活配置主要是 `never / always / auto` 与复杂度阈值；完整的 `sample / budget_guarded` 不能靠在 JSON 里填入名字就获得。
 
+2026-09-08 修复：`multi_model=auto` 先确认请求可用于当前多模型协议；流式请求、带原生状态或无法转换成 Chat 的 Responses 不自动升级，继续选择兼容单模型。显式 always/MoA/MoV 仍保留协议错误，不偷偷将 stream 改成 false。这是激活的可行性修复，不是完整预算/ambiguity 激活算法。
+
 候选为空时按全部 Target ID 的字典序枚举；显式 candidates 保持其配置顺序并去重。显式 fallback 只作为尾部替代项，不计入候选评分及成本/延迟归一化范围。普通候选都被能力条件排除但存在合格 fallback 时，实际路由仍可选择 fallback。
 
 ## 3. 特征提取
@@ -73,11 +75,13 @@ math、sql、rust、golang、kubernetes、distributed、并发、架构、推理
 
 实际 Auto 已检查 Target 能否使用所需 API（Responses 可走合适的 Chat shim）、tools/json/vision 能力及 required 关键词规则。配置解码/资源解析还负责账号启用状态和有效引用。
 
-当前不具备完整的上下文长度、最大输出长度、原生 Responses 必需状态、实际费用上限、关键路径截止时间等统一可行性筛选。部分字段已经存在于模型定义，不代表该能力完成。坏的或禁用的配置引用可能在策略实体化阶段直接报错，而不是被解释成一个可忽略候选。
+2026-09-08 修复后，Auto 与静态规划共用正值 `context_window` / `max_output_tokens` 筛选；输入估算为消息、instructions/input、工具与输出格式等字段序列化后的 UTF-8 字节数，再加客户端显式输出 cap 检查上下文。零值表示未提供限制；不覆写客户端生成参数。该估算偏保守，可能排除精确 tokenizer 下仍可容纳的请求，也不能完整计算图像/音频 token、上游额外模板或 Responses 已存历史，因此不是精确上下文保证。静态特征给出估算值及依据，排除原因使用 `context_window.insufficient` / `max_output_tokens.insufficient`。Auto fallback 同样检查。
+
+流式 Responses 和 previous_response_id/conversation 要求原生候选。完整的 native-required 分类、实际费用上限、关键路径截止时间等统一可行性筛选仍未完成。坏的或禁用的配置引用可能在策略实体化阶段直接报错，而不是被解释成一个可忽略候选。
 
 关键词规则是：`Any` 为空或至少一个命中，**并且** `All` 全部命中。命中规则后按 Targets 或 Tags 匹配候选。`require=true` 将选择范围变成硬条件；普通规则贡献 `boost - penalty`，其中 `boost=0` 会用旧默认值 `0.05`，不是禁用规则。
 
-## 5. 评分公式：保留旧版，不偷偷换算法
+## 5. 评分公式：默认保留旧版，稳定尺度显式版本化
 
 令 `Q=clamp01(quality)`，`R=clamp01(reliability)`，`K` 为能力适配分，`A` 为实际前缀证据分，`J` 为 Judge 分，`S` 为是否命中 sticky。
 
@@ -106,6 +110,17 @@ score = wQ·Q + wC·C + wL·L + wR·R + wK·K + wA·A + wJ·J
 
 同分使用稳定排序：显式 candidates 的先后顺序会影响同分胜者，隐式枚举则按字典序。目标版“固定六位精度 + 可靠性/费用/延迟/ID”次序还没有切换。
 
+2026-09-08 新增 `score_normalization.version=fixed_scale_v1`，必须同时给出正数 `cost_scale` 与 `latency_scale_ms`，仅将 C/L 改为：
+
+```text
+C = exp(-(cost_in + cost_out) / cost_scale)
+L = exp(-latency_ms / latency_scale_ms)
+```
+
+健康延迟修正也使用这个固定 latency scale，避免加入一个更慢、更贵且质量更差的无关候选就改变既有分数。价率仍是旧单位的相对指标，不是本次请求费用；关键词、Judge、观测本身改变仍可能合理地改变排名。省略该配置或选择 `candidate_max_v3` 保持上文旧公式，旧版候选相关性也随之保留；不自动迁移现有配置。参数示例与回退方法见 [配置说明](../CONFIGURATION.md#score-normalization-and-compatibility)。
+
+请求级 objective 修复为明确选择相应完整预设权重；不传覆盖时保留路由自定义权重。该行为不依赖 defaults 是否已把旧权重写入配置，也不绕过 `request_overrides.enabled`。
+
 ## 6. 运行状态修正与故障判定
 
 `MetricsStore.TargetScoreAdjustment` 使用成功率 EWMA 和延迟 EWMA，更新系数为 `0.25`。
@@ -117,7 +132,13 @@ health_adjustment = (success_ewma - 0.95) × 0.25
 
 记录显示熔断时间尚未结束时，评分修正为 `-1000`。连续三次可重试失败可触发 30 秒冷却。在线发送前还有部署健康检查，不能仅看一个评分公式就认为“低分但仍可调用”。
 
+2026-09-11 的运行边界修复将目标评分观测绑定到请求固定的 RuntimeState：endpoint、解析后凭据、请求 headers/协议支持、账号、逻辑/上游模型、目标 protocol 或 extra_body 变化时使用新观测；相同调用身份的目标继续共享有界观测，旧请求晚返回不会污染新身份。累计监控计数不清零，价格/质量先验或路由权重变化也不清空健康样本。此修复不改变 v3 / fixed_scale_v1 公式，不新增配置迁移。对应 `Metrics.forRuntime` 与 `TestRuntimeBoundaryHealthIdentity` / `TestRuntimeBoundaryLateHealthResults`。
+
+身份比较复用执行链的 `targetByName`，也覆盖不在静态 Target 表中的 passthrough：策略切换或 priority/weight 调整导致实际 provider/account 改变时隔离旧观测；实际账号不变时继续保留。首次在途调用会先登记有界观测槽，覆盖流式及非流式请求在刷新后才返回首个结果的情况。对应 `TestRuntimeBoundaryPassthroughHealthIdentity` 与 `TestRuntimeBoundaryLatePassthroughHealth`。
+
 当前 EWMA 与目标版带先验的 Beta 可靠性后验不同，也没有完成全部客户端错误/供应商错误归因。目标不能删，但不可把这个修正量称为已校准的成功概率。
+
+2026-09-08 修复将健康样本与执行计数分开：只有实际尝试的上游成功、可重试失败或网络/超时错误参与健康；本地准入/容量拒绝、主动取消和普通不可重试客户端4xx不参与。流式、Race、参考、Judge和旁路共用判定，不能仅凭执行 error 计数断言目标不健康。
 
 ## 7. 前缀亲和：当前是关联记录，不是响应缓存
 
@@ -142,6 +163,8 @@ Hits 是观察次数，普通成功不证明供应商缓存命中；CachedTokens
 ## 8. 路由 Judge 与静态说明
 
 Judge 不是最终答题模型，只返回候选的目标/分数等信息。`judge.candidates` 是可加 Judge 分的子集，其余合格候选不会因此被删除。超时/失败/无有效解析时保留普通路由，不把不存在的候选写回。
+
+2026-09-08 修复：显式 confidence=0/null/负数/大于1均弃权，连同 scores 丢弃；只有完全缺省 confidence 才沿用旧 0.75 默认加分。坏 JSON 不再按候选名子串猜选择，裸的精确候选名仍作兼容输入。完整置信度校准、低 margin 触发和任务画像仍未实现。
 
 本次修复 `buildJudgeRouterBody` 对 Responses 错用 Chat 文本提取而丢失 input 的问题。静态 `plan` 和当前 `preview` 都不调用 Judge；现有请求 `dry_run` 也不调用 Judge，但可能读取当前 sticky/cache/metrics，因此不一定与“空观测快照”的 StaticPlan 相同。
 

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/http"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -10,7 +12,8 @@ import (
 )
 
 type Metrics struct {
-	mu          sync.Mutex
+	// Runtime 视图共享计数及锁，评分观测按目标调用身份选择性共享。
+	mu          *sync.Mutex
 	counts      map[string]int64
 	latency     map[string]time.Duration
 	targetStats map[string]*TargetRuntimeStats
@@ -32,10 +35,95 @@ const (
 )
 
 func NewMetrics() *Metrics {
-	return &Metrics{counts: map[string]int64{}, latency: map[string]time.Duration{}, targetStats: map[string]*TargetRuntimeStats{}}
+	return &Metrics{mu: &sync.Mutex{}, counts: map[string]int64{}, latency: map[string]time.Duration{}, targetStats: map[string]*TargetRuntimeStats{}}
+}
+
+func sameEndpointHealthIdentity(before, after ResolvedEndpoint) bool {
+	return before.ProviderID == after.ProviderID && before.AccountID == after.AccountID &&
+		before.BaseURL == after.BaseURL && before.APIKey == after.APIKey &&
+		reflect.DeepEqual(before.Headers, after.Headers) && reflect.DeepEqual(before.Supports, after.Supports)
+}
+
+func sameTargetHealthIdentity(before, after Config, id string) bool {
+	// 与执行链共用解析，涵盖静态 Target、禁用目标和显式 passthrough。
+	a, aOK := (&Server{cfg: before}).targetByName(id)
+	b, bOK := (&Server{cfg: after}).targetByName(id)
+	if !aOK || !bOK || a.Provider != b.Provider || a.AccountID != b.AccountID ||
+		a.ModelID != b.ModelID || a.Model != b.Model || a.Protocol != b.Protocol ||
+		!reflect.DeepEqual(a.ExtraBody, b.ExtraBody) {
+		return false
+	}
+	aEndpoint, aOK := before.Runtime.Endpoints[a.AccountID]
+	bEndpoint, bOK := after.Runtime.Endpoints[b.AccountID]
+	return aOK && bOK && sameEndpointHealthIdentity(aEndpoint, bEndpoint)
+}
+
+// 仅在成功安装 runtime 时调用；旧请求仍持有旧视图，不能写入新身份的观测。
+func (m *Metrics) forRuntime(before, after Config) *Metrics {
+	unchanged := len(before.Runtime.Targets) == len(after.Runtime.Targets) && len(before.Runtime.Endpoints) == len(after.Runtime.Endpoints) &&
+		normalizeUnknownModelPolicy(before.Routing.UnknownModelPolicy) == normalizeUnknownModelPolicy(after.Routing.UnknownModelPolicy) &&
+		reflect.DeepEqual(before.Runtime.ByProvider, after.Runtime.ByProvider)
+	for id := range before.Runtime.Targets {
+		unchanged = unchanged && sameTargetHealthIdentity(before, after, id)
+	}
+	for id, endpoint := range before.Runtime.Endpoints {
+		next, ok := after.Runtime.Endpoints[id]
+		unchanged = unchanged && ok && sameEndpointHealthIdentity(endpoint, next)
+	}
+	if unchanged {
+		return m
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	next := &Metrics{mu: m.mu, counts: m.counts, latency: m.latency, targetStats: map[string]*TargetRuntimeStats{}}
+	for id, stats := range m.targetStats {
+		if sameTargetHealthIdentity(before, after, id) {
+			next.targetStats[id] = stats
+		}
+	}
+	// 超出观测容量时仍按实际请求接纳新样本，不能让空占位挤掉活跃目标。
+	if len(after.Runtime.Targets) > maxRuntimeTargetStats {
+		return next
+	}
+	// 为尚未返回首个样本的不变目标共享空观测，保持刷新前后的晚到结果连续。
+	ids := make([]string, 0, len(after.Runtime.Targets))
+	for id := range after.Runtime.Targets {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if next.targetStats[id] != nil || !sameTargetHealthIdentity(before, after, id) || len(m.targetStats) >= maxRuntimeTargetStats {
+			continue
+		}
+		stats := &TargetRuntimeStats{SuccessEWMA: 1}
+		m.targetStats[id], next.targetStats[id] = stats, stats
+	}
+	return next
+}
+
+// 首次在途调用也要有可共享的观测槽，尤其是静态目录中不存在的透传目标。
+func (m *Metrics) prepareTargetStats(target string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.targetStats[target] == nil && len(m.targetStats) < maxRuntimeTargetStats {
+		m.targetStats[target] = &TargetRuntimeStats{SuccessEWMA: 1}
+	}
 }
 
 func (m *Metrics) Record(route, target string, status int, d time.Duration) {
+	m.record(route, target, status, d, status, true)
+}
+
+// 执行计数与上游健康归因分开：取消或尚未发送的尝试不得使健康目标降权。
+func (m *Metrics) RecordResult(ctx context.Context, route, target string, res UpstreamResult) {
+	healthStatus := res.Status
+	if res.Err != nil {
+		healthStatus = 0
+	}
+	m.record(route, target, res.Status, res.Duration, healthStatus, shouldRecordUpstreamHealth(ctx, res))
+}
+
+func (m *Metrics) record(route, target string, status int, d time.Duration, healthStatus int, observeHealth bool) {
 	if route == "" {
 		route = "unknown"
 	}
@@ -50,7 +138,9 @@ func (m *Metrics) Record(route, target string, status int, d time.Duration) {
 	}
 	m.counts[key]++
 	m.latency[key] += d
-	m.recordTargetStatsLocked(target, status, d)
+	if observeHealth {
+		m.recordTargetStatsLocked(target, healthStatus, d)
+	}
 }
 
 func (m *Metrics) recordTargetStatsLocked(target string, status int, d time.Duration) {

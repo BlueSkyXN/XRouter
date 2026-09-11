@@ -73,7 +73,7 @@ func (s *Server) movSerialBoundaryEscalate(ctx context.Context, r *http.Request,
 	}
 	body0 := bodyWithRaceVariant(body, "")
 	first := s.callTargetWithLease(ctx, primary, APIChat, body0, r, WorkClassEssential)
-	s.metrics.Record(decision.RouteName+"/race-primary", primary, first.Status, first.Duration)
+	s.metrics.RecordResult(ctx, decision.RouteName+"/race-primary", primary, first)
 	attempts := []raceAttempt{{Index: 0, Target: primary, Replica: 1, Result: first, Metrics: metricsFromResult(first, route.Race)}}
 	attempts[0].Succeeded = raceSucceeded(attempts[0].Result)
 	attempts[0].Score = raceScore(attempts[0], route.Race)
@@ -92,7 +92,7 @@ func (s *Server) movSerialBoundaryEscalate(ctx context.Context, r *http.Request,
 			continue
 		}
 		res := s.callTargetWithLease(ctx, target, APIChat, bodyWithRaceVariant(body, ""), r, WorkClassEnhancement)
-		s.metrics.Record(decision.RouteName+"/race-escalate", target, res.Status, res.Duration)
+		s.metrics.RecordResult(ctx, decision.RouteName+"/race-escalate", target, res)
 		att := raceAttempt{Index: idx, Target: target, Replica: 1, Result: res, Metrics: metricsFromResult(res, route.Race)}
 		att.Succeeded = raceSucceeded(att.Result)
 		att.Score = raceScore(att, route.Race)
@@ -185,7 +185,7 @@ func (s *Server) runOneRaceAttempt(ctx context.Context, r *http.Request, body ma
 	att := raceAttempt{Index: index, Target: p.Target, Effort: p.Effort, Replica: p.Replica}
 	variant := bodyWithRaceVariant(body, p.Effort)
 	res := s.callTargetWithLease(ctx, p.Target, APIChat, variant, r, WorkClassEssential)
-	s.metrics.Record(routeName+"/race", p.Target, res.Status, res.Duration)
+	s.metrics.RecordResult(ctx, routeName+"/race", p.Target, res)
 	att.Result = res
 	att.Metrics = metricsFromResult(res, route.Race)
 	att.Succeeded = raceSucceeded(res)
@@ -278,12 +278,53 @@ func selectRaceResult(attempts []raceAttempt, route RouteConfig, routeName strin
 		}
 	}
 	res := winner.Result
+	if res.Err == nil && res.Status >= 200 && res.Status < 300 && !validRaceChatCompletion(res.Body) {
+		return UpstreamResult{}, fmt.Errorf("race produced no valid Chat completion")
+	}
 	res.Body = addRaceMetadata(res.Body, routeName, winner, attempts, route.Race)
 	return res, nil
 }
 
 func raceSucceeded(res UpstreamResult) bool {
-	return res.Err == nil && res.Status >= 200 && res.Status < 300 && len(res.Body) > 0
+	return res.Err == nil && res.Status >= 200 && res.Status < 300 && validRaceChatCompletion(res.Body)
+}
+
+// Race 排名的是 Chat completion，而非任意 2xx body；合法工具调用可无可见文本。
+func validRaceChatCompletion(raw []byte) bool {
+	var response struct {
+		Choices []struct {
+			Message *struct {
+				Content   *string `json:"content"`
+				Refusal   string  `json:"refusal"`
+				ToolCalls []struct {
+					ID       string `json:"id"`
+					Type     string `json:"type"`
+					Function struct {
+						Name      string `json:"name"`
+						Arguments string `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal(raw, &response) != nil || len(response.Choices) == 0 {
+		return false
+	}
+	for _, choice := range response.Choices {
+		m := choice.Message
+		if m == nil {
+			return false
+		}
+		for _, call := range m.ToolCalls {
+			if call.ID == "" || call.Type != "function" || call.Function.Name == "" || !json.Valid([]byte(call.Function.Arguments)) {
+				return false
+			}
+		}
+		if (m.Content == nil || strings.TrimSpace(*m.Content) == "") && strings.TrimSpace(m.Refusal) == "" && len(m.ToolCalls) == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func raceLooksDegraded(m raceMetrics, cfg RaceConfig) bool {

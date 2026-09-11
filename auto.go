@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"math"
 	"net/http"
 	"sort"
@@ -14,15 +15,19 @@ type scoredTarget struct {
 }
 
 type requestFeatures struct {
-	Text        string
-	NeedsTools  bool
-	NeedsJSON   bool
-	NeedsVision bool
-	Complexity  float64
+	Text                    string
+	NeedsTools              bool
+	NeedsJSON               bool
+	NeedsVision             bool
+	Complexity              float64
+	EstimatedInputTokens    int  `json:"-"`
+	MaxOutputTokens         int  `json:"-"`
+	RequiresNativeResponses bool `json:"-"`
 }
 
 func (s *Server) routeCandidates(route RouteConfig, body map[string]any, kind APIKind, sessionID string, r *http.Request, controls XRouterControls) []string {
 	features := analyzeRequest(body, kind)
+	features.EstimatedInputTokens = estimateRequestInputTokens(body)
 	matches := matchingKeywordRules(route.KeywordRules, features.Text)
 	candidates := route.Candidates
 	if len(candidates) == 0 {
@@ -69,6 +74,10 @@ func (s *Server) routeCandidates(route RouteConfig, body map[string]any, kind AP
 	}
 	complexity := features.Complexity
 	maxCost, maxLatency := maxCostAndLatency(s, filtered)
+	if n := route.ScoreNormalization; n != nil && n.Version == "fixed_scale_v1" {
+		// 健康延迟修正也必须使用与候选集合无关的尺度。
+		maxLatency = n.LatencyScaleMS
+	}
 	var cacheScores map[string]float64
 	if s.prefixBK != nil && s.prefixBK.Enabled(route, controls) {
 		if key, ok := s.prefixBK.PrefixKey(body, kind, route, controls); ok {
@@ -125,26 +134,38 @@ func maxCostAndLatency(s *Server, candidates []string) (float64, float64) {
 }
 
 func targetCompatibleWithFeatures(t ResolvedTarget, features requestFeatures, kind APIKind) bool {
+	return targetIneligibilityReason(t, features, kind) == ""
+}
+
+func targetIneligibilityReason(t ResolvedTarget, features requestFeatures, kind APIKind) string {
+	if features.RequiresNativeResponses && !targetAllowsKind(t, APIResponses) {
+		return "responses.native_required"
+	}
 	if !targetAllowsKind(t, kind) && !(kind == APIResponses && targetAllowsKind(t, APIChat)) {
-		return false
+		return "protocol_or_capability_not_supported"
 	}
 
 	if features.NeedsTools && !t.Capabilities.Tools {
-		return false
+		return "tools_required_but_not_supported"
 	}
 	if features.NeedsJSON && !t.Capabilities.JSON {
-		return false
+		return "json_required_but_not_supported"
 	}
 	if features.NeedsVision && !t.Capabilities.Vision {
-		return false
+		return "vision_required_but_not_supported"
 	}
-	return true
+	if t.MaxOutputTokens > 0 && features.MaxOutputTokens > t.MaxOutputTokens {
+		return "max_output_tokens.insufficient"
+	}
+	if t.ContextWindow > 0 && (features.EstimatedInputTokens > t.ContextWindow || features.MaxOutputTokens > t.ContextWindow-features.EstimatedInputTokens) {
+		return "context_window.insufficient"
+	}
+	return ""
 }
 
-// sharedScoreBreakdown preserves the deployed v3 formula. Cache is supplied
-// evidence, never the model's advertised cache-support prior on its own.
-func sharedScoreBreakdown(t ResolvedTarget, w SmartWeights, complexity, maxCost, maxLatency, cacheScore, judgeScore float64, sticky bool, features requestFeatures) ScoreBreakdown {
-	b := targetScore(t, w, complexity, maxCost, maxLatency, cacheScore, judgeScore, sticky, features)
+// 默认保留 v3，固定尺度须显式启用。Cache 来自观测，不单凭支持先验加分。
+func sharedScoreBreakdown(t ResolvedTarget, w SmartWeights, complexity, maxCost, maxLatency, cacheScore, judgeScore float64, sticky bool, features requestFeatures, normalization *ScoreNormalizationConfig) ScoreBreakdown {
+	b := targetScore(t, w, complexity, maxCost, maxLatency, cacheScore, judgeScore, sticky, features, normalization)
 	b.Components = map[string]float64{
 		"quality":     w.Quality * b.Quality,
 		"cost":        w.Cost * b.Cost,
@@ -160,7 +181,7 @@ func sharedScoreBreakdown(t ResolvedTarget, w SmartWeights, complexity, maxCost,
 }
 
 // Live ranking needs only Total; diagnostic maps must not be allocated per candidate.
-func targetScore(t ResolvedTarget, w SmartWeights, complexity, maxCost, maxLatency, cacheScore, judgeScore float64, sticky bool, features requestFeatures) ScoreBreakdown {
+func targetScore(t ResolvedTarget, w SmartWeights, complexity, maxCost, maxLatency, cacheScore, judgeScore float64, sticky bool, features requestFeatures, normalization *ScoreNormalizationConfig) ScoreBreakdown {
 	b := ScoreBreakdown{
 		Quality:     clamp01(t.Quality),
 		Cost:        1.0 - math.Min(1, (t.CostIn+t.CostOut)/maxCost),
@@ -168,6 +189,10 @@ func targetScore(t ResolvedTarget, w SmartWeights, complexity, maxCost, maxLaten
 		Reliability: clamp01(t.Reliability),
 		Capability:  capabilityFitScoreWithFeatures(t, features),
 		Cache:       cacheScore, Judge: judgeScore,
+	}
+	if n := normalization; n != nil && n.Version == "fixed_scale_v1" {
+		b.Cost = math.Exp(-(t.CostIn + t.CostOut) / n.CostScale)
+		b.Latency = math.Exp(-t.LatencyMS / n.LatencyScaleMS)
 	}
 	// Preserve the deployed arithmetic order, including the conditional sticky addition.
 	b.Total = w.Quality*b.Quality + w.Cost*b.Cost + w.Latency*b.Latency + w.Reliability*b.Reliability + w.Capability*b.Capability + w.Cache*b.Cache + w.Judge*b.Judge
@@ -180,7 +205,7 @@ func targetScore(t ResolvedTarget, w SmartWeights, complexity, maxCost, maxLaten
 }
 
 func scoreTargetV3WithFeatures(t ResolvedTarget, route RouteConfig, objective string, complexity, maxCost, maxLatency, cacheScore, judgeScore float64, sticky bool, features requestFeatures) float64 {
-	return targetScore(t, defaultSmartWeights(objective, route.Weights), complexity, maxCost, maxLatency, cacheScore, judgeScore, sticky, features).Total
+	return targetScore(t, defaultSmartWeights(objective, route.Weights), complexity, maxCost, maxLatency, cacheScore, judgeScore, sticky, features, route.ScoreNormalization).Total
 }
 
 func capabilityFitScoreWithFeatures(t ResolvedTarget, features requestFeatures) float64 {
@@ -338,10 +363,12 @@ func analyzeRequest(body map[string]any, kind APIKind) requestFeatures {
 		}
 	}
 	features := requestFeatures{
-		Text:        text,
-		NeedsTools:  requestNeedsTools(body),
-		NeedsJSON:   requestNeedsJSON(body),
-		NeedsVision: requestNeedsVision(body),
+		Text:                    text,
+		NeedsTools:              requestNeedsTools(body),
+		NeedsJSON:               requestNeedsJSON(body),
+		NeedsVision:             requestNeedsVision(body),
+		MaxOutputTokens:         requestOutputTokenCap(body, kind),
+		RequiresNativeResponses: kind == APIResponses && (getBool(body, "stream") || responsesRequiresNativeState(body)),
 	}
 	if features.NeedsTools {
 		score += 0.12
@@ -354,6 +381,37 @@ func analyzeRequest(body map[string]any, kind APIKind) requestFeatures {
 	}
 	features.Complexity = clamp01(score)
 	return features
+}
+
+// 保守估算输入字段的 UTF-8 字节数；不是精确 tokenizer 或多模态/历史用量保证。
+func estimateRequestInputTokens(body map[string]any) int {
+	input := make(map[string]any)
+	for _, key := range []string{"messages", "instructions", "input", "tools", "tool_choice", "response_format", "text"} {
+		if value, ok := body[key]; ok {
+			input[key] = value
+		}
+	}
+	if len(input) == 0 {
+		return 0
+	}
+	raw, err := json.Marshal(input)
+	if err != nil {
+		return 0 // 非法 JSON 由请求入口拒绝。
+	}
+	return len(raw)
+}
+
+func requestOutputTokenCap(body map[string]any, kind APIKind) int {
+	keys := []string{"max_completion_tokens", "max_tokens"}
+	if kind == APIResponses {
+		keys = []string{"max_output_tokens"}
+	}
+	for _, key := range keys {
+		if n := anyToInt(body[key]); n > 0 {
+			return n
+		}
+	}
+	return 0
 }
 
 func requestText(body map[string]any, kind APIKind) string {

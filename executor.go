@@ -76,7 +76,7 @@ func (pe *PlanExecutor) Execute(ctx context.Context, plan *TypedPlan, body map[s
 				continue
 			}
 			res := pe.server.callTargetWithLease(ctx, n.TargetID, kind, body, incoming, WorkClassEssential)
-			pe.server.metrics.Record(plan.RouteID, n.TargetID, res.Status, res.Duration)
+			pe.server.metrics.RecordResult(ctx, plan.RouteID, n.TargetID, res)
 			result.NodeResults = append(result.NodeResults, NodeResult{NodeID: n.NodeID, NodeType: n.NodeType, TargetID: n.TargetID, Status: res.Status, Duration: res.Duration, Body: res.Body, Err: res.Err, UpstreamResult: &res})
 			result.FinalResult = &res
 			result.Err = res.Err

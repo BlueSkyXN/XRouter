@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"reflect"
@@ -560,6 +561,7 @@ func (c Config) validateRawValues() error {
 		}
 	}
 	for name, m := range c.Models {
+		nonnegative("model "+name+" context_window", int64(m.ContextWindow))
 		nonnegative("model "+name+" max_output_tokens", int64(m.MaxOutputTokens))
 		if m.LatencyMS < 0 {
 			problems = append(problems, "model "+name+" cost/latency must be non-negative")
@@ -568,6 +570,22 @@ func (c Config) validateRawValues() error {
 	for name, r := range c.Routes {
 		nonnegative("route "+name+" parallelism", int64(r.Parallelism))
 		nonnegative("route "+name+" judge.timeout_ms", int64(r.Judge.TimeoutMS))
+		if n := r.ScoreNormalization; n != nil {
+			switch n.Version {
+			case "", "candidate_max_v3":
+				if n.CostScale != 0 || n.LatencyScaleMS != 0 {
+					problems = append(problems, "route "+name+" fixed scales require score_normalization.version=fixed_scale_v1")
+				}
+			case "fixed_scale_v1":
+				for field, value := range map[string]float64{"cost_scale": n.CostScale, "latency_scale_ms": n.LatencyScaleMS} {
+					if value <= 0 || math.IsNaN(value) || math.IsInf(value, 0) {
+						problems = append(problems, "route "+name+" score_normalization."+field+" must be finite and positive")
+					}
+				}
+			default:
+				problems = append(problems, "route "+name+" has unsupported score_normalization.version")
+			}
+		}
 		if r.Type != "" && r.Kind != "" && normalizeRouteKind(r.Type) != normalizeRouteKind(r.Kind) {
 			problems = append(problems, "route "+name+" kind and type conflict")
 		}

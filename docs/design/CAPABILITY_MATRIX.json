@@ -228,8 +228,8 @@
       "id": "CAP-014",
       "group": "特征与选模",
       "capability": "Context/输出上限可行性",
-      "status": "目标待实现",
-      "current": "字段已存在但未统一进入选模硬条件。",
+      "status": "部分实现",
+      "current": "Auto/静态已按保守输入估算和显式输出cap筛选；完整多模态/历史/计划节点仍缺。",
       "target": "超上下文/输出上限的目标不可选。",
       "task": "A-01",
       "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
@@ -237,14 +237,14 @@
         "types.go",
         "planner.go"
       ],
-      "tests": []
+      "tests": ["TestCorrectnessAutoModelLimits", "TestCorrectnessNativeAndFallbackEligibility"]
     },
     {
       "id": "CAP-015",
       "group": "特征与选模",
       "capability": "原生 Responses 必需条件",
       "status": "部分实现",
-      "current": "有限 shim 明确拒绝不可表达结构。",
+      "current": "流式/previous_response_id/conversation做原生硬过滤，有限shim拒绝不可表达结构。",
       "target": "选模前 native-required 过滤。",
       "task": "A-01",
       "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
@@ -253,7 +253,8 @@
         "auto.go"
       ],
       "tests": [
-        "TestReviewResponsesRejectsUnrepresentableRequests"
+        "TestReviewResponsesRejectsUnrepresentableRequests",
+        "TestCorrectnessNativeAndFallbackEligibility"
       ]
     },
     {
@@ -306,7 +307,7 @@
       "group": "特征与选模",
       "capability": "旧版权重与算术顺序",
       "status": "本次修正",
-      "current": "共用公式，按旧顺序相加不遍历 map 求和。",
+      "current": "默认v3算术保留；可选fixed_scale_v1及明确objective覆盖，不自动迁移。",
       "target": "新归一化公式独立版本，保留对照。",
       "task": "A-01",
       "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
@@ -316,7 +317,10 @@
         "planner.go"
       ],
       "tests": [
-        "TestAlgorithmStaticScoreMatchesLiveFormula"
+        "TestAlgorithmStaticScoreMatchesLiveFormula",
+        "TestCorrectnessObjectiveOverride",
+        "TestCorrectnessStableScoreIgnoresDominatedCandidate",
+        "TestCorrectnessScoreNormalizationValidation"
       ]
     },
     {
@@ -392,7 +396,7 @@
       "group": "部署与观测",
       "capability": "可靠性观测",
       "status": "部分实现",
-      "current": "EWMA、冷却及评分修正，不是校准概率。",
+      "current": "EWMA排除取消/本地拒绝/普通客户端4xx；有冷却修正，不是校准概率。",
       "target": "归因后的 Beta 先验后验。",
       "task": "A-02",
       "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
@@ -400,7 +404,7 @@
         "metrics.go",
         "stores_test.go"
       ],
-      "tests": []
+      "tests": ["TestCorrectnessCanceledRaceDoesNotDamageHealth", "TestCorrectnessHealthAttribution"]
     },
     {
       "id": "CAP-025",
@@ -511,7 +515,7 @@
       "group": "探测与激活",
       "capability": "Router Judge 基本调用",
       "status": "部分实现",
-      "current": "可选分数信号及候选子集。",
+      "current": "可选分数与候选子集；显式无效置信度弃权，不按坏JSON子串猜选。",
       "target": "margin/复杂度/风险/预算触发，固定schema和弃权。",
       "task": "A-03",
       "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
@@ -520,7 +524,8 @@
         "auto.go"
       ],
       "tests": [
-        "TestJudgeCandidatesLimitJudgeScoringScope"
+        "TestJudgeCandidatesLimitJudgeScoringScope",
+        "TestCorrectnessJudgeAbstainsAtZeroConfidence"
       ]
     },
     {
@@ -575,7 +580,7 @@
       "group": "探测与激活",
       "capability": "多模型条件化激活",
       "status": "部分实现",
-      "current": "主要 never/always/auto 与复杂度阈值。",
+      "current": "never/always/auto与复杂度阈值；auto先排除不兼容的流式/shim升级。",
       "target": "ambiguity/risk/uncertainty/value/degradation+预算。",
       "task": "A-03",
       "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
@@ -583,7 +588,8 @@
         "router.go"
       ],
       "tests": [
-        "TestAutoEscalatesToMoAWhenComplex"
+        "TestAutoEscalatesToMoAWhenComplex",
+        "TestCorrectnessAutoProtocolFeasibility"
       ]
     },
     {
@@ -877,8 +883,8 @@
       "id": "CAP-055",
       "group": "Race",
       "capability": "工具/JSON/Stream Guard",
-      "status": "目标待实现",
-      "current": "有局部输出检测，不是通用完整Guard。",
+      "status": "部分实现",
+      "current": "已检查Chat包络与基本function tool_calls；仍非完整JSON Schema/工具/流式Guard。",
       "target": "工具无文本、JSON schema与首事件检查。",
       "task": "A-08",
       "source": "reference/v1-design/07_FLOW_CONTRACTS.md",
@@ -886,7 +892,7 @@
         "race.go",
         "responses.go"
       ],
-      "tests": []
+      "tests": ["TestCorrectnessRaceRejectsMalformedSuccess"]
     },
     {
       "id": "CAP-056",

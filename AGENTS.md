@@ -134,6 +134,6 @@ Scope-specific validation:
 
 ## 算法设计接手入口（2026-09-05）
 
-先读 `docs/design/README.md`、`docs/design/09_COMPATIBILITY_MATRIX.md` 与 `docs/design/08_IMPLEMENTATION_PLAN.md`。本次交付包的当前操作入口是 `local/README_CURRENT.md`。当前公式与完整目标分开维护，不得删掉旧版目标以迁就未完成代码。Model/Pool 类型存在不等于两阶段选择已接通；map-reduce 名字存在不等于已拆任务。更改公式/激活/失败语义需写明版本和迁移，运行旧版差分与对应回归，不通过自动改 Golden 掩盖差异。
+先读 `docs/design/README.md`、`docs/design/09_COMPATIBILITY_MATRIX.md` 与 `docs/design/08_IMPLEMENTATION_PLAN.md`。普通 Git checkout 的复测入口是 `docs/design/10_TESTING_AND_MEASUREMENTS.md` 第 5 节，不依赖被 Git 忽略的 `local/`。只有追溯完整交付包时，才在该包解压后的项目根读取 `local/README_CURRENT.md`；包内脚本可能切换到包内源码，不能用其结果代替当前 checkout 的验证。当前公式与完整目标分开维护，不得删掉旧版目标以迁就未完成代码。Model/Pool 类型存在不等于两阶段选择已接通；map-reduce 名字存在不等于已拆任务。更改公式/激活/失败语义需写明版本和迁移，运行旧版差分与对应回归，不通过自动改 Golden 掩盖差异。
 
 新手册可运行样例在 `examples/design/`；`reference/` 是逐字保留的历史目标，不把其中旧状态当成本次完成情况。算法差分是局部行为对照，不是实际模型质量保证。

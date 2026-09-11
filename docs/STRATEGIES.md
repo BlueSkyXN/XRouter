@@ -47,6 +47,8 @@ flowchart TD
 
 The capability filters are hard gates. A request that requires tools, JSON output, or vision will not be routed to a target that lacks that capability; if all candidates are filtered out, routing fails. Keyword rules are soft score adjustments unless `require: true` is set; matching required rules hard-filter candidates to the rule's `targets` or `tags`.
 
+Auto also checks positive model context/output limits using a conservative input estimate and the client's explicit output cap. Streaming/stateful Responses require native candidates. Optional `multi_model: auto` escalation is skipped for incompatible streaming/shim requests, preserving a serviceable single-model path. See [Configuration](CONFIGURATION.md#score-normalization-and-compatibility) for versioned normalization, request-objective precedence and the estimate's limitations.
+
 ### Weighted score
 
 ```text
@@ -63,6 +65,8 @@ score(target) =
   + keyword_rule_score
   + metrics_health_adjustment
 ```
+
+The default `candidate_max_v3` formula is retained. Opt-in `fixed_scale_v1` replaces only the cost/latency fits with fixed-scale exponentials and uses the fixed latency scale for health adjustment. It does not implement request-level monetary budgeting or two-stage Model/Deployment routing.
 
 ### Objectives
 

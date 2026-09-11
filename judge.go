@@ -11,7 +11,7 @@ import (
 
 type judgeDecision struct {
 	Target     string             `json:"target"`
-	Confidence float64            `json:"confidence"`
+	Confidence json.RawMessage    `json:"confidence"`
 	Scores     map[string]float64 `json:"scores"`
 	Reason     string             `json:"reason"`
 }
@@ -41,7 +41,7 @@ func (s *Server) judgeRouterScores(r *http.Request, body map[string]any, route R
 	defer cancel()
 	judgeBody := buildJudgeRouterBody(body, route, judgedCandidates)
 	res := s.callTargetWithLease(ctx, route.Judge.Target, APIChat, judgeBody, r, WorkClassEnhancement)
-	s.metrics.Record("judge_router", route.Judge.Target, res.Status, res.Duration)
+	s.metrics.RecordResult(ctx, "judge_router", route.Judge.Target, res)
 	if res.Err != nil || res.Status < 200 || res.Status >= 300 {
 		return out
 	}
@@ -55,14 +55,14 @@ func (s *Server) judgeRouterScores(r *http.Request, body map[string]any, route R
 	}
 	var jd judgeDecision
 	if err := json.Unmarshal([]byte(extractJSONObject(text)), &jd); err != nil {
-		// Fallback: allow the judge to return a bare target name.
-		for _, c := range judgedCandidates {
-			if strings.Contains(text, c) {
-				out[c] = 1
-				return out
-			}
-		}
 		return out
+	}
+	// 只有字段缺省才兼容旧默认；显式零/null/非法置信度应连同 scores 一起弃权。
+	conf := 0.75
+	if len(jd.Confidence) > 0 {
+		if string(jd.Confidence) == "null" || json.Unmarshal(jd.Confidence, &conf) != nil || conf <= 0 || conf > 1 {
+			return out
+		}
 	}
 	if len(jd.Scores) > 0 {
 		for _, c := range judgedCandidates {
@@ -70,10 +70,6 @@ func (s *Server) judgeRouterScores(r *http.Request, body map[string]any, route R
 		}
 	}
 	if jd.Target != "" && stringInSlice(jd.Target, judgedCandidates) {
-		conf := jd.Confidence
-		if conf <= 0 {
-			conf = 0.75
-		}
 		if out[jd.Target] < conf {
 			out[jd.Target] = clamp01(conf)
 		}
@@ -114,7 +110,7 @@ func buildJudgeRouterBody(body map[string]any, route RouteConfig, candidates []s
 		kind = APIResponses
 	}
 	b.WriteString(truncateRunes(requestText(body, kind), 2000))
-	return map[string]any{
+	return inheritProviderAPIKeys(map[string]any{
 		"model":           route.Judge.Target,
 		"stream":          false,
 		"temperature":     0,
@@ -123,7 +119,7 @@ func buildJudgeRouterBody(body map[string]any, route RouteConfig, candidates []s
 			map[string]any{"role": "system", "content": "Return valid JSON only."},
 			map[string]any{"role": "user", "content": b.String()},
 		},
-	}
+	}, body)
 }
 
 func extractJSONObject(s string) string {

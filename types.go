@@ -184,6 +184,8 @@ type ResolvedTarget struct {
 	CostIn            float64          `json:"cost_in"`
 	CostOut           float64          `json:"cost_out"`
 	LatencyMS         float64          `json:"latency_ms"`
+	ContextWindow     int              `json:"context_window"`
+	MaxOutputTokens   int              `json:"max_output_tokens"`
 	Reliability       float64          `json:"reliability"`
 	CacheSupportScore float64          `json:"cache_support_score"`
 	Capabilities      CapabilityConfig `json:"capabilities"` // 保留旧类型，字段等价
@@ -209,32 +211,33 @@ type CapabilityConfig struct {
 }
 
 type RouteConfig struct {
-	Type                   string                 `json:"type"`
-	Kind                   string                 `json:"kind"`
-	MatchPrefixes          []string               `json:"match_prefixes"`
-	Target                 string                 `json:"target"`
-	Candidates             []string               `json:"candidates"`
-	Fallbacks              []string               `json:"fallbacks"`
-	Objective              string                 `json:"objective"`
-	StickyTTLSeconds       int                    `json:"sticky_ttl_seconds"`
-	MultiModel             string                 `json:"multi_model"`
-	MoARoute               string                 `json:"moa_route"`
-	MoAComplexityThreshold float64                `json:"moa_complexity_threshold"`
-	References             []string               `json:"references"`
-	Aggregator             string                 `json:"aggregator"`
-	Parallelism            int                    `json:"parallelism"`
-	AllowPartial           bool                   `json:"allow_partial"`
-	Flow                   string                 `json:"flow"`
-	Stages                 []MoVStage             `json:"stages"`
-	ReferencePrompt        string                 `json:"reference_prompt"`
-	SynthesisPrompt        string                 `json:"synthesis_prompt"`
-	ShadowTargets          []string               `json:"shadow_targets"`
-	SerialListeners        []ListenerConfig       `json:"serial_listeners"`
-	Weights                SmartWeights           `json:"weights"`
-	KeywordRules           []KeywordRule          `json:"keyword_rules"`
-	PrefixCache            PrefixCacheRouteConfig `json:"prefix_cache"`
-	Judge                  JudgeConfig            `json:"judge"`
-	Race                   RaceConfig             `json:"race"`
+	Type                   string                    `json:"type"`
+	Kind                   string                    `json:"kind"`
+	MatchPrefixes          []string                  `json:"match_prefixes"`
+	Target                 string                    `json:"target"`
+	Candidates             []string                  `json:"candidates"`
+	Fallbacks              []string                  `json:"fallbacks"`
+	Objective              string                    `json:"objective"`
+	StickyTTLSeconds       int                       `json:"sticky_ttl_seconds"`
+	MultiModel             string                    `json:"multi_model"`
+	MoARoute               string                    `json:"moa_route"`
+	MoAComplexityThreshold float64                   `json:"moa_complexity_threshold"`
+	References             []string                  `json:"references"`
+	Aggregator             string                    `json:"aggregator"`
+	Parallelism            int                       `json:"parallelism"`
+	AllowPartial           bool                      `json:"allow_partial"`
+	Flow                   string                    `json:"flow"`
+	Stages                 []MoVStage                `json:"stages"`
+	ReferencePrompt        string                    `json:"reference_prompt"`
+	SynthesisPrompt        string                    `json:"synthesis_prompt"`
+	ShadowTargets          []string                  `json:"shadow_targets"`
+	SerialListeners        []ListenerConfig          `json:"serial_listeners"`
+	Weights                SmartWeights              `json:"weights"`
+	ScoreNormalization     *ScoreNormalizationConfig `json:"score_normalization,omitempty"`
+	KeywordRules           []KeywordRule             `json:"keyword_rules"`
+	PrefixCache            PrefixCacheRouteConfig    `json:"prefix_cache"`
+	Judge                  JudgeConfig               `json:"judge"`
+	Race                   RaceConfig                `json:"race"`
 }
 
 type RoutingConfig struct {
@@ -251,6 +254,13 @@ type SmartWeights struct {
 	Cache       float64 `json:"cache"`
 	Sticky      float64 `json:"sticky"`
 	Judge       float64 `json:"judge"`
+}
+
+// nil 保留 v3；固定尺度使用现有价率单位和毫秒，不表示本次请求费用。
+type ScoreNormalizationConfig struct {
+	Version        string  `json:"version"`
+	CostScale      float64 `json:"cost_scale,omitempty"`
+	LatencyScaleMS float64 `json:"latency_scale_ms,omitempty"`
 }
 
 type KeywordRule struct {
@@ -362,14 +372,15 @@ const (
 )
 
 type UpstreamResult struct {
-	TargetName string
-	Target     ResolvedTarget
-	Status     int
-	Headers    map[string]string
-	Body       []byte
-	Duration   time.Duration
-	Wrote      bool
-	Err        error
+	TargetName        string
+	Target            ResolvedTarget
+	Status            int
+	Headers           map[string]string
+	Body              []byte
+	Duration          time.Duration
+	Wrote             bool
+	Err               error
+	UpstreamAttempted bool // 本地校验/准入/容量拒绝为 false
 }
 
 type RouteDecision struct {
@@ -492,6 +503,9 @@ func (c *Config) applyDefaults() {
 		}
 		configuredJudgeWeight := r.Judge.Weight
 		r.Weights = defaultSmartWeights(r.Objective, r.Weights)
+		if r.ScoreNormalization != nil && r.ScoreNormalization.Version == "" {
+			r.ScoreNormalization.Version = "candidate_max_v3"
+		}
 		if r.PrefixCache.Weight <= 0 {
 			r.PrefixCache.Weight = 0.18
 		}
@@ -779,6 +793,8 @@ func (c Config) Resolve() RuntimeCatalog {
 			CostIn:            target.Pricing.CostIn,
 			CostOut:           target.Pricing.CostOut,
 			LatencyMS:         latencyMS,
+			ContextWindow:     model.ContextWindow,
+			MaxOutputTokens:   model.MaxOutputTokens,
 			Reliability:       reliability,
 			CacheSupportScore: cacheSupportScore,
 			Capabilities:      caps,

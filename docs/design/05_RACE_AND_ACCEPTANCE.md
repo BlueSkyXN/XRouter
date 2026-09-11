@@ -75,6 +75,8 @@ incomplete 可来自 finish/status 中的 incomplete、max_tokens、max_output_t
 
 当前 selector 会优先挑可接受成功结果；没有时可能返回成功但被判为退化的结果；全部失败则返回失败结果。也就是说 `HTTP200` 不能单独证明达到 Race 接受条件。坏 JSON/缺字段的容错提取也不是完整 JSONValidityGuard。
 
+2026-09-08 正确性修复后，`raceSucceeded` 要求合法 Chat completion 包络、非空 choices/message，以及文本、refusal 或基本合法的 function tool_calls。非 JSON 的200、空对象、缺失输出不再进入成功集合；若无合法结果且选中的是格式错误2xx，返回502。合法但退化的结果仍保留上面的既有策略；不会把它与协议损坏混为一谈。有效工具结果无文本不属于解析失败，但配置的最小可见长度仍是独立退化条件。此处不是完整 JSON Schema、工具参数 schema 或三态 Guard。
+
 目标设计应强制明确三种情况：有可接受结果→正常选；只有退化成功→按 fail/return_degraded/显式替代；全部失败→保留适当上游失败原因，不虚构成功。选择原因、拒绝原因、尝试数和返回降级标记应能区分。
 
 ## 7. 完整 Race 原语保留

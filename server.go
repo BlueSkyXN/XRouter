@@ -32,6 +32,7 @@ type RuntimeState struct {
 	Scheduler    *UpstreamScheduler
 	Deployment   *DeploymentScheduler
 	Prefix       *PrefixCacheStore
+	Metrics      *Metrics
 }
 
 type Server struct {
@@ -175,6 +176,7 @@ func NewServerChecked(cfg Config) (*Server, error) {
 	s.SetEventSink(NewBoundedRecordingSink(4096))
 	initialState.Client = s.client
 	initialState.StreamClient = s.streamClient
+	initialState.Metrics = s.metrics
 	s.executor = NewPlanExecutor(s)
 	s.active.Store(initialState)
 	return s, nil
@@ -240,7 +242,7 @@ func (s *Server) buildRuntimeState(cfg Config, revID, revDigest string, compiled
 			after, present := catalog.Endpoints[id]
 			// Endpoint or credential replacement starts with fresh health; a
 			// changed account must not inherit an unrelated endpoint's breaker.
-			if existed && present && before.ProviderID == after.ProviderID && before.BaseURL == after.BaseURL && before.APIKey == after.APIKey && reflect.DeepEqual(before.Headers, after.Headers) {
+			if existed && present && sameEndpointHealthIdentity(before, after) {
 				deployment.health[id] = h
 			}
 		}
@@ -284,8 +286,10 @@ func (s *Server) applyManifestExpected(data []byte, sourcePath, expected string)
 func (s *Server) installRuntime(state *RuntimeState) {
 	// Only compatibility/test entry points read these fields; HTTP uses a pinned
 	// request view. Keeping them under cfgMu also supports legacy direct callers.
+	state.Metrics = s.metrics.forRuntime(s.cfg, state.Config)
 	s.scheduler.Configure(state.Config)
 	s.cfg = state.Config
+	s.metrics = state.Metrics
 	s.planner = state.Planner
 	s.admission = state.Admission
 	s.deployment = state.Deployment
@@ -341,7 +345,7 @@ func (s *Server) rollbackExpected(expected string) (*RuntimeSnapshot, error) {
 func (s *Server) requestView() *Server {
 	st := s.runtime()
 	v := &Server{cfg: st.Config, client: st.Client, streamClient: st.StreamClient, sticky: s.sticky,
-		metrics: s.metrics, prefixBK: st.Prefix, apiKeys: st.DataKeys, startTime: s.startTime,
+		metrics: st.Metrics, prefixBK: st.Prefix, apiKeys: st.DataKeys, startTime: s.startTime,
 		eventStore: s.eventStore, snapshots: s.snapshots, compiler: s.compiler,
 		planner: st.Planner, admission: st.Admission, scheduler: st.Scheduler, deployment: st.Deployment}
 	v.active.Store(st)

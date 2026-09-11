@@ -52,7 +52,7 @@ func (s *Server) launchShadowCalls(r *http.Request, body map[string]any, decisio
 			ctx, cancel := context.WithTimeout(asyncReq.Context(), 20*time.Second)
 			defer cancel()
 			res := s.callTargetWithLease(ctx, target, kind, shadowBody, asyncReq, WorkClassBackground)
-			s.metrics.Record(decision.RouteName+"/shadow", target, res.Status, res.Duration)
+			s.metrics.RecordResult(ctx, decision.RouteName+"/shadow", target, res)
 		}()
 	}
 }
@@ -91,8 +91,8 @@ func (s *Server) runSerialListeners(ctx context.Context, r *http.Request, body m
 		lctx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Millisecond)
 		listenerBody := buildListenerBody(body, decision, kind, primary, listener)
 		res := s.callTargetWithLease(lctx, listener.Target, APIChat, listenerBody, r, WorkClassEssential)
+		s.metrics.RecordResult(lctx, decision.RouteName+"/listener", listener.Target, res)
 		cancel()
-		s.metrics.Record(decision.RouteName+"/listener", listener.Target, res.Status, res.Duration)
 		entry := map[string]any{
 			"name":     listener.Name,
 			"target":   listener.Target,
@@ -159,7 +159,7 @@ func buildListenerBody(original map[string]any, decision RouteDecision, kind API
 	}
 	content := fmt.Sprintf("%s\n\nAPI kind: %s\nRoute: %s\nPrimary target: %s\nPrimary upstream model: %s\n\nOriginal request JSON:\n%s\n\nPrimary response JSON:\n%s",
 		prompt, kind, decision.RouteName, primary.TargetName, primary.Target.Model, truncateRunes(promptSafeJSON(original), 4000), truncateRunes(strings.TrimSpace(string(primary.Body)), 4000))
-	return map[string]any{
+	return inheritProviderAPIKeys(map[string]any{
 		"model":       listener.Target,
 		"temperature": 0,
 		"stream":      false,
@@ -168,7 +168,7 @@ func buildListenerBody(original map[string]any, decision RouteDecision, kind API
 			map[string]any{"role": "user", "content": content},
 		},
 		"response_format": map[string]any{"type": "json_object"},
-	}
+	}, original)
 }
 
 func attachXRouterMetadata(raw []byte, meta map[string]any) []byte {
