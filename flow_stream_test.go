@@ -111,6 +111,9 @@ func TestStreamSynthesizeForwardsOnlyLiveReducer(t *testing.T) {
 			}))
 			defer upstream.Close()
 			cfg := flowStreamConfig(upstream.URL, RouteConfig{Type: "mov", Flow: "parallel_synthesize_v2", References: []string{"ref", "bad"}, Aggregator: "writer", Quorum: 1}, map[string]APIKind{"ref": APIChat, "bad": APIChat, "writer": kind})
+			ref := cfg.Targets["ref"]
+			ref.ExtraBody = map[string]any{"tools": []any{"do-not-reintroduce"}, "stream_options": map[string]any{"include_usage": true}}
+			cfg.Targets["ref"] = ref
 			s := NewServer(cfg)
 			attachFlowJournal(t, s)
 			gw := httptest.NewServer(s.routes())

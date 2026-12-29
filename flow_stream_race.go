@@ -21,7 +21,9 @@ func validateStreamRace(route RouteConfig, body map[string]any, kind APIKind) er
 		cfg.ReasoningWeight > 0 || cfg.IncludeDebug || route.Judge.Enabled || len(cfg.Efforts) > 0 {
 		return errors.New("configured race guards, variants or ranking require stream=false")
 	}
-	if requestNeedsTools(body) || requestNeedsJSON(body) || body["functions"] != nil || body["function_call"] != nil {
+	extra, _ := body["extra_body"].(map[string]any)
+	if requestNeedsTools(body) || requestNeedsJSON(body) || body["functions"] != nil || body["function_call"] != nil || body["plugins"] != nil ||
+		requestNeedsTools(extra) || requestNeedsJSON(extra) || extra["functions"] != nil || extra["function_call"] != nil || extra["plugins"] != nil {
 		return errors.New("tool or structured-output race checks require stream=false")
 	}
 	if kind == APIResponses && (responsesRequiresNativeState(body) || body["prompt"] != nil || getBool(body, "background") || getBool(body, "store")) {

@@ -272,7 +272,7 @@ func (s *Server) handleTwoStageStream(w http.ResponseWriter, r *http.Request, bo
 				// 在提交判定之后启动，失败尝试不触发旁路。
 				if succeeded && !shadowsLaunched {
 					shadowsLaunched = true
-					s.launchShadowCalls(r, body, decision, kind, res.TargetName)
+					s.launchShadowCalls(r, body, decision, kind, res)
 				}
 				if succeeded && sid != "" && strings.HasPrefix(decision.Route.Type, "auto") {
 					s.sticky.Set(sid, res.TargetName, time.Duration(decision.Route.StickyTTLSeconds)*time.Second)

@@ -631,7 +631,7 @@ func (s *Server) handleDirectLike(w http.ResponseWriter, r *http.Request, body m
 		return
 	}
 	if result.Status >= 200 && result.Status < 300 {
-		s.launchShadowCalls(r, body, decision, kind, result.TargetName)
+		s.launchShadowCalls(r, body, decision, kind, result)
 		result = s.runSerialListeners(r.Context(), r, body, decision, kind, result)
 		if sid != "" && strings.HasPrefix(decision.Route.Type, "auto") {
 			s.sticky.Set(sid, result.TargetName, time.Duration(decision.Route.StickyTTLSeconds)*time.Second)
@@ -653,7 +653,7 @@ func (s *Server) handleStreamWithFallback(w http.ResponseWriter, r *http.Request
 		s.metrics.RecordResult(r.Context(), decision.RouteName, targetName, res)
 		last = res
 		if res.Err == nil && res.Status >= 200 && res.Status < 300 && res.ResponseStatus != "failed" && res.ResponseStatus != "incomplete" {
-			s.launchShadowCalls(r, body, decision, kind, res.TargetName)
+			s.launchShadowCalls(r, body, decision, kind, res)
 		}
 		if res.Wrote {
 			if res.Err == nil && res.Status >= 200 && res.Status < 300 && sid != "" && decision.Route.Type == "auto" {

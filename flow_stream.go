@@ -32,6 +32,8 @@ func (s *Server) prepareFlowStream(body map[string]any, d RouteDecision, kind AP
 	}
 	flow := &flowStreamPlan{}
 	switch route.Flow {
+	case "dual_path_tool_acting_v2", "shadow_evaluation_v1":
+		// 固定 primary 独占写权。旁路只在主响应成功后运行。
 	case "hedged_race_v1", "parallel_race_max_output_v1", "race_max_output_v1", "max_output_race_v1":
 		if err := validateStreamRace(route, body, kind); err != nil {
 			return nil, err
@@ -81,6 +83,15 @@ func (s *Server) prepareFlowStream(body map[string]any, d RouteDecision, kind AP
 		if !s.supportsProtocol(node.TargetID, kind) {
 			return nil, fmt.Errorf("streaming writer %q requires native %s support", node.TargetID, kind)
 		}
+		if node.NodeType == "race" {
+			// 目标默认值也可能声明工具或要求结构化输出，按实际派发内容检查。
+			target, _ := s.targetByName(node.TargetID)
+			endpoint, _ := s.endpointForTarget(target)
+			prepared := linkedExtensions().Provider.Prepare(body, target, endpoint, kind)
+			if err := validateStreamRace(route, prepared, kind); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return flow, nil
 }
@@ -95,6 +106,13 @@ func (s *Server) handleMoVStream(w http.ResponseWriter, r *http.Request, body ma
 	r = s.bindExecutionPlan(r, plan)
 	var result UpstreamResult
 	switch plan.FlowID {
+	case "dual_path_tool_acting_v2", "shadow_evaluation_v1":
+		if plan.FlowID == "dual_path_tool_acting_v2" && !d.Controls.DisableShadow && len(d.Route.ShadowTargets) > 0 {
+			trace := requestTrace(r)
+			trace.observeActor = true
+			r = r.WithContext(context.WithValue(r.Context(), flowTraceKey{}, trace))
+		}
+		result = s.streamFlowNode(w, r, body, kind, plan.RouteID, plan.Nodes[0], r.Context().Err)
 	case "parallel_synthesize_v2":
 		result = s.streamSynthesis(w, r, body, kind, flow)
 	default:
@@ -102,7 +120,7 @@ func (s *Server) handleMoVStream(w http.ResponseWriter, r *http.Request, body ma
 	}
 	if result.Wrote {
 		if r.Context().Err() == nil && result.Err == nil && result.ResponseStatus != "failed" && result.ResponseStatus != "incomplete" {
-			s.launchShadowCalls(r, body, d, kind, result.TargetName)
+			s.launchShadowCalls(r, body, d, kind, result)
 		}
 		return
 	}
@@ -133,10 +151,8 @@ func (s *Server) streamSynthesis(w http.ResponseWriter, r *http.Request, body ma
 		}
 		ref := cloneTopLevelJSONMap(body)
 		ref["stream"] = false
-		delete(ref, "stream_options")
-		delete(ref, "tools")
-		delete(ref, "tool_choice")
-		delete(ref, "parallel_tool_calls")
+		stripSideEffects(ref)
+		ref["store"] = false
 		ref["input"] = prependResponseInput([]any{map[string]any{"role": "system", "content": route.ReferencePrompt}}, body["input"])
 		return ref, APIResponses
 	})

@@ -285,6 +285,7 @@ type flowTraceKey struct{}
 type flowTrace struct {
 	planID, nodeID, role string
 	plan                 *TypedPlan
+	observeActor         bool
 }
 
 func requestTrace(r *http.Request) flowTrace {

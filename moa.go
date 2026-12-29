@@ -33,7 +33,7 @@ func (s *Server) handleMoAChat(w http.ResponseWriter, r *http.Request, body map[
 	}
 	if res.Status >= 200 && res.Status < 300 {
 		res.Body = addXRouterBodyMetadata(res.Body, decision.RouteName, res.TargetName, res.Target.Model)
-		s.launchShadowCalls(r, body, decision, APIChat, res.TargetName)
+		s.launchShadowCalls(r, body, decision, APIChat, res)
 		res = s.runSerialListeners(r.Context(), r, body, decision, APIChat, res)
 	}
 	s.writeUpstreamResult(w, decision, res)
@@ -79,7 +79,7 @@ func (s *Server) handleMoAResponses(w http.ResponseWriter, r *http.Request, body
 		Body:       wrapped,
 		Duration:   chatRes.Duration,
 	}
-	s.launchShadowCalls(r, body, decision, APIResponses, chatRes.TargetName)
+	s.launchShadowCalls(r, body, decision, APIResponses, chatRes)
 	wrappedResult = s.runSerialListeners(r.Context(), r, body, decision, APIResponses, wrappedResult)
 	s.writeUpstreamResult(w, decision, wrappedResult)
 }

@@ -173,7 +173,7 @@ func (s *Server) acquireTargetLeaseMode(ctx context.Context, targetName string, 
 	}
 	// Account for the actual target-specific payload, including extra_body;
 	// the same bound feeds cost reservation below.
-	prepared := linkedExtensions().Provider.Prepare(body, target, endpoint, kind)
+	prepared := prepareAttemptBody(ctx, body, target, endpoint, kind, class)
 	payload, err := json.Marshal(prepared)
 	if err != nil {
 		return fail(err)
@@ -339,6 +339,9 @@ func shouldRecordUpstreamHealth(ctx context.Context, res UpstreamResult) bool {
 	return res.Err != nil || (res.Status >= 200 && res.Status < 300) || retryableStatus(res.Status)
 }
 func (s *Server) callTargetWithLease(ctx context.Context, targetName string, kind APIKind, body map[string]any, incoming *http.Request, class WorkClass) UpstreamResult {
+	if trace := requestTrace(incoming); trace.role == "reference" || trace.role == "sample" {
+		ctx = context.WithValue(ctx, flowTraceKey{}, trace)
+	}
 	lease, target, err := s.acquireTargetLease(ctx, targetName, kind, body, class)
 	if err != nil {
 		return UpstreamResult{TargetName: targetName, Target: target, Err: err}
@@ -358,7 +361,8 @@ func (s *Server) callLeasedTarget(ctx context.Context, lease *Lease, target Reso
 		return UpstreamResult{TargetName: targetName, Target: target, Err: err}
 	}
 	limit, budgetBound := s.attemptReadLimit(lease)
-	res := s.callTargetBytesUnleased(ctx, targetName, kind, body, incoming, limit, budgetBound)
+	res := s.callTargetBytesUnleased(ctx, lease, kind, body, incoming, limit, budgetBound)
+	res.attemptID = lease.AttemptID
 	s.scheduler.ReserveAttemptBytes(lease, int64(len(res.Body)))
 	s.finishTargetLease(ctx, lease, res)
 	if s.journal != nil {
@@ -390,7 +394,8 @@ func (s *Server) callTargetBytes(ctx context.Context, target string, kind APIKin
 	return s.callTargetWithLease(ctx, target, kind, body, r, WorkClassEssential)
 }
 
-func (s *Server) callTargetBytesUnleased(ctx context.Context, targetName string, kind APIKind, body map[string]any, incoming *http.Request, maxBytes int64, budgetBound bool) UpstreamResult {
+func (s *Server) callTargetBytesUnleased(ctx context.Context, lease *Lease, kind APIKind, body map[string]any, incoming *http.Request, maxBytes int64, budgetBound bool) UpstreamResult {
+	targetName := lease.TargetID
 	start := time.Now()
 
 	target, ok := s.targetByName(targetName)
@@ -408,7 +413,7 @@ func (s *Server) callTargetBytesUnleased(ctx context.Context, targetName string,
 	if err != nil {
 		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
 	}
-	upBody := linkedExtensions().Provider.Prepare(body, target, endpoint, kind)
+	upBody := prepareAttemptBody(ctx, body, target, endpoint, kind, lease.WorkClass)
 	payload, err := json.Marshal(upBody)
 	if err != nil {
 		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
@@ -493,6 +498,7 @@ func (s *Server) streamLeasedWithGate(ctx context.Context, w http.ResponseWriter
 		return UpstreamResult{TargetName: targetName, Target: target, Err: err}
 	}
 	res := s.streamTargetUnleased(ctx, w, lease, kind, body, incoming, gate)
+	res.attemptID = lease.AttemptID
 	s.scheduler.ReserveAttemptBytes(lease, int64(len(res.Body)))
 	s.finishTargetLease(ctx, lease, res)
 	if s.journal != nil {
@@ -548,6 +554,9 @@ func (s *Server) streamTargetUnleased(ctx context.Context, w http.ResponseWriter
 		return UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), Body: data, Duration: time.Since(start), Err: readErr, UpstreamAttempted: true}
 	}
 	capture := linkedExtensions().Provider.Capture(start)
+	if requestTrace(incoming).observeActor {
+		capture.observer = &actorExcerpt{}
+	}
 	reader := io.TeeReader(resp.Body, capture)
 	result := UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), UpstreamAttempted: true}
 	if gate != nil {
@@ -575,6 +584,21 @@ func (s *Server) streamTargetUnleased(ctx context.Context, w http.ResponseWriter
 	result.Wrote = true
 	_, result.Err = io.Copy(writer, reader)
 	return capture.result(result, kind)
+}
+
+// 成本预留与真实派发必须使用同一份处理规则。合并目标默认参数之后再剥离
+// 旁路工具，防止 extra_body 把工具权限或上游会话带回 Observer。
+func prepareAttemptBody(ctx context.Context, body map[string]any, target ResolvedTarget, endpoint ResolvedEndpoint, kind APIKind, class WorkClass) map[string]any {
+	up := linkedExtensions().Provider.Prepare(body, target, endpoint, kind)
+	trace, _ := ctx.Value(flowTraceKey{}).(flowTrace)
+	if class == WorkClassBackground || trace.role == "reference" || trace.role == "sample" {
+		stripSideEffects(up)
+		up["stream"] = false
+		if kind == APIResponses {
+			up["store"] = false
+		}
+	}
+	return up
 }
 
 func prepareBodyForTarget(body map[string]any, target ResolvedTarget, endpoint ResolvedEndpoint, kind APIKind) map[string]any {

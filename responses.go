@@ -52,7 +52,7 @@ func (s *Server) handleResponsesDirectLike(w http.ResponseWriter, r *http.Reques
 			if result.ResponsesShim && decision.Smart.Features.ShimBody != nil {
 				payload, shadowKind = decision.Smart.Features.ShimBody, APIChat
 			}
-			s.launchShadowCalls(r, payload, decision, shadowKind, result.TargetName)
+			s.launchShadowCalls(r, payload, decision, shadowKind, result)
 			result = s.runSerialListeners(r.Context(), r, body, decision, APIResponses, result)
 			if sid := sessionIDWithControls(r, body, decision.Controls); sid != "" && decision.Route.Type == "auto" {
 				s.sticky.Set(sid, result.TargetName, time.Duration(decision.Route.StickyTTLSeconds)*time.Second)
@@ -106,7 +106,7 @@ func (s *Server) handleResponsesDirectLike(w http.ResponseWriter, r *http.Reques
 			result.Status = http.StatusOK
 			result.Headers = map[string]string{"Content-Type": "application/json", "x-xrouter-responses-shim": "true"}
 		}
-		s.launchShadowCalls(r, payload, decision, kind, result.TargetName)
+		s.launchShadowCalls(r, payload, decision, kind, result)
 		result = s.runSerialListeners(r.Context(), r, body, decision, APIResponses, result)
 		if sid := sessionIDWithControls(r, body, decision.Controls); sid != "" && decision.Route.Type == "auto" {
 			s.sticky.Set(sid, result.TargetName, time.Duration(decision.Route.StickyTTLSeconds)*time.Second)

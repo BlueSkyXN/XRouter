@@ -14,6 +14,8 @@ type streamUsageCapture struct {
 	responseStatus string
 	start          time.Time // 请求起点；首个 data: 事件与它的差即 TTFT
 	firstEvent     time.Time
+	observer       *actorExcerpt
+	streamError    bool
 }
 
 func newStreamUsageCapture(start time.Time) *streamUsageCapture {
@@ -52,6 +54,7 @@ func (c *streamUsageCapture) parseLine() {
 	line = bytes.TrimSpace(line[5:])
 	var event struct {
 		Type     string          `json:"type"`
+		Error    json.RawMessage `json:"error"`
 		Usage    json.RawMessage `json:"usage"`
 		Response struct {
 			Usage  json.RawMessage `json:"usage"`
@@ -60,6 +63,12 @@ func (c *streamUsageCapture) parseLine() {
 	}
 	if json.Unmarshal(line, &event) != nil {
 		return
+	}
+	if event.Type == "error" || (len(event.Error) != 0 && !bytes.Equal(event.Error, []byte("null"))) {
+		c.streamError = true
+	}
+	if c.observer != nil {
+		c.observer.observe(line, event.Type)
 	}
 	if status := terminalResponseStatus(event.Response.Status); status != "" && event.Type == "response."+status {
 		c.responseStatus = status
@@ -100,6 +109,7 @@ func (c *streamUsageCapture) body() []byte {
 }
 
 func (c *streamUsageCapture) result(res UpstreamResult, kind APIKind) UpstreamResult {
+	res.observer, res.streamError = c.observer, c.streamError
 	res.Body = c.body()
 	res.Duration = time.Since(c.start)
 	if kind == APIResponses {

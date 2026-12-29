@@ -37,7 +37,7 @@ func (s *Server) handleMoVChat(w http.ResponseWriter, r *http.Request, body map[
 	}
 	if res.Status >= 200 && res.Status < 300 {
 		res.Body = addXRouterBodyMetadata(res.Body, decision.RouteName, res.TargetName, res.Target.Model)
-		s.launchShadowCalls(r, body, decision, APIChat, res.TargetName)
+		s.launchShadowCalls(r, body, decision, APIChat, res)
 		res = s.runSerialListeners(r.Context(), r, body, decision, APIChat, res)
 	}
 	s.writeUpstreamResult(w, decision, res)
@@ -47,6 +47,21 @@ func (s *Server) handleMoVResponses(w http.ResponseWriter, r *http.Request, body
 	if getBool(body, "stream") {
 		s.handleMoVStream(w, r, body, decision, APIResponses)
 		return
+	}
+	if decision.Route.Flow == "dual_path_tool_acting_v2" || decision.Route.Flow == "shadow_evaluation_v1" {
+		primary := firstAvailable(decision.Route.Target, decision.Route.Candidates, []string{decision.Route.Aggregator})
+		if primary != "" && s.supportsProtocol(primary, APIResponses) {
+			decision.TargetNames = []string{primary}
+			res := s.callWithFallback(r.Context(), body, decision, APIResponses, r)
+			if res.Err != nil || res.Status < 200 || res.Status >= 300 {
+				s.writeResponsesFailure(w, decision, res)
+				return
+			}
+			s.launchShadowCalls(r, body, decision, APIResponses, res)
+			res = s.runSerialListeners(r.Context(), r, body, decision, APIResponses, res)
+			s.writeUpstreamResult(w, decision, res)
+			return
+		}
 	}
 	if body["previous_response_id"] != nil || body["conversation"] != nil {
 		writeError(w, http.StatusBadRequest, "unsupported_state", "MoV Responses shim cannot handle previous_response_id or conversation")
@@ -77,7 +92,8 @@ func (s *Server) handleMoVResponses(w http.ResponseWriter, r *http.Request, body
 		return
 	}
 	wrappedResult := UpstreamResult{TargetName: chatRes.TargetName, Target: chatRes.Target, Status: http.StatusOK, Headers: map[string]string{"Content-Type": "application/json"}, Body: wrapped, Duration: chatRes.Duration}
-	s.launchShadowCalls(r, body, decision, APIResponses, chatRes.TargetName)
+	wrappedResult.Headers["x-xrouter-responses-shim"] = "true"
+	s.launchShadowCalls(r, chatBody, decision, APIChat, chatRes)
 	wrappedResult = s.runSerialListeners(r.Context(), r, body, decision, APIResponses, wrappedResult)
 	s.writeUpstreamResult(w, decision, wrappedResult)
 }
