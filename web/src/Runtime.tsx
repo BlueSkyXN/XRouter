@@ -1,11 +1,15 @@
 import { useState } from 'react';
-import { App, Alert, Button, Card, Input, Select, Space, Table, Tag, Typography } from 'antd';
+import { App, Alert, Button, Card, Descriptions, Select, Space, Table, Tag, Typography } from 'antd';
+import { Link } from 'react-router-dom';
 import { api, APIError, consoleMode } from './api';
 import { ErrorBox, JSONView, Page, Row, useData } from './shared';
+import { ConfigEditor, DiffTable, Revision } from './ConfigEditor';
+import { canSubmit, isObject, parseObject } from './manifest';
 
 const stateLabels: Record<string, string> = {
   active: '已生效', superseded: '已被后续版本替代', publishing: '发布中', unconfirmed: '结果待核实', conflict: '版本冲突', failed: '失败', canceled: '已取消该次操作',
   resolved_unknown: '当前状态已核对，历史结果未知',
+  unchanged: '配置未变化', committed: '操作已提交', applied: '已应用', rolled_back: '已回滚', rejected: 'Core 已拒绝', interrupted: '操作中断',
 };
 type ConsoleOperation = { id: string; kind: 'apply' | 'rollback'; expected: string };
 const consoleOperationStorage = 'xrouter.console.pending-operation.v1';
@@ -17,7 +21,26 @@ function loadConsoleOperation(): ConsoleOperation | undefined {
   } catch { /* 存储不可用时，发布前的持久意图写入会明确失败。 */ }
   return undefined;
 }
-function ReleaseHistory() {
+function ReleaseDetail({ row, active }: { row: Row; active?: Revision }) {
+  let manifest: Row | undefined;
+  try { if (row.operation === 'apply' && row.manifest) manifest = parseObject(row.manifest); }
+  catch { /* 旧发布可能没有可解析的 manifest，保留操作回执和标识。 */ }
+  return <>
+    <Descriptions size="small" bordered column={{ xs: 1, md: 2 }}>
+      <Descriptions.Item label="发布记录">{row.id}</Descriptions.Item>
+      <Descriptions.Item label="操作 ID">{row.core_operation_id || '未记录'}</Descriptions.Item>
+      <Descriptions.Item label="预期版本">{row.expected_revision || '未知'}</Descriptions.Item>
+      <Descriptions.Item label="目标版本">{row.revision || '未知'}</Descriptions.Item>
+      <Descriptions.Item label="草稿 ID">{row.draft_id || '未使用草稿'}</Descriptions.Item>
+      <Descriptions.Item label="说明">{row.message || '—'}</Descriptions.Item>
+    </Descriptions>
+    {row.core_receipt && <details><summary>查看 Core 回执</summary><pre className="json">{row.core_receipt}</pre></details>}
+    {active && manifest?.schema_version && <details><summary>比较本次发布内容与已读取的运行配置</summary>
+      <DiffTable before={manifest} after={active.manifest} label={row.id + ' → ' + active.revision_id}/>
+    </details>}
+  </>;
+}
+function ReleaseHistory({ active }: { active?: Revision }) {
   const { modal } = App.useApp();
   const history = useData('/releases');
   const [error, setError] = useState('');
@@ -38,15 +61,15 @@ function ReleaseHistory() {
           catch (e) { setError(String(e)); } finally { setResolving(''); }
         },
       })}>核实并结束</Button> : null },
-    ]} expandable={{ expandedRowRender: row => <JSONView value={{ operation_id: row.core_operation_id, message: row.message, receipt: JSON.parse(row.core_receipt || '{}') }} /> }} />
+    ]} expandable={{ expandedRowRender: row => <ReleaseDetail row={row} active={active}/> }} />
     <Typography.Paragraph type="secondary">后台只查询操作回执，不自动重发。查不到回执不代表没有执行；可显式核实并结束本次操作后重新编辑发布。</Typography.Paragraph>
   </Card>;
 }
-function DraftPicker({ onLoad, refresh }: { onLoad: (id: string) => void; refresh: number }) {
+function DraftPicker({ onLoad, refresh, busy }: { onLoad: (id: string) => void; refresh: number; busy: boolean }) {
   const drafts = useData('/drafts?refresh=' + refresh);
-  return <Select style={{ minWidth: 240 }} placeholder="读取已保存草稿" allowClear value={undefined}
+  return <><ErrorBox error={drafts.error}/><Select style={{ minWidth: 240 }} disabled={busy} aria-label="读取已保存草稿" placeholder="读取已保存草稿" allowClear value={undefined}
     loading={drafts.loading} onChange={id => { if (id) onLoad(id); }}
-    options={(drafts.data.data ?? []).map((d: Row) => ({ value: d.id, label: `${d.id.slice(0, 16)} · v${d.version}` }))} />;
+    options={(drafts.data.data ?? []).map((d: Row) => ({ value: d.id, label: `${d.id.slice(0, 16)} · v${d.version}` }))} /></>;
 }
 
 export function Runtime() {
@@ -59,10 +82,20 @@ export function Runtime() {
   const [result, setResult] = useState<Row>();
   const [draft, setDraft] = useState<{ id: string; version: number }>();
   const [base, setBase] = useState('');
+  const [active, setActive] = useState<Revision>();
+  const [baseline, setBaseline] = useState<Row>();
   const [dirty, setDirty] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const [pending, setPending] = useState<ConsoleOperation | undefined>(loadConsoleOperation);
-  const readOnly = consoleMode && runtime.data.mode !== 'standalone';
+  const readOnly = consoleMode && (runtime.data.mode !== 'standalone' || !!runtime.error);
+  let config: Row | undefined;
+  let parseError = '';
+  if (text || baseline) {
+    try { config = parseObject(text); } catch (e) { parseError = String(e); }
+  }
+  const issue = config ? canSubmit(config, baseline, !consoleMode) : '';
+  const locked = readOnly || busy || !!pending;
+  const conflict = !!base && !!runtime.data.revision_id && base !== runtime.data.revision_id;
 
   function finishConsoleOperation(receipt: Row, operation: ConsoleOperation) {
     if (receipt.schema !== 'xrouter.operation.v1' || receipt.operation_id !== operation.id || !['committed', 'rejected', 'conflict', 'canceled', 'interrupted'].includes(receipt.status)) throw new Error('Core 操作回执未核实；保留待定状态');
@@ -90,48 +123,67 @@ export function Runtime() {
 
   async function perform(action: () => Promise<void>) {
     setBusy(true); setError(''); setResult(undefined);
-    try { await action(); } catch (e) { setError(String(e)); } finally { setBusy(false); }
+    try { await action(); } catch (e) {
+      setError(String(e));
+      if (e instanceof APIError && e.status === 409) { await runtime.reload(); setRefresh(v => v + 1); }
+    } finally { setBusy(false); }
   }
   function replaceEditor(action: () => Promise<void>) {
     if (dirty) modal.confirm({ title: '放弃未保存的编辑？', onOk: () => perform(action) });
     else void perform(action);
   }
+  async function readActive() {
+    const path = consoleMode ? '/runtime/status' : '/runtime';
+    const status = await api<Row>(path);
+    const manifest = await api<Row>('/runtime/export');
+    const after = await api<Row>(path);
+    if (!status.revision_id || status.revision_id !== after.revision_id) throw new Error('读取时运行版本发生变化，请重新读取');
+    const snapshot = { revision_id: status.revision_id, manifest };
+    setActive(snapshot);
+    return snapshot;
+  }
   async function loadCurrent() {
-    const status = await api<Row>(consoleMode ? '/runtime/status' : '/runtime');
-    const config = await api<Row>('/runtime/export');
-    setText(JSON.stringify(config, null, 2)); setBase(status.revision_id); setDraft(undefined); setDirty(false);
+    const current = await readActive();
+    setText(JSON.stringify(current.manifest, null, 2)); setBaseline(current.manifest);
+    setBase(current.revision_id); setDraft(undefined); setDirty(false);
     await runtime.reload();
   }
   async function loadDraft(id: string) {
     const value = await api<Row>('/drafts/' + encodeURIComponent(id));
+    if (!isObject(value.manifest)) throw new Error('草稿配置格式错误');
+    setBaseline(value.manifest); setActive(undefined);
     setText(JSON.stringify(value.manifest, null, 2)); setBase(value.base_revision);
     setDraft({ id: value.id, version: value.version }); setDirty(false);
+    try { await readActive(); } catch (e) { setError('已读取草稿，暂时无法比较运行版本。' + String(e)); }
+    await runtime.reload();
   }
   async function saveDraft() {
-    const saved = await api<Row>('/drafts', 'POST', { id: draft?.id, expected_version: draft?.version ?? 0, base_revision: base, manifest: JSON.parse(text) });
+    const saved = await api<Row>('/drafts', 'POST', { id: draft?.id, expected_version: draft?.version ?? 0, base_revision: base, manifest: config });
     // 重新读取已固定的服务定义，确保编辑器与将要发布的草稿一致。
     await loadDraft(saved.id); setRefresh(v => v + 1); setResult(saved);
   }
   async function publish() {
     let input: Row;
     if (consoleMode) {
-      const manifest = JSON.parse(text); delete manifest.server; delete manifest.admin;
+      const { server, admin, ...manifest } = config!;
       input = { manifest, expected_active_revision: base };
     } else if (draft) {
       input = { draft_id: draft.id, draft_version: draft.version, expected_revision: base };
     } else {
-      input = { manifest: JSON.parse(text), expected_revision: base };
+      input = { manifest: config, expected_revision: base };
     }
     const publication = await (consoleMode ? consoleMutation('apply', input) : api<Row>('/publish', 'POST', input));
     setResult(publication);
     if (consoleMode && publication.revision_id) { setBase(publication.revision_id); setDirty(false); }
     await runtime.reload(); setRefresh(v => v + 1);
+    try { await readActive(); } catch (e) { setActive(undefined); setError('已收到发布结果，请重新读取生效配置。' + String(e)); }
   }
 
   return <Page title="配置、草稿与发布" description="草稿不等于生效配置；发布固定版本，冲突不会静默覆盖。">
-    <PlanPreviewCard readOnly={readOnly} />
+    <Typography.Paragraph><Link to="/plan">试算已生效的路由</Link> · <Link to="/secrets">查看凭据版本</Link></Typography.Paragraph>
     <ErrorBox error={error || runtime.error || capabilities.error} />
-    <Alert type="info" message={`当前模型服务可发布算法：${(capabilities.data.service_algorithms ?? []).join('、') || '尚未读取'}`} description="未实现的新版算法由 Core 拒绝发布为服务；旧独立路由不代表新版算法已完成。" />
+    <Alert type="info" message={`当前模型服务可发布算法：${(capabilities.data.service_algorithms ?? []).join('、') || '尚未读取'}`}
+      description={consoleMode ? '编辑表单和高级 JSON 会更新同一份配置。请先校验，再检查版本差异。' : '保存草稿或直接发布时，平台会从模型服务目录固定启用的服务。先保存草稿再校验，可核对将要发布的服务与预算。'} />
     {readOnly && <Alert type="info" message="Platform 托管模式：Console 只读，修改由 Platform 发布。" />}
     {consoleMode && runtime.data.persistent_state === false && <Alert type="warning" message="未启用持久状态：运行修改在重启后不恢复，也没有持久操作回执。"/>}
     {consoleMode && pending && <Card title="上次操作结果待核实" className="section"><Typography.Paragraph>操作 {pending.kind} · {pending.id}</Typography.Paragraph>
@@ -139,11 +191,11 @@ export function Runtime() {
       <Space wrap><Button disabled={busy} onClick={() => perform(() => resolveConsoleOperation(false))}>查询操作回执</Button>
         <Button disabled={busy || readOnly} onClick={() => modal.confirm({ title: '核实并阻止尚未开始的操作？', content: '已结束则读取回执；未开始则在当前运行版本下写取消墓碑。不会回滚已生效配置。', onOk: () => perform(() => resolveConsoleOperation(true)) })}>核实并结束待定操作</Button></Space>
     </Card>}
-    <Space wrap className="toolbar">
+    <Space wrap className="toolbar section">
       <Tag>运行版本：{runtime.data.revision_id ?? '尚未读取'}</Tag>
-      <Button disabled={busy} onClick={() => replaceEditor(loadCurrent)}>读取当前配置</Button>
+      <Button disabled={busy || !!pending} onClick={() => replaceEditor(loadCurrent)}>读取当前配置</Button>
       <Button onClick={runtime.reload}>刷新状态</Button>
-      {!consoleMode && <DraftPicker refresh={refresh} onLoad={id => replaceEditor(() => loadDraft(id))} />}
+      {!consoleMode && <DraftPicker busy={busy} refresh={refresh} onLoad={id => replaceEditor(() => loadDraft(id))} />}
       <Button danger disabled={readOnly || busy || Boolean(pending) || !runtime.data.previous_revision}
         onClick={() => modal.confirm({ title: '回滚到前一运行版本？', content: '不回滚账号、Key 或已发生用量。', onOk: () => perform(async () => {
           setResult(await (consoleMode ? consoleMutation('rollback', { expected_active_revision: runtime.data.revision_id }) : api<Row>('/rollback', 'POST', { expected_revision: runtime.data.revision_id })));
@@ -152,42 +204,23 @@ export function Runtime() {
     </Space>
     {base && <Typography.Paragraph type="secondary">编辑基线：{base}{draft ? ` · 草稿版本 ${draft.version}` : ''}{dirty ? ' · 有未保存修改' : ''}</Typography.Paragraph>}
     {base && runtime.data.revision_id && base !== runtime.data.revision_id && <Alert type="warning" message="编辑基线与当前运行版本不同；请重新读取当前配置并合并修改，不要覆盖新版本。" />}
-    <Input.TextArea aria-label="运行配置 JSON" value={text} onChange={e => { setText(e.target.value); setDirty(true); }} rows={22} className="config-editor" readOnly={readOnly || busy || Boolean(pending)} />
-    <Space className="toolbar">
-      <Button disabled={!text || busy} onClick={() => perform(async () => setResult(await api<Row>('/validate', 'POST', JSON.parse(text))))}>校验配置</Button>
-      {!consoleMode && <Button disabled={!text || !base || busy} onClick={() => perform(saveDraft)}>保存草稿</Button>}
-      <Button type="primary" disabled={readOnly || !text || !base || busy || Boolean(pending) || Boolean(draft && dirty)}
+    <ConfigEditor text={text} config={config} active={active} error={parseError} locked={locked}
+      previousID={active?.revision_id === runtime.data.revision_id ? runtime.data.previous_revision : undefined}
+      onChange={value => { setText(value); setDirty(true); setResult(undefined); setError(''); }}/>
+    {issue && <Alert type="warning" message={issue}/>}
+    <Space wrap className="toolbar">
+      <Button disabled={!config || busy || !!pending} onClick={() => perform(async () => setResult(await api<Row>('/validate', 'POST', config)))}>校验配置</Button>
+      {!consoleMode && <Button disabled={!config || !!issue || !base || busy} onClick={() => perform(saveDraft)}>保存草稿</Button>}
+      <Button type="primary" disabled={locked || !config || !!issue || !base || conflict || result?.valid === false || Boolean(draft && dirty)}
         onClick={() => modal.confirm({ title: '发布到 Core？', content: '新请求使用新版本；旧请求继续使用已固定视图。', onOk: () => perform(publish) })}>发布到 Core</Button>
     </Space>
-    {result && <Card className="section"><JSONView value={result} /></Card>}
-    {!consoleMode && <ReleaseHistory key={refresh} />}
+    {result && <Card className="section">
+      <Alert type={result.valid === false ? 'error' : 'info'} showIcon
+        message={result.valid === false ? '校验未通过' : result.valid === true ? '校验通过' : result.status ? (stateLabels[result.status] ?? result.status) : '已保存草稿'}
+        description={result.error || result.error_code || result.message || result.revision_id || result.revision || result.revision_digest || result.id}/>
+      {result.problems?.map((problem: string) => <Typography.Paragraph key={problem}>{problem}</Typography.Paragraph>)}
+      <details><summary>查看完整回执</summary><JSONView value={result}/></details>
+    </Card>}
+    {!consoleMode && <ReleaseHistory key={refresh} active={active} />}
   </Page>;
-}
-
-function PlanPreviewCard({ readOnly }: { readOnly: boolean }) {
-  const [model, setModel] = useState('');
-  const [body, setBody] = useState('{"messages":[{"role":"user","content":"hello"}]}');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const [plan, setPlan] = useState<Row>();
-  const [preview, setPreview] = useState<Row>();
-  async function run(endpoint: 'plan' | 'preview') {
-    setBusy(true); setError('');
-    try {
-      const payload = { model, body: JSON.parse(body) };
-      const data = await api<Row>('/' + endpoint, 'POST', payload);
-      if (endpoint === 'plan') { setPlan(data); } else { setPreview(data); }
-    } catch (e) { setError(String(e)); } finally { setBusy(false); }
-  }
-  return <Card title="路由试算" className="section" extra={<Space wrap>
-    <Input aria-label="试算 model ID" style={{ width: 220 }} placeholder="xrouter/auto" value={model} onChange={e => setModel(e.target.value)} />
-    <Button disabled={!model || busy} onClick={() => run('plan')}>Plan（零调用）</Button>
-    <Button disabled={!model || busy || readOnly} onClick={() => run('preview')}>Preview（可能产生 Judge 用量）</Button>
-  </Space>}>
-    <ErrorBox error={error} />
-    <Typography.Paragraph type="secondary">plan 零上游调用；preview 只执行获准的 Judge probe，不调用最终答题模型。托管 Console 不允许 preview。</Typography.Paragraph>
-    <Input.TextArea aria-label="试算请求 JSON" value={body} onChange={e => setBody(e.target.value)} rows={4} />
-    {plan && <Card type="inner" title="Plan 结果" className="section"><JSONView value={plan} /></Card>}
-    {preview && <Card type="inner" title="Preview 结果（含 Judge 轨迹）" className="section"><JSONView value={preview} /></Card>}
-  </Card>;
 }
