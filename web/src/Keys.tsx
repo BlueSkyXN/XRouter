@@ -34,7 +34,7 @@ function AppKeys({ app, onBusy }: { app: Row; onBusy: (busy: boolean) => void })
       {!app.enabled && <Alert type="warning" message="应用已停用，新请求会被拒绝。"/>}
       {!blocked && (allowed.length ? <Space wrap>{allowed.map(s => <Tag key={s.id}>{s.name} · {s.id}</Tag>)}</Space> :
         <Alert type="info" message="应用当前没有可用服务。可先创建继承应用授权的 Key，管理员授权后才能调用。"/>)}
-      <Form form={form} className="section" layout="vertical" disabled={blocked} initialValues={{ max_inflight: 10 }}
+      <Form name="create-key" form={form} className="section" layout="vertical" disabled={blocked} initialValues={{ max_inflight: 10 }}
         onFinish={values => perform(async () => {
           if (values.services?.some((id: string) => !allowed.some(s => s.id === id))) throw new Error('授权已变化，请重新选择服务范围');
           const out = await api<Row>('/keys', 'POST', { ...values, max_inflight: integer(values.max_inflight, 1), app_id: app.id });
@@ -69,7 +69,7 @@ function AppKeys({ app, onBusy }: { app: Row; onBusy: (busy: boolean) => void })
     ]}/>
     {editing && <Modal title={'修改并发 · ' + editing.name} open footer={null} onCancel={() => setEditing(undefined)}>
       <ErrorBox error={error}/>
-      <Form layout="vertical" initialValues={{ max_inflight: editing.max_inflight }}
+      <Form name="edit-key" layout="vertical" initialValues={{ max_inflight: editing.max_inflight }}
         onFinish={v => patch(editing.id, { max_inflight: integer(v.max_inflight, 1) })}>
         <WholeNumber name="max_inflight" label="Key 并发上限" min={1} required/>
         <Button htmlType="submit" type="primary" loading={busy}>保存并发</Button>

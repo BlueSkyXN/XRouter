@@ -3,6 +3,7 @@ import { Alert, App, Button, Card, Collapse, Empty, Form, Input, InputNumber, Mo
 import { api, consoleMode } from './api';
 import { Change, changes, isObject, setField } from './manifest';
 import { Field, fieldGroups, Group, resourceNames } from './resourceFields';
+import { integer } from './resourceInput';
 import { ErrorBox, Row } from './shared';
 
 type EditProps = { config: Row; locked: boolean; update: (config: Row) => void };
@@ -10,6 +11,7 @@ export type Revision = { revision_id: string; manifest: Row };
 
 function EditorField({ spec, row, apply }: { spec: Field; row: Row; apply: (row: Row) => void }) {
   const { key, title, control, options } = spec;
+  const [inputError, setInputError] = useState('');
   const path = key.split('.');
   const value = path.reduce((object, part) => object?.[part], row as any) ?? (key === 'kind' ? row.type : undefined);
   const change = (next: unknown) => {
@@ -23,11 +25,17 @@ function EditorField({ spec, row, apply }: { spec: Field; row: Row; apply: (row:
     (value != null && (many ? !Array.isArray(value) || value.some(x => typeof x !== 'string') : typeof value === 'object'));
   const label = <>{title} <Typography.Text type="secondary" className="field-key">{key}</Typography.Text></>;
   const choices = (Array.isArray(options) ? options : []).filter(v => typeof v === 'string').map(v => ({ value: v, label: v }));
-  return <Form.Item label={label} className={control === 'prompt' ? 'wide-field' : undefined}>
+  return <Form.Item label={label} validateStatus={inputError ? 'error' : undefined} help={inputError || undefined}
+    className={control === 'prompt' ? 'wide-field' : undefined}>
     {malformed ? <Alert type="warning" message="请在高级 JSON 中检查字段类型"/> :
       control === 'boolean' ? <Select aria-label={title} value={value == null ? undefined : String(value)} allowClear placeholder="沿用默认值"
         onChange={v => change(v === undefined ? undefined : v === 'true')} options={[{ label: '是', value: 'true' }, { label: '否', value: 'false' }]}/> :
-      control === 'integer' || control === 'number' ? <InputNumber aria-label={title} value={value} min={0} max={Number.MAX_SAFE_INTEGER} precision={control === 'integer' ? 0 : undefined} onChange={change}/> :
+      control === 'integer' ? <Input aria-label={title} inputMode="numeric" value={value ?? ''} onChange={event => {
+        const input = event.target.value;
+        try { change(input === '' ? undefined : integer(input)); setInputError(''); }
+        catch { setInputError('超出非负安全整数范围，已保留原值'); }
+      }}/> :
+      control === 'number' ? <InputNumber aria-label={title} value={value} onChange={change}/> :
       control === 'prompt' ? <Input.TextArea aria-label={title} value={value ?? ''} rows={3} onChange={e => change(e.target.value)}/> :
       control === 'text' ? <Input aria-label={title} value={value ?? ''} onChange={e => change(e.target.value)}/> :
       <Select aria-label={title} value={value ?? undefined} showSearch allowClear options={choices} mode={many ? control === 'tags' ? 'tags' : 'multiple' : undefined}
@@ -86,7 +94,7 @@ function ResourcesEditor({ config, locked, update }: EditProps) {
         options={Object.entries(resourceNames).map(([value, label]) => ({ value, label }))}/>
       <Select className="resource-select" aria-label="资源 ID" placeholder="还没有资源" value={id} showSearch
         options={ids.map(value => ({ value, label: value }))} onChange={v => { setSelected(v); setError(''); }}/>
-      <Button disabled={disabled} onClick={() => setAdding(true)}>新增资源</Button>
+      <Button disabled={disabled || !isObject(items)} onClick={() => setAdding(true)}>新增资源</Button>
       <Button disabled={disabled || !id} danger onClick={() => modal.confirm({ title: '从编辑中的配置移除 ' + id + '？',
         content: '请同步调整引用并重新校验。发布前不影响运行版本。', onOk: () => save(id) })}>移除资源</Button>
     </Space>
@@ -116,6 +124,7 @@ export function DiffTable({ before, after, label }: { before: Row; after: Row; l
   const rows = changes(before, after);
   return <>
     <Typography.Paragraph>{label} · {rows.length} 项差异</Typography.Paragraph>
+    <Typography.Paragraph type="secondary">按 JSON Pointer 显示字段路径，ID 中的 / 写作 ~1，~ 写作 ~0。认证头和内联凭据等内容已隐藏。</Typography.Paragraph>
     <Table<Change> rowKey="path" dataSource={rows} size="small" scroll={{ x: 700 }} locale={{ emptyText: '两个版本内容一致' }} columns={[
       { title: '变化', dataIndex: 'action', width: 80 }, { title: '字段路径', dataIndex: 'path', width: '36%' },
       { title: '原值', dataIndex: 'before' }, { title: '新值', dataIndex: 'after' },
