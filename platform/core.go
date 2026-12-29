@@ -128,6 +128,10 @@ func (s *Server) validateManifest(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err.Error())
 		return
 	}
+	if err := s.serviceManifest(manifest); err != nil {
+		fail(w, 500, "无法读取服务定义")
+		return
+	}
 	out, status, err := s.core(r.Context(), "POST", "/admin/v1/validate", manifest)
 	if err != nil {
 		fail(w, 502, err.Error())

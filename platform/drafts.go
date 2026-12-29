@@ -43,7 +43,9 @@ func validatePersistableManifest(manifest map[string]any) error {
 }
 
 func (s *Server) serviceManifest(manifest map[string]any) error {
-	services, err := queryMaps(s.db, "SELECT id,route_id,targets,max_calls FROM services WHERE enabled=1")
+	services, err := queryMaps(s.db, `SELECT id,route_id,targets,max_calls,max_parallel,max_probe_calls,
+		max_background_calls,deadline_ms,max_intermediate_bytes,max_request_cost_milli
+		FROM services WHERE enabled=1`)
 	if err != nil {
 		return err
 	}
@@ -53,7 +55,17 @@ func (s *Server) serviceManifest(manifest map[string]any) error {
 		if json.Unmarshal([]byte(svc["targets"].(string)), &targets) != nil {
 			return fmt.Errorf("服务目标格式无效")
 		}
-		compiled[svc["id"].(string)] = map[string]any{"route": svc["route_id"], "targets": targets, "max_calls": svc["max_calls"]}
+		spec := map[string]any{"route": svc["route_id"], "targets": targets, "max_calls": svc["max_calls"]}
+		for _, key := range []string{"max_parallel", "max_probe_calls", "max_background_calls", "deadline_ms", "max_intermediate_bytes", "max_request_cost_milli"} {
+			value, ok := svc[key].(int64)
+			if !ok || value < 0 {
+				return fmt.Errorf("服务预算 %s 格式无效", key)
+			}
+			if value > 0 {
+				spec[key] = value
+			}
+		}
+		compiled[svc["id"].(string)] = spec
 	}
 	manifest["services"] = compiled
 	return nil

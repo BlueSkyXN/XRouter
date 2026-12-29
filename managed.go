@@ -73,11 +73,11 @@ func (c Config) validateManaged() []string {
 		if len(svc.Targets) == 0 || svc.MaxCalls <= 0 || svc.MaxCalls > 1024 {
 			p = append(p, fmt.Sprintf("service %q requires explicit targets and max_calls in 1..1024", id))
 		}
-		if svc.MaxParallel > svc.MaxCalls {
-			p = append(p, fmt.Sprintf("service %q max_parallel cannot exceed max_calls", id))
+		if svc.MaxParallel < 0 || svc.MaxParallel > svc.MaxCalls {
+			p = append(p, fmt.Sprintf("service %q max_parallel must be within 0..max_calls", id))
 		}
-		if svc.MaxProbeCalls > svc.MaxCalls || svc.MaxBackgroundCalls > svc.MaxCalls {
-			p = append(p, fmt.Sprintf("service %q probe/background budgets cannot exceed max_calls", id))
+		if svc.MaxProbeCalls < 0 || svc.MaxBackgroundCalls < 0 || svc.MaxProbeCalls > svc.MaxCalls || svc.MaxBackgroundCalls > svc.MaxCalls {
+			p = append(p, fmt.Sprintf("service %q probe/background budgets must be within 0..max_calls", id))
 		}
 		if svc.DeadlineMS > 600000 || svc.DeadlineMS < 0 {
 			p = append(p, fmt.Sprintf("service %q deadline_ms must be within 0..600000", id))

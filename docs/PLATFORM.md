@@ -1,6 +1,6 @@
 # Platform 与 Console：当前实现
 
-这是分阶段实现中的本地基础，不是完整 M0–M5 交付。剩余项见 [实施状态](IMPLEMENTATION_STATUS.md)。
+Core 可独立提供路由和 Console。需要通过团队、项目和应用管理模型服务时，再启动 Platform。有关版本差异和待验范围，见[实施状态](IMPLEMENTATION_STATUS.md)。
 
 ## 构建与验证
 
@@ -12,6 +12,7 @@ make build-platform-web        # Platform + Web
 make test-platform
 make smoke-console             # 含 UI 的 Core 独立闭环，无 Platform/SQLite
 make smoke-recovery            # 两个临时进程的强杀、ACK 与排空演练，macOS/Linux
+make smoke-restore             # 在新目录接续运行版本、凭据、游标和未确认事件
 make check-product             # Core / Platform / web / mock 集成
 ```
 
@@ -85,19 +86,24 @@ Console 使用独立密码和 HttpOnly cookie，不向浏览器提供 Admin bear
 
 1. 创建团队、项目、应用；按需要创建用户并添加团队成员。
 2. 创建上游凭据版本，把返回 ID 写入 Account 的 `credential_ref.secret`。
-3. 当前通过完整 JSON 编辑资源和 Route。创建平台模型服务，填写 Route、允许的 Target 和 max_calls。
+3. 在服务目录绑定 Route，选择允许的 Target，设置调用上限及可选的单请求预算。资源表单和高级 JSON 编辑同一份配置。
 4. 团队授权服务，再授权应用；创建应用 Key，Key 的服务范围只能进一步缩小。
 5. 读取完整配置和当前 revision，校验并保存草稿。保存时固定启用的模型服务；发布指定草稿 ID/版本，强制 CAS 并回读，不重新合并之后编辑的服务。
 6. 应用用平台 Key 和公开服务 ID 调用 Chat/Responses；查看每次实际尝试与已知/未知用量。
 7. 已发布账号可显式发现 `/models`；结果不自动保存。Target 的连接测试必须确认可能产生用量，只发送一次固定短请求，不自动重试。
 8. 轮换时先创建新凭据版本，再保存/发布引用；回滚恢复旧运行版本及凭据，Key 和历史消耗不变。Key 禁用可恢复，回收永久删除验证摘要并保留历史消耗。
 
-当前 `services` 只允许绑定达到已实现契约的 `direct_v1`：一个固定 Target，不能附带
-fallback、Judge、Flow、shadow、listener 或其他多模型编排。Core 的启动/validate/apply
-均执行门禁，Platform 不复制算法判定。没有绑定为服务的旧独立路由暂留作运行基线，
-不是已经完成新版算法；后续 M2/M3 完成相应路径后才能扩展可发布清单。
-这是开发阶段的服务契约收紧：已有服务绑定旧 Auto/MoV 的活动或回滚配置将被拒绝校验/恢复。
-升级前应核对服务绑定并保留完整旧状态备份，不要删除历史文件来绕过门禁。
+服务可以绑定符合 Core 发布条件的 `direct_v1`、`auto_v1` 和 `mov_v2`。先查 `GET /api/capabilities` 中对应路由的检查结果，再校验准备发布的完整配置。旧版独立路由能执行时，也要另行确认它是否可以发布为服务。Core 在启动、校验和应用配置时检查所有角色实际可用的目标范围。
+
+服务预算由服务目录维护。创建和修改服务时可设置以下整数。修改时只提交变化的字段；降低调用上限时要同时降低超过新上限的并行、探测和后台上限。请求校验与保存新草稿都读取当前目录，已保存的草稿版本保留原值。调整预算后要重新保存、核对并发布新草稿，才会对后续推理生效。
+
+| 字段 | 取值 |
+|---|---|
+| `max_calls` | 1 到 1,024，创建时省略默认为 32 |
+| `max_parallel`、`max_probe_calls`、`max_background_calls` | 0 到 `max_calls`，0 沿用 Core 缺省规则 |
+| `deadline_ms` | 0 到 600,000 毫秒，0 沿用 Core 缺省规则 |
+| `max_intermediate_bytes` | 0 到 1 GiB，0 沿用 Core 缺省规则 |
+| `max_request_cost_milli` | 非负整数，单位为千分之一计价货币，0 不设单请求成本上限 |
 
 `quota=null` 表示该层不附加限制，0 表示禁止消耗；按已保存组织时区（默认 Asia/Shanghai）的自然月、**每次实际尝试开始月份**归集。
 终态跨月/迟到不改变该尝试的归属；同一业务请求的不同尝试若在不同月份开始，会分别计入对应月份，
@@ -117,6 +123,7 @@ Platform 显式拒绝客户端 `X-XRouter-*` 调度头和正文/extra_body 的 `
 | Core Admin 接口 | 行为 |
 |---|---|
 | `GET /admin/v1/capabilities` | `xrouter.capabilities.v1`；可发布服务算法及当前 Route 的门禁结果 |
+| `GET /admin/v1/runtime/previous` | 当前可回滚前驱的 `revision_id` 与脱敏的 `manifest`，无前驱返回 404 |
 | `GET /admin/v1/runtime/operations/{id}` | 持久 `xrouter.operation.v1` 回执；404 只代表尚未观测，不代表未执行 |
 | `POST /admin/v1/runtime/operations/{id}/cancel` | `{expected_active_revision}`；已结束则返回回执，未观测则 CAS 写取消墓碑，阻止迟到提交；不回滚配置 |
 | `GET /admin/v1/secrets` | 仅凭据元数据 |
@@ -143,7 +150,9 @@ Platform 显式拒绝客户端 `X-XRouter-*` 调度头和正文/extra_body 的 `
 | `POST /api/rollback` | `{expected_revision}`；回滚到 Core 前驱版本 |
 | `GET /api/releases` | 发布意图、结果、运行版本及草稿版本 |
 | `POST /api/releases/{id}/resolve` | `{confirm:true,expected_revision}`；管理员显式核实/结束待定操作，不重新 apply |
-| `GET /api/upstreams/{resource}` | resource 为 accounts 或 targets，只读当前已发布资源 |
+| `GET /api/memberships?team_id=…` | 管理员和该团队管理员读取成员标识、用户名与启停状态 |
+| `GET /api/grants?team_id=…`、`GET /api/grants?app_id=…` | 指定一个团队或应用，返回各项 `service_id` 和 `effective`。管理者可核对上级授权撤回后仍在目录中的分配；普通成员只看到有效项 |
+| `GET /api/upstreams/{resource}` | 管理员只读已发布的账号、目标或健康状态，分别使用 accounts、targets、health |
 | `POST /api/accounts/{id}/discover-models`、`POST /api/targets/{id}/test` | 管理员调用 Core 对应发现/测试接口 |
 | `DELETE /api/keys/{id}` | 仅有该应用管理权限的会话可回收 Key |
 | `DELETE /api/secrets/{id}` | 平台管理员请求 Core 删除未引用凭据版本，先持久审计意图；Core 仍保护保留版本的引用 |
@@ -152,8 +161,7 @@ Platform 显式拒绝客户端 `X-XRouter-*` 调度头和正文/extra_body 的 `
 
 Console 的运行概览展示 active/previous revision、持久化状态、六类生效资源数量、租约计数、
 日志空间/待终结数及账号观测。没有样本明确标记“尚无样本”，不把初始健康值当作调用验证。
-资源目录按选中页读取 Provider、Account、Model、Target、Pool、Route；编辑仍走完整 manifest，
-算法专用表单和版本差异属于后续 M4，不用 Pool/Flow 名称暗示新版算法已完成。
+资源目录按选中页读取 Provider、Account、Model、Target、Pool、Route。可以用表单和高级 JSON 核对同一份 manifest，比较当前配置、草稿和仍可回滚的前一版。调用详情按 `request_id` 追踪实际尝试，已记录的 `plan_id` 和 `node_id` 可用于区分同一目标的多次执行。旧记录没有节点标识时保留为空。
 
 独立部署在启动配置中设置 `mode=standalone`、`admin.enabled`、`console.enabled`、独立 Admin Key
 和 Console password 环境变量。可恢复调用检索还需要 `journal.enabled=true` 与 `server.state_dir`；
@@ -219,7 +227,7 @@ summary 覆盖整个筛选范围，不受分页影响；已知总量、估算总
 
 源 producer 改变、Core 回退到游标之前、本地游标落到 Core 已确认范围之外、记录缺口或冲突时，
 归集报错且不自动切换或跳过。需核对匹配的 Core 状态与 Platform 数据库备份；不要手改游标补零。
-当前尚没有通用跨备份缺口修复工具，完整备份回迁演练属于后续 TASK-23。
+按[恢复指引](RESTORE.md)核对同一批次的 Core 状态和 Platform 数据。运行 `make smoke-restore` 可用合成数据演练迁至新目录、重启、补拉和回滚。缺失的未归集记录不能从汇总数还原。
 
 ## 权限与操作审计
 
@@ -289,5 +297,5 @@ Platform 推理头为 `X-XRouter-Context: base64url(json).base64url(hmac)`，HMA
 - 未确认日志不覆盖；空间不足暂停新派发。普通诊断事件仍为有界内存记录。
 - Core ACK 只回收可删除的连续段前缀：最早待完成尝试所在段及其后缀一起保留，避免丢掉同段其他尝试的后续终态。删除失败同样停止回收后续段，磁盘压力可能因此持续。
 - Core 重启拒绝未确认序号缺口、超长/损坏记录、已有段但缺少 producer 状态；只截去末段未完成的短尾记录，并以 interrupted/unknown 结束未完成尝试。I/O 失败后停止新派发，修复存储后重启恢复，不重试模型。
-- SQLite 已有 v1→v2→v3→v4→v5→v6 事务迁移；v3 增加发布回执，v4 增加审计与 admin_operations，v5 增加不可复用明细分页 ID 和事件进度字段，v6 固定组织时区，原始记录/period 不变。旧审计保持 legacy；新于 v6 的库拒绝启动。完整备份工具、用量保留期清理尚未完成。
+- Platform 启动时在事务内顺序迁移 SQLite，拒绝新于 v10 的库。v3 至 v6 依次增加发布回执、管理审计、稳定分页和组织时区，原始月份保持不变。v7 增加评测登记，v8 增加历史用量汇总，v9 增加[评测执行及尝试证据](EVALUATIONS.md)，v10 补齐模型服务的请求预算。旧服务保留原调用上限，其余预算默认值为 0。升级前保留匹配的成套备份。
 - 未验证生产部署、真实供应商质量或费用、Docker、跨平台原生运行。

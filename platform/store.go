@@ -114,6 +114,16 @@ CREATE TABLE eval_attempts(
 );
 INSERT INTO schema_migrations(version) VALUES(9);`
 
+// 旧服务只有 max_calls，其余限制保持原来的 Core 缺省行为。
+const migration10 = `
+ALTER TABLE services ADD COLUMN max_parallel INTEGER NOT NULL DEFAULT 0 CHECK(max_parallel BETWEEN 0 AND max_calls);
+ALTER TABLE services ADD COLUMN max_probe_calls INTEGER NOT NULL DEFAULT 0 CHECK(max_probe_calls BETWEEN 0 AND max_calls);
+ALTER TABLE services ADD COLUMN max_background_calls INTEGER NOT NULL DEFAULT 0 CHECK(max_background_calls BETWEEN 0 AND max_calls);
+ALTER TABLE services ADD COLUMN deadline_ms INTEGER NOT NULL DEFAULT 0 CHECK(deadline_ms BETWEEN 0 AND 600000);
+ALTER TABLE services ADD COLUMN max_intermediate_bytes INTEGER NOT NULL DEFAULT 0 CHECK(max_intermediate_bytes BETWEEN 0 AND 1073741824);
+ALTER TABLE services ADD COLUMN max_request_cost_milli INTEGER NOT NULL DEFAULT 0 CHECK(max_request_cost_milli >= 0);
+INSERT INTO schema_migrations(version) VALUES(10);`
+
 func openDB(path string) (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, err
@@ -150,7 +160,7 @@ func openDB(path string) (*sql.DB, error) {
 		db.Close()
 		return nil, err
 	}
-	if version > 9 {
+	if version > 10 {
 		tx.Rollback()
 		db.Close()
 		return nil, fmt.Errorf("database schema is newer than this Platform")
@@ -206,6 +216,13 @@ func openDB(path string) (*sql.DB, error) {
 	}
 	if version < 9 {
 		if _, err = tx.Exec(migration9); err != nil {
+			tx.Rollback()
+			db.Close()
+			return nil, err
+		}
+	}
+	if version < 10 {
+		if _, err = tx.Exec(migration10); err != nil {
 			tx.Rollback()
 			db.Close()
 			return nil, err

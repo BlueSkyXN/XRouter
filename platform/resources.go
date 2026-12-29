@@ -11,6 +11,7 @@ import (
 var resourceID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_./:-]{0,127}$`)
 
 type resourceInput struct {
+	serviceBudgetInput
 	ID          string   `json:"id"`
 	Name        string   `json:"name"`
 	Username    string   `json:"username"`
@@ -21,9 +22,39 @@ type resourceInput struct {
 	OwnerID     string   `json:"owner_id"`
 	RouteID     string   `json:"route_id"`
 	Targets     []string `json:"targets"`
-	MaxCalls    int      `json:"max_calls"`
 	Quota       *int64   `json:"quota"`
 	MaxInflight int      `json:"max_inflight"`
+}
+
+// PATCH 省略的字段不变，显式 0 清除该项的单独限制。
+type serviceBudgetInput struct {
+	MaxCalls             *int64 `json:"max_calls"`
+	MaxParallel          *int64 `json:"max_parallel"`
+	MaxProbeCalls        *int64 `json:"max_probe_calls"`
+	MaxBackgroundCalls   *int64 `json:"max_background_calls"`
+	DeadlineMS           *int64 `json:"deadline_ms"`
+	MaxIntermediateBytes *int64 `json:"max_intermediate_bytes"`
+	MaxRequestCostMilli  *int64 `json:"max_request_cost_milli"`
+}
+
+func (b serviceBudgetInput) columns() ([]string, []any) {
+	var columns []string
+	var values []any
+	for _, field := range []struct {
+		name  string
+		value *int64
+	}{
+		{"max_calls", b.MaxCalls}, {"max_parallel", b.MaxParallel},
+		{"max_probe_calls", b.MaxProbeCalls}, {"max_background_calls", b.MaxBackgroundCalls},
+		{"deadline_ms", b.DeadlineMS}, {"max_intermediate_bytes", b.MaxIntermediateBytes},
+		{"max_request_cost_milli", b.MaxRequestCostMilli},
+	} {
+		if field.value != nil {
+			columns = append(columns, field.name)
+			values = append(values, *field.value)
+		}
+	}
+	return columns, values
 }
 
 func queryMaps(db sqlReader, q string, args ...any) ([]map[string]any, error) {
@@ -123,6 +154,10 @@ func (s *Server) createResource(w http.ResponseWriter, r *http.Request, kind str
 		fail(w, 400, "名称、标识或配额无效")
 		return
 	}
+	if kind != "services" && in.serviceBudgetInput != (serviceBudgetInput{}) {
+		fail(w, 400, "只有模型服务可设置请求预算")
+		return
+	}
 	var err error
 	switch kind {
 	case "users":
@@ -177,11 +212,16 @@ func (s *Server) createResource(w http.ResponseWriter, r *http.Request, kind str
 			fail(w, 400, "服务必须绑定 Route 和允许的 Target")
 			return
 		}
-		if in.MaxCalls == 0 {
-			in.MaxCalls = 32
+		if in.MaxCalls == nil || *in.MaxCalls == 0 {
+			defaultLimit := int64(32)
+			in.MaxCalls = &defaultLimit
 		}
 		b, _ := json.Marshal(in.Targets)
-		_, err = tx.Exec("INSERT INTO services(id,name,route_id,targets,max_calls) VALUES(?,?,?,?,?)", in.ID, in.Name, in.RouteID, string(b), in.MaxCalls)
+		columns, values := in.columns()
+		// 列名来自固定字段表，数值全部经参数绑定。组合约束与写入在同一条语句检查。
+		args := append([]any{in.ID, in.Name, in.RouteID, string(b)}, values...)
+		_, err = tx.Exec("INSERT INTO services(id,name,route_id,targets,"+strings.Join(columns, ",")+
+			") VALUES(?,?,?,?"+strings.Repeat(",?", len(columns))+")", args...)
 	default:
 		fail(w, 404, "资源不存在")
 		return
@@ -198,6 +238,7 @@ func (s *Server) createResource(w http.ResponseWriter, r *http.Request, kind str
 func (s *Server) updateResource(w http.ResponseWriter, r *http.Request, kind string) {
 	id := r.PathValue("id")
 	var in struct {
+		serviceBudgetInput
 		Name        *string         `json:"name"`
 		Enabled     *bool           `json:"enabled"`
 		Quota       json.RawMessage `json:"quota"`
@@ -228,6 +269,16 @@ func (s *Server) updateResource(w http.ResponseWriter, r *http.Request, kind str
 	}
 	fields := []string{}
 	args := []any{}
+	if columns, values := in.columns(); len(columns) > 0 {
+		if kind != "services" {
+			fail(w, 400, "只有模型服务可设置请求预算")
+			return
+		}
+		for _, column := range columns {
+			fields = append(fields, column+"=?")
+		}
+		args = append(args, values...)
+	}
 	if in.Role != nil {
 		if kind != "users" || (*in.Role != "admin" && *in.Role != "team_admin" && *in.Role != "member") {
 			fail(w, 400, "角色无效")

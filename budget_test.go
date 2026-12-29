@@ -164,6 +164,9 @@ func TestBudgetServiceSpecValidation(t *testing.T) {
 			s.MaxParallel, s.MaxProbeCalls, s.MaxBackgroundCalls, s.DeadlineMS = 2, 1, 1, 30000
 		}, false},
 		{"parallel-over", func(s *ServiceSpec) { s.MaxParallel = 3 }, true},
+		{"parallel-negative", func(s *ServiceSpec) { s.MaxParallel = -1 }, true},
+		{"probe-negative", func(s *ServiceSpec) { s.MaxProbeCalls = -1 }, true},
+		{"background-negative", func(s *ServiceSpec) { s.MaxBackgroundCalls = -1 }, true},
 		{"probe-over", func(s *ServiceSpec) { s.MaxProbeCalls = 3 }, true},
 		{"background-over", func(s *ServiceSpec) { s.MaxBackgroundCalls = 5 }, true},
 		{"deadline-over", func(s *ServiceSpec) { s.DeadlineMS = 600001 }, true},

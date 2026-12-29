@@ -36,7 +36,7 @@ func TestSchemaMigrationPreservesExistingData(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version)
-	if name != "Old" || quota != 123 || capacity != 100 || version != 9 {
+	if name != "Old" || quota != 123 || capacity != 100 || version != 10 {
 		t.Fatal(name, quota, capacity, version)
 	}
 	db.Close()
