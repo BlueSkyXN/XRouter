@@ -214,13 +214,15 @@ Current cascade has no currency ledger. It deduplicates the full target chain an
 
 ### 9. Dual-path tool acting
 
-One model acts and can use tools. Optional `serial_listeners` can run reviewer-like side-channel checks after the primary answer; they do not revise the returned answer inline.
+With `dual_path_tool_acting_v2`, the fixed actor alone owns the tool conversation. The client executes tool calls. The actor can stream directly. Only route-configured `shadow_targets` act as posthoc observers. Each receives up to 4,000 characters of request text, at most 4,096 UTF-8 bytes of visible actor text, and flags for a tool call, refusal and truncation. These excerpts are transient. The observer receives no executable tools, actor call IDs or tool arguments. A target added only by request override receives the shadow task without the actor excerpt. Serial listeners require a complete response and cannot run with streaming Flow output.
 
 Use for: agentic tasks where tool execution should remain controlled.
 
 ### 10. Shadow evaluation
 
-Primary answer returns normally. Shadow targets run off to the side with runtime telemetry. Persisted normalized evaluation records and an independent evaluator are not yet implemented.
+The fixed primary of `shadow_evaluation_v1` can stream. This legacy flow is available to unbound routes. Shadow calls run asynchronously after the primary succeeds. Each distinct configured target other than the actual primary runs at most once. The scheduler applies the shadow count, background and total call limits, capacity, cost cap and remaining deadline. Background work has a 20-second ceiling. Missing capacity skips the attempt without changing the primary answer.
+
+Each side evaluation uses the existing bounded `EvaluationEvent` sink and links the primary and candidate attempt IDs, execution plan, duration, HTTP status, output size and observed usage. An undispatched candidate has no result ID. Usage can remain unknown. A completed side call does not assign an answer-quality verdict. The persistent call journal covers actual dispatches and stores no excerpts or tool content.
 
 Use for: model migration, regression sampling, route training data.
 
@@ -238,4 +240,4 @@ XRouter v5 keeps a `race` strategy family for provider/runtime anomalies such as
 The default boundary sequence is `516 + 518(n-1)`, but both start and step are route-level config values.
 For `race.selection: fastest_acceptable`, XRouter returns the first successful non-degraded attempt and cancels remaining attempts; comparison-based selections still wait for all results.
 
-See [Race details](DEGRADATION_GUARD_AND_RACE.md) and [current/target Race contracts](design/05_RACE_AND_ACCEPTANCE.md). All current MoA/MoV wrappers require stream=false. The [flow chapter](design/04_FLOW_CONTRACTS.md) spells out partial/failure behavior and remaining requirements for all ten flows.
+See [Race details](DEGRADATION_GUARD_AND_RACE.md) and [streaming compatibility](OPENAI_COMPATIBILITY.md#explicit-streaming-flows) for the current selection and writer rules. The [flow chapter](design/04_FLOW_CONTRACTS.md) preserves the design goals and historical behavior.

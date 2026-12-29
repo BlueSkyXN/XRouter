@@ -23,7 +23,7 @@ func movPrimaryTargets(route RouteConfig) []string {
 
 func (s *Server) handleMoVChat(w http.ResponseWriter, r *http.Request, body map[string]any, decision RouteDecision) {
 	if getBool(body, "stream") {
-		writeError(w, http.StatusBadRequest, "unsupported_streaming", "MoV routes require stream=false in this implementation")
+		s.handleMoVStream(w, r, body, decision, APIChat)
 		return
 	}
 	res, err := s.executeMoVChat(r.Context(), r, body, decision)
@@ -37,7 +37,7 @@ func (s *Server) handleMoVChat(w http.ResponseWriter, r *http.Request, body map[
 	}
 	if res.Status >= 200 && res.Status < 300 {
 		res.Body = addXRouterBodyMetadata(res.Body, decision.RouteName, res.TargetName, res.Target.Model)
-		s.launchShadowCalls(r, body, decision, APIChat, res.TargetName)
+		s.launchShadowCalls(r, body, decision, APIChat, res)
 		res = s.runSerialListeners(r.Context(), r, body, decision, APIChat, res)
 	}
 	s.writeUpstreamResult(w, decision, res)
@@ -45,8 +45,23 @@ func (s *Server) handleMoVChat(w http.ResponseWriter, r *http.Request, body map[
 
 func (s *Server) handleMoVResponses(w http.ResponseWriter, r *http.Request, body map[string]any, decision RouteDecision) {
 	if getBool(body, "stream") {
-		writeError(w, http.StatusBadRequest, "unsupported_streaming", "MoV Responses shim requires stream=false")
+		s.handleMoVStream(w, r, body, decision, APIResponses)
 		return
+	}
+	if decision.Route.Flow == "dual_path_tool_acting_v2" || decision.Route.Flow == "shadow_evaluation_v1" {
+		primary := firstAvailable(decision.Route.Target, decision.Route.Candidates, []string{decision.Route.Aggregator})
+		if primary != "" && s.supportsProtocol(primary, APIResponses) {
+			decision.TargetNames = []string{primary}
+			res := s.callWithFallback(r.Context(), body, decision, APIResponses, r)
+			if res.Err != nil || res.Status < 200 || res.Status >= 300 {
+				s.writeResponsesFailure(w, decision, res)
+				return
+			}
+			s.launchShadowCalls(r, body, decision, APIResponses, res)
+			res = s.runSerialListeners(r.Context(), r, body, decision, APIResponses, res)
+			s.writeUpstreamResult(w, decision, res)
+			return
+		}
 	}
 	if body["previous_response_id"] != nil || body["conversation"] != nil {
 		writeError(w, http.StatusBadRequest, "unsupported_state", "MoV Responses shim cannot handle previous_response_id or conversation")
@@ -77,7 +92,8 @@ func (s *Server) handleMoVResponses(w http.ResponseWriter, r *http.Request, body
 		return
 	}
 	wrappedResult := UpstreamResult{TargetName: chatRes.TargetName, Target: chatRes.Target, Status: http.StatusOK, Headers: map[string]string{"Content-Type": "application/json"}, Body: wrapped, Duration: chatRes.Duration}
-	s.launchShadowCalls(r, body, decision, APIResponses, chatRes.TargetName)
+	wrappedResult.Headers["x-xrouter-responses-shim"] = "true"
+	s.launchShadowCalls(r, chatBody, decision, APIChat, chatRes)
 	wrappedResult = s.runSerialListeners(r.Context(), r, body, decision, APIResponses, wrappedResult)
 	s.writeUpstreamResult(w, decision, wrappedResult)
 }
@@ -203,51 +219,52 @@ func (s *Server) movParallelSynthesize(ctx context.Context, r *http.Request, bod
 // 默认要求全部必要 reference 成功；只有显式 quorum>0 才允许不足全员；
 // 失败/取消的 reference 不能当作空文本参考参与聚合；reducer 唯一。
 func (s *Server) movParallelSynthesizeV2(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
-	route := decision.Route
+	route, err := synthesisRoute(decision.Route)
+	if err != nil {
+		return UpstreamResult{}, err
+	}
+	refs := s.collectReferences(ctx, r, body, route, decision.RouteName+"/synthesize-v2")
+	usable, err := synthesisQuorum(route, refs)
+	if err != nil {
+		return UpstreamResult{}, err
+	}
+	aggBody := buildAggregatorBody(body, route, usable)
+	d := decision
+	d.TargetNames = uniqueStrings(append([]string{route.Aggregator}, route.Fallbacks...))
+	return s.callWithFallback(ctx, aggBody, d, APIChat, withFlowNode(r, "aggregate", "reducer")), nil
+}
+
+func synthesisRoute(route RouteConfig) (RouteConfig, error) {
 	if len(route.References) == 0 {
 		route.References = route.Candidates
 	}
 	if route.Aggregator == "" {
-		if len(route.Fallbacks) > 0 {
-			route.Aggregator = route.Fallbacks[0]
-		}
-		if route.Aggregator == "" && len(route.Candidates) > 0 {
-			route.Aggregator = route.Candidates[0]
-		}
+		route.Aggregator = firstAvailable("", route.Fallbacks, route.Candidates)
 	}
 	if route.Aggregator == "" || len(route.References) == 0 {
-		return UpstreamResult{}, fmt.Errorf("parallel_synthesize_v2 requires aggregator and references/candidates")
+		return route, fmt.Errorf("parallel_synthesize_v2 requires aggregator and references/candidates")
 	}
-	refs := s.collectReferences(ctx, r, body, route, decision.RouteName+"/synthesize-v2")
-	successes, failed := 0, 0
-	for _, ref := range refs {
-		if ref.Err == "" && strings.TrimSpace(ref.Text) != "" {
-			successes++
-		} else {
-			failed++
-		}
+	if route.Quorum > len(route.References) {
+		return route, fmt.Errorf("parallel_synthesize_v2 quorum %d exceeds %d references", route.Quorum, len(route.References))
 	}
+	return route, nil
+}
+
+func synthesisQuorum(route RouteConfig, refs []referenceOutput) ([]referenceOutput, error) {
 	quorum := route.Quorum
 	if quorum <= 0 {
 		quorum = len(refs) // 默认全部必需
 	}
-	if quorum > len(refs) {
-		return UpstreamResult{}, fmt.Errorf("parallel_synthesize_v2 quorum %d exceeds %d references", quorum, len(refs))
-	}
-	if successes < quorum {
-		return UpstreamResult{}, fmt.Errorf("parallel_synthesize_v2 quorum unmet: %d of %d required references succeeded (%d failed)", successes, quorum, failed)
-	}
-	// 只把成功的参考交给 reducer；失败项以显式 ERROR 标注附加，不参与合成内容。
-	usable := make([]referenceOutput, 0, successes)
+	usable := make([]referenceOutput, 0, len(refs))
 	for _, ref := range refs {
 		if ref.Err == "" && strings.TrimSpace(ref.Text) != "" {
 			usable = append(usable, ref)
 		}
 	}
-	aggBody := buildAggregatorBody(body, route, usable)
-	d := decision
-	d.TargetNames = uniqueStrings(append([]string{route.Aggregator}, route.Fallbacks...))
-	return s.callWithFallback(ctx, aggBody, d, APIChat, r), nil
+	if len(usable) < quorum {
+		return nil, fmt.Errorf("parallel_synthesize_v2 quorum unmet: %d of %d required references succeeded (%d failed)", len(usable), quorum, len(refs)-len(usable))
+	}
+	return usable, nil
 }
 
 // movProposeCritiqueReviseV2 是 PCR 的新版契约（F05）：结构化多 critic 输出
@@ -260,7 +277,7 @@ func (s *Server) movProposeCritiqueReviseV2(ctx context.Context, r *http.Request
 	if draftTarget == "" || len(critics) == 0 {
 		return UpstreamResult{}, fmt.Errorf("propose_critique_revise_v2 requires a draft target and at least one critic")
 	}
-	draft := s.callTargetWithLease(ctx, draftTarget, APIChat, withSystem(body, "Produce a clear first draft."), r, WorkClassEssential)
+	draft := s.callTargetWithLease(ctx, draftTarget, APIChat, withSystem(body, "Produce a clear first draft."), withFlowNode(r, "propose", "proposer"), WorkClassEssential)
 	s.metrics.RecordResult(ctx, decision.RouteName+"/draft", draftTarget, draft)
 	if draft.Err != nil || draft.Status < 200 || draft.Status >= 300 {
 		return draft, nil
@@ -289,7 +306,7 @@ func (s *Server) movProposeCritiqueReviseV2(ctx context.Context, r *http.Request
 			defer func() { <-sem }()
 			cb := withSystem(body, "Critique this draft. Return JSON only: {\"issues\":[\"...\"]}.\n\nDRAFT:\n"+draftText)
 			cb["response_format"] = map[string]any{"type": "json_object"}
-			res := s.callTargetWithLease(ctx, critic, APIChat, cb, r, WorkClassEnhancement)
+			res := s.callTargetWithLease(ctx, critic, APIChat, cb, withFlowNode(r, fmt.Sprintf("critic_%d", i), "critic"), WorkClassEnhancement)
 			s.metrics.RecordResult(ctx, decision.RouteName+"/critic", critic, res)
 			out := critiqueOut{Target: critic}
 			if res.Err != nil || res.Status < 200 || res.Status >= 300 {
@@ -339,7 +356,7 @@ func (s *Server) movProposeCritiqueReviseV2(ctx context.Context, r *http.Request
 	finalBody := withSystem(body, "Revise the answer addressing every critique. Return only the final answer.\n\nDRAFT:\n"+draftText+"\n\nCRITIQUES:\n"+issueBlock.String())
 	d := decision
 	d.TargetNames = []string{reviser}
-	return s.callWithFallback(ctx, finalBody, d, APIChat, r), nil
+	return s.callWithFallback(ctx, finalBody, d, APIChat, withFlowNode(r, "revise", "reviser")), nil
 }
 
 // movSerialChainRelayV2 是串行链的新版契约（F06）：独立 stage ID，不对 Target
@@ -367,7 +384,7 @@ func (s *Server) movSerialChainRelayV2(ctx context.Context, r *http.Request, bod
 			}
 			currentBody = withSystem(body, fmt.Sprintf("Continue from the previous stage output. Improve it and return the best current answer.\n\nPREVIOUS OUTPUT:\n%s", textFromResult(last)))
 		}
-		last = s.callTargetWithLease(ctx, target, APIChat, currentBody, r, WorkClassEssential)
+		last = s.callTargetWithLease(ctx, target, APIChat, currentBody, withFlowNode(r, fmt.Sprintf("stage_%d", i), "stage"), WorkClassEssential)
 		s.metrics.RecordResult(ctx, stageID, target, last)
 	}
 	return last, nil
@@ -382,7 +399,7 @@ func (s *Server) movVerifyThenEscalateV2(ctx context.Context, r *http.Request, b
 	if primary == "" {
 		return UpstreamResult{}, fmt.Errorf("verify_then_escalate_v2 requires primary target")
 	}
-	primaryRes := s.callTargetWithLease(ctx, primary, APIChat, body, r, WorkClassEssential)
+	primaryRes := s.callTargetWithLease(ctx, primary, APIChat, body, withFlowNode(r, "primary", "primary"), WorkClassEssential)
 	s.metrics.RecordResult(ctx, decision.RouteName+"/primary", primary, primaryRes)
 	if primaryRes.Err != nil || primaryRes.Status < 200 || primaryRes.Status >= 300 {
 		return primaryRes, nil
@@ -404,7 +421,7 @@ func (s *Server) movVerifyThenEscalateV2(ctx context.Context, r *http.Request, b
 	verifyBody := withSystem(body, "Verify the following answer. Return JSON only: {\"verdict\":\"pass\"|\"fail\"|\"abstain\",\"reason\":\"...\"}.\n\nANSWER:\n"+primaryText)
 	verifyBody["response_format"] = map[string]any{"type": "json_object"}
 	verifyBody["temperature"] = 0
-	verifyRes := s.callTargetWithLease(ctx, verifier, APIChat, verifyBody, r, WorkClassEnhancement)
+	verifyRes := s.callTargetWithLease(ctx, verifier, APIChat, verifyBody, withFlowNode(r, "verify", "verifier"), WorkClassEnhancement)
 	s.metrics.RecordResult(ctx, decision.RouteName+"/verifier", verifier, verifyRes)
 	verdict := "abstain"
 	if verifyRes.Err == nil && verifyRes.Status >= 200 && verifyRes.Status < 300 {
@@ -441,7 +458,7 @@ func (s *Server) movVerifyThenEscalateV2(ctx context.Context, r *http.Request, b
 	finalBody := withSystem(body, fmt.Sprintf("The initial answer received verdict %q. Produce a stronger final answer.\n\nINITIAL ANSWER:\n%s\n\nVERIFIER:\n%s", verdict, primaryText, textFromResult(verifyRes)))
 	d := decision
 	d.TargetNames = []string{escalation}
-	return s.callWithFallback(ctx, finalBody, d, APIChat, r), nil
+	return s.callWithFallback(ctx, finalBody, d, APIChat, withFlowNode(r, "escalate", "escalation")), nil
 }
 
 // movCascadeBudgetV2 是级联的新版契约（F08）：默认 fresh retry（前一阶段答案
@@ -460,9 +477,9 @@ func (s *Server) movCascadeBudgetV2(ctx context.Context, r *http.Request, body m
 	freshBody := cloneJSONMap(body)
 	freshBody["stream"] = false
 	var last UpstreamResult
-	for _, target := range chain {
+	for i, target := range chain {
 		// fresh retry：每个阶段拿到原始请求，不带前序错误答案。
-		res := s.callTargetWithLease(ctx, target, APIChat, freshBody, r, WorkClassEssential)
+		res := s.callTargetWithLease(ctx, target, APIChat, freshBody, withFlowNode(r, fmt.Sprintf("stage_%d", i), "stage"), WorkClassEssential)
 		s.metrics.RecordResult(ctx, decision.RouteName+"/cascade", target, res)
 		last = res
 		if cascadeResultAcceptable(res, freshBody, route.Race) {
@@ -494,7 +511,7 @@ func (s *Server) movBestOfNV2(ctx context.Context, r *http.Request, body map[str
 	if nMin < 1 || nMax < nMin || nMax > 16 {
 		return UpstreamResult{}, fmt.Errorf("best_of_n_v2 requires 1 <= sample_min <= sample_max <= 16")
 	}
-	sample := func(batch int) []referenceOutput {
+	sample := func(offset, batch int) []referenceOutput {
 		out := make([]referenceOutput, batch)
 		var wg sync.WaitGroup
 		sem := make(chan struct{}, effectiveParallelism(route.Parallelism, batch))
@@ -512,7 +529,8 @@ func (s *Server) movBestOfNV2(ctx context.Context, r *http.Request, body map[str
 				defer func() { <-sem }()
 				// 独立采样：diversity 参数按采样序号分布，不复制同一请求。
 				sampleBody := buildReferenceBody(body, route, i)
-				res := s.callTargetWithLease(ctx, target, APIChat, sampleBody, r, WorkClassEssential)
+				req := withFlowNode(r, fmt.Sprintf("sample_%d", offset+i), "sample")
+				res := s.callTargetWithLease(ctx, target, APIChat, sampleBody, req, WorkClassEssential)
 				s.metrics.RecordResult(ctx, decision.RouteName+"/sample", target, res)
 				ref := referenceOutput{Target: target}
 				if t, ok := s.targetByName(target); ok {
@@ -559,14 +577,14 @@ func (s *Server) movBestOfNV2(ctx context.Context, r *http.Request, body map[str
 		}
 		return best, bestCount, usable
 	}
-	all := sample(nMin)
+	all := sample(0, nMin)
 	key, count, usable := tally(all)
 	for count*2 <= usable && len(all) < nMax {
 		add := nMax - len(all)
 		if add > 2 {
 			add = 2
 		}
-		all = append(all, sample(add)...)
+		all = append(all, sample(len(all), add)...)
 		key, count, usable = tally(all)
 	}
 	if usable == 0 {
@@ -590,7 +608,7 @@ func (s *Server) movBestOfNV2(ctx context.Context, r *http.Request, body map[str
 	aggBody := buildAggregatorBody(body, aggRoute, all)
 	d := decision
 	d.TargetNames = uniqueStrings(append([]string{agg}, route.Fallbacks...))
-	return s.callWithFallback(ctx, aggBody, d, APIChat, r), nil
+	return s.callWithFallback(ctx, aggBody, d, APIChat, withFlowNode(r, "majority_escalation", "reducer")), nil
 }
 
 // movHedgedRace 是 hedged 竞速（F10）：只派发一个主尝试；只有主尝试在
@@ -696,7 +714,7 @@ func (s *Server) movJudgeAfterRace(ctx context.Context, r *http.Request, body ma
 	}
 	judgeBody := map[string]any{"model": judgeTarget, "stream": false, "temperature": 0, "response_format": map[string]any{"type": "json_object"}, "messages": []any{map[string]any{"role": "user", "content": b.String()}}}
 	inheritProviderAPIKeys(judgeBody, body)
-	judgeRes := s.callTargetWithLease(ctx, judgeTarget, APIChat, judgeBody, r, WorkClassEnhancement)
+	judgeRes := s.callTargetWithLease(ctx, judgeTarget, APIChat, judgeBody, withFlowNode(r, "judge", "judge"), WorkClassEnhancement)
 	s.metrics.RecordResult(ctx, decision.RouteName+"/judge-after", judgeTarget, judgeRes)
 	if judgeRes.Err != nil || judgeRes.Status < 200 || judgeRes.Status >= 300 {
 		return res, nil // 弃权：保留 race 排名
@@ -780,7 +798,7 @@ func (s *Server) movParallelJudgeSelectV2(ctx context.Context, r *http.Request, 
 	}
 	judgeBody := map[string]any{"model": judgeTarget, "stream": false, "temperature": 0, "response_format": map[string]any{"type": "json_object"}, "messages": []any{map[string]any{"role": "user", "content": b.String()}}}
 	inheritProviderAPIKeys(judgeBody, body)
-	judgeRes := s.callTargetWithLease(ctx, judgeTarget, APIChat, judgeBody, r, WorkClassEnhancement)
+	judgeRes := s.callTargetWithLease(ctx, judgeTarget, APIChat, judgeBody, withFlowNode(r, "judge", "judge"), WorkClassEnhancement)
 	s.metrics.RecordResult(ctx, decision.RouteName+"/judge", judgeTarget, judgeRes)
 	pick := ""
 	confidence := 0.0
@@ -855,7 +873,7 @@ func (s *Server) movMapReduceSpecialists(ctx context.Context, r *http.Request, b
 		maxSubtasks))
 	splitBody["response_format"] = map[string]any{"type": "json_object"}
 	splitBody["temperature"] = 0
-	splitRes := s.callTargetWithLease(ctx, splitter, APIChat, splitBody, r, WorkClassEssential)
+	splitRes := s.callTargetWithLease(ctx, splitter, APIChat, splitBody, withFlowNode(r, "split", "splitter"), WorkClassEssential)
 	s.metrics.RecordResult(ctx, decision.RouteName+"/split", splitter, splitRes)
 	if splitRes.Err != nil || splitRes.Status < 200 || splitRes.Status >= 300 {
 		return splitRes, nil
@@ -918,7 +936,7 @@ func (s *Server) movMapReduceSpecialists(ctx context.Context, r *http.Request, b
 			}
 			defer func() { <-sem }()
 			mapBody := withSystem(cloneJSONMap(body), fmt.Sprintf("Complete this subtask as part of a larger request. Subtask %s:\n%s", st.ID, st.Task))
-			res := s.callTargetWithLease(ctx, specialist, APIChat, mapBody, r, WorkClassEssential)
+			res := s.callTargetWithLease(ctx, specialist, APIChat, mapBody, withFlowNode(r, fmt.Sprintf("map_%d", i), "specialist"), WorkClassEssential)
 			s.metrics.RecordResult(ctx, decision.RouteName+"/map", specialist, res)
 			text := ""
 			if res.Err == nil && res.Status >= 200 && res.Status < 300 {
@@ -952,7 +970,7 @@ func (s *Server) movMapReduceSpecialists(ctx context.Context, r *http.Request, b
 	reduceBody := withSystem(body, "Combine the completed subtask outputs into one coherent final answer.\n"+b.String())
 	d := decision
 	d.TargetNames = uniqueStrings(append([]string{reducer}, route.Fallbacks...))
-	return s.callWithFallback(ctx, reduceBody, d, APIChat, r), nil
+	return s.callWithFallback(ctx, reduceBody, d, APIChat, withFlowNode(r, "reduce", "reducer")), nil
 }
 
 func (s *Server) movParallelJudgeSelect(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
@@ -1037,7 +1055,7 @@ func (s *Server) movBestOfN(ctx context.Context, r *http.Request, body map[strin
 	agg := buildAggregatorBody(body, route, refs)
 	d := decision
 	d.TargetNames = uniqueStrings(append([]string{route.Aggregator}, route.Fallbacks...))
-	return s.callWithFallback(ctx, agg, d, APIChat, r), nil
+	return s.callWithFallback(ctx, agg, d, APIChat, withFlowNode(r, "disagreement_escalation", "reducer")), nil
 
 }
 
@@ -1049,20 +1067,20 @@ func (s *Server) movProposeCritiqueRevise(ctx context.Context, r *http.Request, 
 	if draftTarget == "" || criticTarget == "" || reviserTarget == "" {
 		return UpstreamResult{}, fmt.Errorf("propose_critique_revise requires draft, critic, reviser targets")
 	}
-	draft := s.callTargetWithLease(ctx, draftTarget, APIChat, withSystem(body, "Produce a clear first draft."), r, WorkClassEssential)
+	draft := s.callTargetWithLease(ctx, draftTarget, APIChat, withSystem(body, "Produce a clear first draft."), withFlowNode(r, "propose", "proposer"), WorkClassEssential)
 	s.metrics.RecordResult(ctx, decision.RouteName+"/draft", draftTarget, draft)
 	if draft.Err != nil || draft.Status < 200 || draft.Status >= 300 {
 		return draft, nil
 	}
 	draftText := textFromResult(draft)
 	critiqueBody := withSystem(body, "Critique this draft for correctness, omissions, and ambiguity.\n\nDRAFT:\n"+draftText)
-	critique := s.callTargetWithLease(ctx, criticTarget, APIChat, critiqueBody, r, WorkClassEnhancement)
+	critique := s.callTargetWithLease(ctx, criticTarget, APIChat, critiqueBody, withFlowNode(r, "critique", "critic"), WorkClassEnhancement)
 	s.metrics.RecordResult(ctx, decision.RouteName+"/critic", criticTarget, critique)
 	critiqueText := textFromResult(critique)
 	finalBody := withSystem(body, "Revise the answer using the draft and critique. Return only the final answer.\n\nDRAFT:\n"+draftText+"\n\nCRITIQUE:\n"+critiqueText)
 	finalDecision := decision
 	finalDecision.TargetNames = []string{reviserTarget}
-	return s.callWithFallback(ctx, finalBody, finalDecision, APIChat, r), nil
+	return s.callWithFallback(ctx, finalBody, finalDecision, APIChat, withFlowNode(r, "revise", "reviser")), nil
 }
 
 func (s *Server) movSerialChainRelay(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
@@ -1083,7 +1101,7 @@ func (s *Server) movSerialChainRelay(ctx context.Context, r *http.Request, body 
 		if i > 0 {
 			currentBody = withSystem(body, fmt.Sprintf("Continue from the previous model output. Improve it and return the best current answer.\n\nPREVIOUS OUTPUT:\n%s", textFromResult(last)))
 		}
-		last = s.callTargetWithLease(ctx, target, APIChat, currentBody, r, WorkClassEssential)
+		last = s.callTargetWithLease(ctx, target, APIChat, currentBody, withFlowNode(r, fmt.Sprintf("stage_%d", i), "stage"), WorkClassEssential)
 		s.metrics.RecordResult(ctx, decision.RouteName+"/serial", target, last)
 		if last.Err != nil || last.Status < 200 || last.Status >= 300 {
 			return last, nil
@@ -1098,7 +1116,7 @@ func (s *Server) movVerifyThenEscalate(ctx context.Context, r *http.Request, bod
 	if primary == "" {
 		return UpstreamResult{}, fmt.Errorf("verify_then_escalate requires primary target")
 	}
-	primaryRes := s.callTargetWithLease(ctx, primary, APIChat, body, r, WorkClassEssential)
+	primaryRes := s.callTargetWithLease(ctx, primary, APIChat, body, withFlowNode(r, "primary", "primary"), WorkClassEssential)
 	s.metrics.RecordResult(ctx, decision.RouteName+"/verify-primary", primary, primaryRes)
 	if primaryRes.Err != nil || primaryRes.Status < 200 || primaryRes.Status >= 300 {
 		return primaryRes, nil
@@ -1111,7 +1129,7 @@ func (s *Server) movVerifyThenEscalate(ctx context.Context, r *http.Request, bod
 	verifyBody := withSystem(body, "Verify the following answer. Return JSON only: {\"pass\":true|false,\"reason\":\"...\"}.\n\nANSWER:\n"+primaryText)
 	verifyBody["response_format"] = map[string]any{"type": "json_object"}
 	verifyBody["temperature"] = 0
-	verifyRes := s.callTargetWithLease(ctx, verifier, APIChat, verifyBody, r, WorkClassEnhancement)
+	verifyRes := s.callTargetWithLease(ctx, verifier, APIChat, verifyBody, withFlowNode(r, "verify", "verifier"), WorkClassEnhancement)
 	s.metrics.RecordResult(ctx, decision.RouteName+"/verifier", verifier, verifyRes)
 	verifyText := textFromResult(verifyRes)
 	if verifyRes.Err == nil && verifyRes.Status >= 200 && verifyRes.Status < 300 && verificationPassed(verifyText) {
@@ -1121,7 +1139,7 @@ func (s *Server) movVerifyThenEscalate(ctx context.Context, r *http.Request, bod
 	finalBody := withSystem(body, "The initial answer did not pass verification or verification failed. Produce a stronger final answer.\n\nINITIAL ANSWER:\n"+primaryText+"\n\nVERIFIER:\n"+verifyText)
 	finalDecision := decision
 	finalDecision.TargetNames = []string{escalation}
-	return s.callWithFallback(ctx, finalBody, finalDecision, APIChat, r), nil
+	return s.callWithFallback(ctx, finalBody, finalDecision, APIChat, withFlowNode(r, "escalate", "escalation")), nil
 }
 
 func (s *Server) movCascadeBudget(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
@@ -1136,8 +1154,8 @@ func (s *Server) movCascadeBudget(ctx context.Context, r *http.Request, body map
 		return UpstreamResult{}, fmt.Errorf("cascade_budget requires target/candidates")
 	}
 	var last UpstreamResult
-	for _, target := range chain {
-		res := s.callTargetWithLease(ctx, target, APIChat, body, r, WorkClassEnhancement)
+	for i, target := range chain {
+		res := s.callTargetWithLease(ctx, target, APIChat, body, withFlowNode(r, fmt.Sprintf("stage_%d", i), "stage"), WorkClassEnhancement)
 		s.metrics.RecordResult(ctx, decision.RouteName+"/cascade", target, res)
 		last = res
 		if cascadeResultAcceptable(res, body, decision.Route.Race) {
@@ -1193,7 +1211,7 @@ func (s *Server) askJudgeToSelect(ctx context.Context, r *http.Request, body map
 	}
 	judgeBody := map[string]any{"model": judgeTarget, "stream": false, "temperature": 0, "response_format": map[string]any{"type": "json_object"}, "messages": []any{map[string]any{"role": "user", "content": b.String()}}}
 	inheritProviderAPIKeys(judgeBody, body)
-	res := s.callTargetWithLease(ctx, judgeTarget, APIChat, judgeBody, r, WorkClassEnhancement)
+	res := s.callTargetWithLease(ctx, judgeTarget, APIChat, judgeBody, withFlowNode(r, "judge", "judge"), WorkClassEnhancement)
 	s.metrics.RecordResult(ctx, routeName+"/judge", judgeTarget, res)
 	if res.Err != nil || res.Status < 200 || res.Status >= 300 {
 		return ""

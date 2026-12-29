@@ -223,7 +223,7 @@ func (s *Server) pickAutoTarget(plan *TypedPlan, n *PlanNode, kind APIKind, body
 // 响应一旦提交不再更换 writer；客户端取消与超时向下传递，缺 usage 记为 unknown。
 func (s *Server) handleTwoStageStream(w http.ResponseWriter, r *http.Request, body map[string]any, decision RouteDecision, kind APIKind, sid string) {
 	plan := s.planner.CompileResolvedPlan(decision)
-	s.emitEvent(s.planner.buildPlanEvent(PlanRequest{RequestID: requestIDFromContext(r)}, plan))
+	r = s.bindExecutionPlan(r, plan)
 	var last UpstreamResult
 	shadowsLaunched := false
 	failedDomain := ""
@@ -263,7 +263,7 @@ func (s *Server) handleTwoStageStream(w http.ResponseWriter, r *http.Request, bo
 				}
 				continue
 			}
-			res := s.streamLeasedTarget(r.Context(), w, lease, target, kind, body, r)
+			res := s.streamLeasedTarget(r.Context(), w, lease, target, kind, body, withExecutionNode(r, *n))
 			s.metrics.RecordResult(r.Context(), plan.RouteID, res.TargetName, res)
 			last = res
 			succeeded := res.Err == nil && res.Status >= 200 && res.Status < 300
@@ -272,7 +272,7 @@ func (s *Server) handleTwoStageStream(w http.ResponseWriter, r *http.Request, bo
 				// 在提交判定之后启动，失败尝试不触发旁路。
 				if succeeded && !shadowsLaunched {
 					shadowsLaunched = true
-					s.launchShadowCalls(r, body, decision, kind, res.TargetName)
+					s.launchShadowCalls(r, body, decision, kind, res)
 				}
 				if succeeded && sid != "" && strings.HasPrefix(decision.Route.Type, "auto") {
 					s.sticky.Set(sid, res.TargetName, time.Duration(decision.Route.StickyTTLSeconds)*time.Second)

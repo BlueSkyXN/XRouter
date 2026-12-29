@@ -14,8 +14,8 @@ func defaultListenerPrompt() string {
 	return "You are an XRouter listener. Review the request and primary answer. Return concise JSON with keys: verdict, risks, notes. Do not answer the user directly."
 }
 
-func (s *Server) launchShadowCalls(r *http.Request, body map[string]any, decision RouteDecision, kind APIKind, exclude ...string) {
-	if decision.Controls.DisableShadow {
+func (s *Server) launchShadowCalls(r *http.Request, body map[string]any, decision RouteDecision, kind APIKind, primary UpstreamResult) {
+	if decision.Controls.DisableShadow || r.Context().Err() != nil || primary.Err != nil || primary.streamError || primary.ResponseStatus == "failed" || primary.ResponseStatus == "incomplete" {
 		return
 	}
 	targets := uniqueStrings(append(append([]string{}, decision.Route.ShadowTargets...), decision.Controls.ShadowTargets...))
@@ -26,14 +26,21 @@ func (s *Server) launchShadowCalls(r *http.Request, body map[string]any, decisio
 	if limit <= 0 {
 		limit = 4
 	}
-	excludeSet := map[string]struct{}{}
-	for _, x := range exclude {
-		excludeSet[x] = struct{}{}
-	}
 	asyncReq := cloneIncomingRequest(r)
+	asyncReq.Header.Del("X-Session-ID")
+	deadline := time.Now().Add(20 * time.Second)
+	if requestDeadline, ok := r.Context().Deadline(); ok && requestDeadline.Before(deadline) {
+		deadline = requestDeadline
+	}
+	actorFlow := strings.EqualFold(strings.TrimSpace(decision.Route.Flow), "dual_path_tool_acting_v2")
+	var excerpt *actorExcerpt
+	if actorFlow && len(decision.Route.ShadowTargets) != 0 {
+		excerpt = actorObservation(primary, kind)
+	}
+	primaryID := primary.attemptID
 	count := 0
 	for _, target := range targets {
-		if _, skip := excludeSet[target]; skip {
+		if target == primary.TargetName {
 			continue
 		}
 		count++
@@ -41,23 +48,39 @@ func (s *Server) launchShadowCalls(r *http.Request, body map[string]any, decisio
 			break
 		}
 		target := target
+		// 只有路由配置的 Observer 能读取 Actor 节选。请求临时追加的 Shadow 仍只读取原始任务。
+		observer := actorFlow && stringInSlice(target, decision.Route.ShadowTargets)
+		node := backgroundNode(asyncReq, observer, count-1)
+		shadowKind := kind
 		shadowBody := cloneTopLevelJSONMap(body)
-		shadowBody["stream"] = false
-		// Observer 是 posthoc 旁路：不执行工具（Actor 是唯一工具所有者），
-		// 工具定义对旁路评估没有意义还可能诱发伪造 tool_calls。
-		delete(shadowBody, "tools")
-		delete(shadowBody, "tool_choice")
-		delete(shadowBody, "parallel_tool_calls")
+		if observer {
+			if !s.supportsProtocol(target, kind) {
+				if kind == APIResponses {
+					shadowKind = APIChat
+				} else {
+					shadowKind = APIResponses
+				}
+			}
+			shadowBody = observerBody(body, kind, shadowKind, excerpt)
+		} else if kind == APIResponses && !s.supportsProtocol(target, APIResponses) && s.supportsProtocol(target, APIChat) {
+			if chat, err := responsesToChatBody(body); err == nil {
+				shadowBody, shadowKind = chat, APIChat
+			}
+		}
 		key := scheduleID(asyncReq.Context())
 		retained := s.scheduler.RetainRequest(key)
+		if key != "" && !retained {
+			continue
+		}
 		go func() {
 			if retained {
 				defer s.scheduler.ReleaseRequest(key)
 			}
-			ctx, cancel := context.WithTimeout(asyncReq.Context(), 20*time.Second)
+			ctx, cancel := context.WithDeadline(node.Context(), deadline)
 			defer cancel()
-			res := s.callTargetWithLease(ctx, target, kind, shadowBody, asyncReq, WorkClassBackground)
+			res := s.callTargetWithLease(ctx, target, shadowKind, shadowBody, node, WorkClassBackground)
 			s.metrics.RecordResult(ctx, decision.RouteName+"/shadow", target, res)
+			s.emitSideEvaluation(node, shadowKind, primaryID, res)
 		}()
 	}
 }
@@ -79,7 +102,7 @@ func (s *Server) runSerialListeners(ctx context.Context, r *http.Request, body m
 	}
 	outputs := make([]map[string]any, 0, len(listeners))
 	attach := decision.Controls.IncludeListenerOutput
-	for _, listener := range listeners {
+	for i, listener := range listeners {
 		if listener.Target == "" || listener.Mode != "serial" {
 			continue
 		}
@@ -95,7 +118,7 @@ func (s *Server) runSerialListeners(ctx context.Context, r *http.Request, body m
 		}
 		lctx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Millisecond)
 		listenerBody := buildListenerBody(body, decision, kind, primary, listener)
-		res := s.callTargetWithLease(lctx, listener.Target, APIChat, listenerBody, r, WorkClassEssential)
+		res := s.callTargetWithLease(lctx, listener.Target, APIChat, listenerBody, withFlowNode(r, fmt.Sprintf("listener_%d", i), "listener"), WorkClassEssential)
 		s.metrics.RecordResult(lctx, decision.RouteName+"/listener", listener.Target, res)
 		cancel()
 		entry := map[string]any{

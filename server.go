@@ -86,6 +86,10 @@ func NewServer(cfg Config) *Server {
 
 // NewServerChecked reports startup recovery/persistence failures to the CLI.
 func NewServerChecked(cfg Config) (*Server, error) {
+	extensions := linkedExtensions()
+	if err := extensions.validate(); err != nil {
+		return nil, err
+	}
 	// Own the configuration maps; callers cannot mutate an active revision.
 	cfg.applyDefaults()
 	raw, err := json.Marshal(cfg)
@@ -204,7 +208,7 @@ func NewServerChecked(cfg Config) (*Server, error) {
 		scheduler:    scheduler,
 		deployment:   deployment,
 	}
-	s.SetEventSink(NewBoundedRecordingSink(4096))
+	s.SetEventSink(extensions.NewSink())
 	if cfg.Mode == "managed" || cfg.Journal.Enabled {
 		journal, err := OpenCallJournal(cfg.Server.StateDir, cfg.Journal.MaxBytes)
 		if err != nil {

@@ -438,7 +438,7 @@ func (p *PurePlanner) CompileTypedPlan(route RouteConfig, modelResult *ModelRout
 	case "moa":
 		p.compileMoAPlan(plan, route, modelResult)
 	case "mov":
-		p.compileMoVPlan(plan, route, modelResult, mode)
+		linkedExtensions().CompileMoV(p, plan, route, modelResult, mode)
 	default:
 		p.compileDirectPlan(plan, route, modelResult)
 	}
@@ -554,6 +554,9 @@ func (p *PurePlanner) compileMoVPlan(plan *TypedPlan, route RouteConfig, models 
 	case "map_reduce_specialists_v2":
 		// 上界 = 1 split + max_subtasks 个 map（specialist 轮转）+ 1 reduce + fallbacks。
 		maxSubtasks := route.MaxSubtasks
+		if maxSubtasks > 8 {
+			break
+		}
 		if maxSubtasks <= 0 {
 			maxSubtasks = 4
 		}
@@ -921,7 +924,13 @@ func StaticPlan(cfg Config, req PlanRequest) (PlanResult, string) {
 	} else {
 		result.Features = planner.ExtractFeatures(canonical)
 	}
-	if decision.Route.Type == "direct" || decision.Route.Type == "auto" {
+	if decision.Route.Type == "mov" && canonical.Stream {
+		flow, err := view.prepareFlowStream(body, decision, req.APIKind)
+		if err != nil {
+			return PlanResult{Err: err}, decision.RouteName
+		}
+		result.Plan = flow.plan
+	} else if decision.Route.Type == "direct" || decision.Route.Type == "auto" {
 		result.Plan = planner.CompileResolvedPlan(decision)
 	} else {
 		result.Plan = planner.CompileTypedPlan(decision.Route, &ModelRoutingResult{}, ModePlan)
