@@ -280,6 +280,22 @@ func NewEvaluationEvent(requestID, evalType, targetID string) *EvaluationEvent {
 // requestIDCtxKey is the context key for injected request IDs.
 type requestIDCtxKey struct{}
 
+// 只携带计划里的标识与执行角色，用于把同一 Target 的多次派发分开关联。
+type flowTraceKey struct{}
+type flowTrace struct{ planID, nodeID, role string }
+
+func withFlowNode(r *http.Request, nodeID, role string) *http.Request {
+	if r == nil {
+		return nil
+	}
+	trace, ok := r.Context().Value(flowTraceKey{}).(flowTrace)
+	if !ok {
+		return r
+	}
+	trace.nodeID, trace.role = nodeID, role
+	return r.WithContext(context.WithValue(r.Context(), flowTraceKey{}, trace))
+}
+
 // withRequestID returns a copy of r with requestID stored in its context.
 func withRequestID(r *http.Request, requestID string) *http.Request {
 	return r.WithContext(context.WithValue(r.Context(), requestIDCtxKey{}, requestID))

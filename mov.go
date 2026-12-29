@@ -23,7 +23,7 @@ func movPrimaryTargets(route RouteConfig) []string {
 
 func (s *Server) handleMoVChat(w http.ResponseWriter, r *http.Request, body map[string]any, decision RouteDecision) {
 	if getBool(body, "stream") {
-		writeError(w, http.StatusBadRequest, "unsupported_streaming", "MoV routes require stream=false in this implementation")
+		s.handleMoVStream(w, r, body, decision, APIChat)
 		return
 	}
 	res, err := s.executeMoVChat(r.Context(), r, body, decision)
@@ -45,7 +45,7 @@ func (s *Server) handleMoVChat(w http.ResponseWriter, r *http.Request, body map[
 
 func (s *Server) handleMoVResponses(w http.ResponseWriter, r *http.Request, body map[string]any, decision RouteDecision) {
 	if getBool(body, "stream") {
-		writeError(w, http.StatusBadRequest, "unsupported_streaming", "MoV Responses shim requires stream=false")
+		s.handleMoVStream(w, r, body, decision, APIResponses)
 		return
 	}
 	if body["previous_response_id"] != nil || body["conversation"] != nil {
@@ -203,51 +203,52 @@ func (s *Server) movParallelSynthesize(ctx context.Context, r *http.Request, bod
 // 默认要求全部必要 reference 成功；只有显式 quorum>0 才允许不足全员；
 // 失败/取消的 reference 不能当作空文本参考参与聚合；reducer 唯一。
 func (s *Server) movParallelSynthesizeV2(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
-	route := decision.Route
-	if len(route.References) == 0 {
-		route.References = route.Candidates
-	}
-	if route.Aggregator == "" {
-		if len(route.Fallbacks) > 0 {
-			route.Aggregator = route.Fallbacks[0]
-		}
-		if route.Aggregator == "" && len(route.Candidates) > 0 {
-			route.Aggregator = route.Candidates[0]
-		}
-	}
-	if route.Aggregator == "" || len(route.References) == 0 {
-		return UpstreamResult{}, fmt.Errorf("parallel_synthesize_v2 requires aggregator and references/candidates")
+	route, err := synthesisRoute(decision.Route)
+	if err != nil {
+		return UpstreamResult{}, err
 	}
 	refs := s.collectReferences(ctx, r, body, route, decision.RouteName+"/synthesize-v2")
-	successes, failed := 0, 0
-	for _, ref := range refs {
-		if ref.Err == "" && strings.TrimSpace(ref.Text) != "" {
-			successes++
-		} else {
-			failed++
-		}
-	}
-	quorum := route.Quorum
-	if quorum <= 0 {
-		quorum = len(refs) // 默认全部必需
-	}
-	if quorum > len(refs) {
-		return UpstreamResult{}, fmt.Errorf("parallel_synthesize_v2 quorum %d exceeds %d references", quorum, len(refs))
-	}
-	if successes < quorum {
-		return UpstreamResult{}, fmt.Errorf("parallel_synthesize_v2 quorum unmet: %d of %d required references succeeded (%d failed)", successes, quorum, failed)
-	}
-	// 只把成功的参考交给 reducer；失败项以显式 ERROR 标注附加，不参与合成内容。
-	usable := make([]referenceOutput, 0, successes)
-	for _, ref := range refs {
-		if ref.Err == "" && strings.TrimSpace(ref.Text) != "" {
-			usable = append(usable, ref)
-		}
+	usable, err := synthesisQuorum(route, refs)
+	if err != nil {
+		return UpstreamResult{}, err
 	}
 	aggBody := buildAggregatorBody(body, route, usable)
 	d := decision
 	d.TargetNames = uniqueStrings(append([]string{route.Aggregator}, route.Fallbacks...))
 	return s.callWithFallback(ctx, aggBody, d, APIChat, r), nil
+}
+
+func synthesisRoute(route RouteConfig) (RouteConfig, error) {
+	if len(route.References) == 0 {
+		route.References = route.Candidates
+	}
+	if route.Aggregator == "" {
+		route.Aggregator = firstAvailable("", route.Fallbacks, route.Candidates)
+	}
+	if route.Aggregator == "" || len(route.References) == 0 {
+		return route, fmt.Errorf("parallel_synthesize_v2 requires aggregator and references/candidates")
+	}
+	if route.Quorum > len(route.References) {
+		return route, fmt.Errorf("parallel_synthesize_v2 quorum %d exceeds %d references", route.Quorum, len(route.References))
+	}
+	return route, nil
+}
+
+func synthesisQuorum(route RouteConfig, refs []referenceOutput) ([]referenceOutput, error) {
+	quorum := route.Quorum
+	if quorum <= 0 {
+		quorum = len(refs) // 默认全部必需
+	}
+	usable := make([]referenceOutput, 0, len(refs))
+	for _, ref := range refs {
+		if ref.Err == "" && strings.TrimSpace(ref.Text) != "" {
+			usable = append(usable, ref)
+		}
+	}
+	if len(usable) < quorum {
+		return nil, fmt.Errorf("parallel_synthesize_v2 quorum unmet: %d of %d required references succeeded (%d failed)", len(usable), quorum, len(refs)-len(usable))
+	}
+	return usable, nil
 }
 
 // movProposeCritiqueReviseV2 是 PCR 的新版契约（F05）：结构化多 critic 输出

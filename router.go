@@ -150,6 +150,12 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, kind AP
 	s.emitEvent(event)
 
 	if decision.Controls.DryRun {
+		if decision.Route.Type == "mov" && getBool(body, "stream") {
+			if _, err := s.prepareFlowStream(body, decision, kind); err != nil {
+				writeError(rec, 400, "unsupported_streaming", err.Error())
+				return
+			}
+		}
 		s.writeDryRun(rec, decision)
 		return
 	}

@@ -98,3 +98,15 @@ func (c *streamUsageCapture) body() []byte {
 	b, _ := json.Marshal(map[string]json.RawMessage{"usage": c.usage})
 	return b
 }
+
+func (c *streamUsageCapture) result(res UpstreamResult, kind APIKind) UpstreamResult {
+	res.Body = c.body()
+	res.Duration = time.Since(c.start)
+	if kind == APIResponses {
+		res.ResponseStatus = c.responseStatus
+	}
+	if !c.firstEvent.IsZero() {
+		res.TTFT = c.firstEvent.Sub(c.start)
+	}
+	return res
+}

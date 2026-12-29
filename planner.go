@@ -921,7 +921,13 @@ func StaticPlan(cfg Config, req PlanRequest) (PlanResult, string) {
 	} else {
 		result.Features = planner.ExtractFeatures(canonical)
 	}
-	if decision.Route.Type == "direct" || decision.Route.Type == "auto" {
+	if decision.Route.Type == "mov" && canonical.Stream {
+		flow, err := view.prepareFlowStream(body, decision, req.APIKind)
+		if err != nil {
+			return PlanResult{Err: err}, decision.RouteName
+		}
+		result.Plan = flow.plan
+	} else if decision.Route.Type == "direct" || decision.Route.Type == "auto" {
 		result.Plan = planner.CompileResolvedPlan(decision)
 	} else {
 		result.Plan = planner.CompileTypedPlan(decision.Route, &ModelRoutingResult{}, ModePlan)

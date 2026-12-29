@@ -22,7 +22,7 @@ Ordinary message content is not recursively interpreted as control data. The
 accepted `X-Session-ID` is namespaced with the signed application ID via an
 unambiguous hashed tuple; client `user` and `X-Request-ID` never establish ownership.
 
-Service publication currently permits only the implemented `direct_v1` contract (a fixed Target without orchestration or side work). Legacy unbound Core routes do not imply that the new algorithm contracts are implemented. The protected Admin capability endpoint and compiler enforce this limit; new publication-operation IDs are administrative identities, not inference request IDs and not a permission to replay model calls.
+The protected Admin capability endpoint and compiler enforce the [service contracts](CONFIGURATION.md) for `direct_v1`, `auto_v1` and `mov_v2`. A route may support a non-streaming request while rejecting its streaming counterpart.
 
 XRouter is not a full OpenAI API clone. It implements the compatibility surface needed for routing OpenAI-style model calls.
 
@@ -72,7 +72,15 @@ is unaffected. This is local protocol coverage, not real-provider conformance pr
 
 Native terminal event shapes follow the [official OpenAI Responses streaming-event reference](https://developers.openai.com/api/reference/resources/responses/streaming-events).
 
-Explicit MoV/MoA flows reject streaming because intermediate outputs must be collected before finalization. A smart route with `multi_model: auto` instead keeps the compatible single-model path when the request streams or cannot be represented by the multi-model Chat shim. It does not change `stream` to false. Explicit `multi_model: always` and explicit MoV/MoA selection retain their protocol errors; they are not silently downgraded. Stateful/streaming Responses Auto candidates must support native Responses.
+### Explicit streaming flows
+
+For `parallel_synthesize_v2`, references always run with `stream=false` and without tools or streaming options. The reducer starts only when all required references succeed or the configured `quorum` is met. Its input includes only successful reference text. A request needs enough calls for the configured references and one reducer before any dispatch. The original tools, streaming options and generation settings belong to the final writer.
+
+Chat writers use Chat SSE. Responses writers and their fallbacks require native Responses SSE. Streaming synthesis accepts stateless string or array input. A native reference contributes completed text. A Chat-only reference uses the restricted input conversion below. Unsupported conversions, stateful synthesis, serial listeners and flows that need a complete result for selection return HTTP 400 before dispatch. There is no streaming shim.
+
+The gateway checks the upstream status, `text/event-stream` media type and first complete protocol event before committing a Flow response. The first event including leading comments is limited to 64 KiB or the configured upstream body limit, whichever is smaller. A heartbeat, malformed first event, error, end marker or empty stream cannot select a writer. A reducer may try an explicit fallback before commitment. A non-retryable HTTP error stops fallback. If no writer qualifies, the gateway preserves an available upstream HTTP failure or reports a gateway error. After commitment it forwards the selected bytes, including later errors, without replay or splicing.
+
+A smart route with `multi_model: auto` keeps the compatible single-model path for streaming or unrepresentable shim requests. Explicit `multi_model: always` uses the selected flow's compatibility rules. Stateful and streaming Responses Auto candidates require native Responses support. Legacy MoA and other unsupported flows require `stream=false`.
 
 ## Responses
 

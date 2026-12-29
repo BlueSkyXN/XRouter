@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
@@ -445,6 +446,13 @@ func (s *Server) emitLeaseAttempt(r *http.Request, lease *Lease, kind APIKind, r
 		return
 	}
 	evt := NewAttemptEvent(id, lease.AttemptID, "upstream", lease.TargetID)
+	if trace, ok := r.Context().Value(flowTraceKey{}).(flowTrace); ok {
+		evt.PlanID, evt.NodeID = trace.planID, trace.nodeID
+		if trace.role != "" {
+			evt.AttemptType = trace.role
+		}
+	}
+	evt.TTFBMS = res.TTFT.Milliseconds()
 	evt.ModelID = res.Target.ModelID
 	evt.AccountID = lease.AccountID
 	evt.ProviderID = lease.ProviderID
@@ -470,6 +478,11 @@ func (s *Server) streamTarget(ctx context.Context, w http.ResponseWriter, target
 }
 
 func (s *Server) streamLeasedTarget(ctx context.Context, w http.ResponseWriter, lease *Lease, target ResolvedTarget, kind APIKind, body map[string]any, incoming *http.Request) UpstreamResult {
+	return s.streamLeasedWithGate(ctx, w, lease, target, kind, body, incoming, nil)
+}
+
+// gate 只用于显式流式 Flow。HTTP 成功且首个协议事件通过 Guard 后才竞争写权。
+func (s *Server) streamLeasedWithGate(ctx context.Context, w http.ResponseWriter, lease *Lease, target ResolvedTarget, kind APIKind, body map[string]any, incoming *http.Request, gate func() error) UpstreamResult {
 	targetName := lease.TargetID
 	s.metrics.prepareTargetStats(targetName)
 	if err := s.beginJournal(lease, incoming); err != nil {
@@ -479,7 +492,7 @@ func (s *Server) streamLeasedTarget(ctx context.Context, w http.ResponseWriter, 
 		}
 		return UpstreamResult{TargetName: targetName, Target: target, Err: err}
 	}
-	res := s.streamTargetUnleased(ctx, w, targetName, kind, body, incoming)
+	res := s.streamTargetUnleased(ctx, w, targetName, kind, body, incoming, gate)
 	s.scheduler.ReserveAttemptBytes(lease, int64(len(res.Body)))
 	s.finishTargetLease(ctx, lease, res)
 	if s.journal != nil {
@@ -490,7 +503,7 @@ func (s *Server) streamLeasedTarget(ctx context.Context, w http.ResponseWriter, 
 	s.emitLeaseAttempt(incoming, lease, kind, res)
 	return res
 }
-func (s *Server) streamTargetUnleased(ctx context.Context, w http.ResponseWriter, targetName string, kind APIKind, body map[string]any, incoming *http.Request) UpstreamResult {
+func (s *Server) streamTargetUnleased(ctx context.Context, w http.ResponseWriter, targetName string, kind APIKind, body map[string]any, incoming *http.Request, gate func() error) UpstreamResult {
 	start := time.Now()
 	target, ok := s.targetByName(targetName)
 	if !ok {
@@ -522,9 +535,26 @@ func (s *Server) streamTargetUnleased(ctx context.Context, w http.ResponseWriter
 		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err, UpstreamAttempted: true}
 	}
 	defer resp.Body.Close()
-	if retryableStatus(resp.StatusCode) {
+	if retryableStatus(resp.StatusCode) || (gate != nil && (resp.StatusCode < 200 || resp.StatusCode >= 300)) {
 		data, readErr := readLimitedResponseBody(resp.Body, s.cfg.Server.MaxUpstreamBodyBytes)
 		return UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), Body: data, Duration: time.Since(start), Err: readErr, UpstreamAttempted: true}
+	}
+	capture := newStreamUsageCapture(start)
+	reader := io.TeeReader(resp.Body, capture)
+	result := UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), UpstreamAttempted: true}
+	if gate != nil {
+		mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		if mediaType != "text/event-stream" {
+			result.Err = errFirstStreamEvent
+		} else {
+			reader, result.Err = firstStreamEvent(reader, kind, min(int64(maxFirstStreamEvent), s.cfg.Server.MaxUpstreamBodyBytes))
+		}
+		if result.Err == nil {
+			result.Err = gate()
+		}
+		if result.Err != nil {
+			return capture.result(result, kind)
+		}
 	}
 	copyResponseHeaders(w, resp.Header)
 	w.Header().Set("x-xrouter-target", targetName)
@@ -534,17 +564,9 @@ func (s *Server) streamTargetUnleased(ctx context.Context, w http.ResponseWriter
 	if f, ok := w.(http.Flusher); ok {
 		writer = flushWriter{w: w, f: f}
 	}
-	capture := newStreamUsageCapture(start)
-	_, copyErr := io.Copy(writer, io.TeeReader(resp.Body, capture))
-	responseStatus := ""
-	if kind == APIResponses {
-		responseStatus = capture.responseStatus
-	}
-	ttft := time.Duration(0)
-	if !capture.firstEvent.IsZero() {
-		ttft = capture.firstEvent.Sub(capture.start)
-	}
-	return UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, ResponseStatus: responseStatus, Headers: flattenHeaders(resp.Header), Body: capture.body(), Duration: time.Since(start), TTFT: ttft, Wrote: true, Err: copyErr, UpstreamAttempted: true}
+	result.Wrote = true
+	_, result.Err = io.Copy(writer, reader)
+	return capture.result(result, kind)
 }
 
 func prepareBodyForTarget(body map[string]any, target ResolvedTarget, endpoint ResolvedEndpoint, kind APIKind) map[string]any {
