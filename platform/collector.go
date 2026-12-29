@@ -50,7 +50,7 @@ func parseCallRecord(raw any, producer string) (callRecord, string, error) {
 		r.RequestID == "" || r.AttemptID == "" || r.RuntimeRevision == "" || r.TargetID == "" || r.AccountID == "" || r.ProviderID == "" || (r.AppID == "") != (r.ServiceID == "") {
 		return r, "", fmt.Errorf("调用记录身份不完整或不一致")
 	}
-	if r.WorkClass != "essential" && r.WorkClass != "enhancement" && r.WorkClass != "background" {
+	if r.WorkClass != "essential" && r.WorkClass != "enhancement" && r.WorkClass != "background" && r.WorkClass != "probe" {
 		return r, "", fmt.Errorf("调用记录 work_class 无效")
 	}
 	if _, err = time.Parse(time.RFC3339Nano, r.Timestamp); err != nil || r.DurationMS < 0 || r.Status < 0 || r.Status > 599 {
