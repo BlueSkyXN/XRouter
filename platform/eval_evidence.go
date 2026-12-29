@@ -85,6 +85,8 @@ func (s *Server) evalRunGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var known, estimated, unknown, pending, observed, estimatedCount int64
+	// 旧的外部结果可能在不同样本引用了同一次尝试。运行汇总按归集主键去重。
+	counted := make(map[[2]string]bool)
 	// 一次读取在同一个 SQLite 快照内完成。已关闭 rows 才查询明细。
 	for _, result := range results {
 		var attempts []map[string]any
@@ -118,6 +120,11 @@ func (s *Server) evalRunGet(w http.ResponseWriter, r *http.Request) {
 			ids := make([]string, 0, len(attempts))
 			for _, a := range attempts {
 				ids = append(ids, a["attempt_id"].(string))
+				key := [2]string{a["producer_id"].(string), a["attempt_id"].(string)}
+				if counted[key] {
+					continue
+				}
+				counted[key] = true
 				observed++
 				if a["phase"] == "started" {
 					pending++

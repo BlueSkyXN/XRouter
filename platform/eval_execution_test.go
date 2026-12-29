@@ -616,4 +616,13 @@ func TestExternalEvaluationCannotBorrowOtherEvidence(t *testing.T) {
 			t.Fatal("accepted unrelated evidence", ids, w.Code)
 		}
 	}
+	// 旧登记允许同一条尝试挂在多个样本上，汇总不能重复计数。
+	if _, err := f.s.db.Exec(`INSERT INTO eval_results(id,run_id,sample_id,attempt_ids,verdict)
+		SELECT id,?,id,'["ok"]','pending' FROM eval_samples WHERE dataset_id='set'`, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	w = request(t, f.s, "GET", "/api/eval_runs/"+run.ID, nil, f.cookie)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"known_tokens":7`) || !strings.Contains(w.Body.String(), `"attempts":1`) {
+		t.Fatal("duplicate external references inflated usage", w.Code)
+	}
 }
