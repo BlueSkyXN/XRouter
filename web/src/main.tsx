@@ -7,6 +7,7 @@ import { api, consoleMode } from './api';
 import './style.css';
 import { Row, Identity, useData, ErrorBox, JSONView, Page } from './shared';
 import { Runtime } from './Runtime';
+import { Plan } from './Plan';
 import { Upstreams } from './Upstreams';
 import { Keys } from './Keys';
 import { Audit } from './Audit';
@@ -39,10 +40,6 @@ function Grants() {
 function Secrets() {
   const state=useData('/secrets');const runtime=useData(consoleMode?'/runtime/status':'/runtime');const readOnly=consoleMode&&runtime.data.mode!=='standalone';const [error,setError]=useState('');const [form]=Form.useForm();
   return <Page title="上游凭据" description="凭据加密保存在 Core，配置只引用凭据版本。这里不会读取或显示已保存的明文。"><ErrorBox error={error||state.error}/><Card><Form form={form} layout="inline" onFinish={async input=>{try{await api('/secrets','POST',input);form.resetFields();await state.reload();setError('');}catch(e){setError(String(e));}}}><Form.Item name="value" label="上游 Key" rules={[{required:true}]}><Input.Password autoComplete="off"/></Form.Item><Button type="primary" htmlType="submit" disabled={readOnly}>创建凭据版本</Button></Form></Card><Table<Row> rowKey="id" loading={state.loading} dataSource={state.data.data??[]} columns={[{title:'配置引用（credential_ref.secret）',dataIndex:'id',render:v=><Text code copyable>{v}</Text>},{title:'创建时间',dataIndex:'created_at'}]}/></Page>;
-}
-function Plan() {
-  const [text,setText]=useState('{\n  "model": "xrouter/auto",\n  "kind": "chat",\n  "body": {"messages": [{"role": "user", "content": "解释这段代码"}]}\n}');const [result,setResult]=useState<Row>();const [error,setError]=useState('');const [busy,setBusy]=useState(false);
-  return <Page title="路由试算" description="静态 Plan 不调用上游模型；这里展示当前 Core 的解释，不在前端重新评分。"><ErrorBox error={error}/><div className="two-col"><Card title="请求"><Input.TextArea aria-label="计划请求 JSON" rows={14} value={text} onChange={e=>setText(e.target.value)}/><Button className="section" type="primary" loading={busy} onClick={async()=>{setBusy(true);try{setResult(await api<Row>('/plan','POST',JSON.parse(text)));setError('');}catch(e){setError(String(e));}finally{setBusy(false);}}}>生成计划</Button></Card><Card title="解释与计划">{result?<JSONView value={result}/>:<Empty description="提交请求以查看实际计划"/>}</Card></div></Page>;
 }
 function App() {
   const [user,setUser]=useState<Identity>();const [loading,setLoading]=useState(true);const location=useLocation();
