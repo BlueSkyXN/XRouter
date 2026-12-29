@@ -21,6 +21,8 @@ func (s *Server) beginJournal(l *Lease, r *http.Request) error {
 		return nil
 	}
 	record := CallRecord{RequestID: requestIDFromContext(r), AttemptID: l.AttemptID, RuntimeRevision: s.runtime().RevisionID, TargetID: l.TargetID, AccountID: l.AccountID, ProviderID: l.ProviderID, WorkClass: l.WorkClass}
+	trace := requestTrace(r)
+	record.PlanID, record.NodeID = trace.planID, trace.nodeID
 	if s.access != nil {
 		record.AppID = s.access.AppID
 		record.ServiceID = s.access.ServiceID

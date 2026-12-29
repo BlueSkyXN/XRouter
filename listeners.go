@@ -41,6 +41,7 @@ func (s *Server) launchShadowCalls(r *http.Request, body map[string]any, decisio
 			break
 		}
 		target := target
+		node := withFlowNode(asyncReq, fmt.Sprintf("shadow_%d", count-1), "shadow")
 		shadowBody := cloneTopLevelJSONMap(body)
 		shadowBody["stream"] = false
 		// Observer 是 posthoc 旁路：不执行工具（Actor 是唯一工具所有者），
@@ -56,7 +57,7 @@ func (s *Server) launchShadowCalls(r *http.Request, body map[string]any, decisio
 			}
 			ctx, cancel := context.WithTimeout(asyncReq.Context(), 20*time.Second)
 			defer cancel()
-			res := s.callTargetWithLease(ctx, target, kind, shadowBody, asyncReq, WorkClassBackground)
+			res := s.callTargetWithLease(ctx, target, kind, shadowBody, node, WorkClassBackground)
 			s.metrics.RecordResult(ctx, decision.RouteName+"/shadow", target, res)
 		}()
 	}
@@ -79,7 +80,7 @@ func (s *Server) runSerialListeners(ctx context.Context, r *http.Request, body m
 	}
 	outputs := make([]map[string]any, 0, len(listeners))
 	attach := decision.Controls.IncludeListenerOutput
-	for _, listener := range listeners {
+	for i, listener := range listeners {
 		if listener.Target == "" || listener.Mode != "serial" {
 			continue
 		}
@@ -95,7 +96,7 @@ func (s *Server) runSerialListeners(ctx context.Context, r *http.Request, body m
 		}
 		lctx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Millisecond)
 		listenerBody := buildListenerBody(body, decision, kind, primary, listener)
-		res := s.callTargetWithLease(lctx, listener.Target, APIChat, listenerBody, r, WorkClassEssential)
+		res := s.callTargetWithLease(lctx, listener.Target, APIChat, listenerBody, withFlowNode(r, fmt.Sprintf("listener_%d", i), "listener"), WorkClassEssential)
 		s.metrics.RecordResult(lctx, decision.RouteName+"/listener", listener.Target, res)
 		cancel()
 		entry := map[string]any{

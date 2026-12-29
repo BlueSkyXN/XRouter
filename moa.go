@@ -103,7 +103,7 @@ func (s *Server) executeMoAChat(ctx context.Context, r *http.Request, body map[s
 	aggTargets := uniqueStrings(append([]string{route.Aggregator}, route.Fallbacks...))
 	aggDecision := decision
 	aggDecision.TargetNames = aggTargets
-	res := s.callWithFallback(ctx, aggBody, aggDecision, APIChat, r)
+	res := s.callWithFallback(ctx, aggBody, aggDecision, APIChat, withFlowNode(r, "aggregate", "reducer"))
 	return res, nil
 }
 
@@ -131,7 +131,12 @@ func (s *Server) collectReferenceCalls(ctx context.Context, r *http.Request, rou
 			}
 			defer func() { <-sem }()
 			refBody, kind := build(i, targetName)
-			req := withFlowNode(r, fmt.Sprintf("ref_%d", i), "reference")
+			nodeID := fmt.Sprintf("ref_%d", i)
+			if plan := requestTrace(r).plan; plan != nil && i < len(plan.Nodes) {
+				// 同一收集器也用于匿名候选和独立采样，沿用对应计划的节点名。
+				nodeID = plan.Nodes[i].NodeID
+			}
+			req := withFlowNode(r, nodeID, "reference")
 			res := s.callTargetWithLease(ctx, targetName, kind, refBody, req, WorkClassEssential)
 			s.metrics.RecordResult(ctx, routeName+"/reference", targetName, res)
 			ref := referenceOutput{Target: targetName}

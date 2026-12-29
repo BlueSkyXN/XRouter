@@ -554,6 +554,9 @@ func (p *PurePlanner) compileMoVPlan(plan *TypedPlan, route RouteConfig, models 
 	case "map_reduce_specialists_v2":
 		// 上界 = 1 split + max_subtasks 个 map（specialist 轮转）+ 1 reduce + fallbacks。
 		maxSubtasks := route.MaxSubtasks
+		if maxSubtasks > 8 {
+			break
+		}
 		if maxSubtasks <= 0 {
 			maxSubtasks = 4
 		}

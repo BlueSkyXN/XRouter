@@ -306,7 +306,7 @@ func TestStreamSynthesizeNativeReferencesAndManagedBudget(t *testing.T) {
 				}
 			}
 			for _, record := range page.Records {
-				if !attempts[record.AttemptID] || record.RequestID != "internal-request" || record.AppID != "app" || record.ServiceID != "public" {
+				if !attempts[record.AttemptID] || record.RequestID != "internal-request" || record.AppID != "app" || record.ServiceID != "public" || record.PlanID != planID || record.NodeID == "" {
 					t.Errorf("unlinked journal entry %+v", record)
 				}
 			}

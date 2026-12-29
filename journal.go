@@ -26,6 +26,8 @@ type CallRecord struct {
 	EventID         string    `json:"event_id"`
 	RequestID       string    `json:"request_id"`
 	AttemptID       string    `json:"attempt_id"`
+	PlanID          string    `json:"plan_id,omitempty"`
+	NodeID          string    `json:"node_id,omitempty"`
 	AppID           string    `json:"app_id,omitempty"`
 	ServiceID       string    `json:"service_id,omitempty"`
 	RuntimeRevision string    `json:"runtime_revision"`

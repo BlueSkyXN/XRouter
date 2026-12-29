@@ -446,7 +446,7 @@ func (s *Server) emitLeaseAttempt(r *http.Request, lease *Lease, kind APIKind, r
 		return
 	}
 	evt := NewAttemptEvent(id, lease.AttemptID, "upstream", lease.TargetID)
-	if trace, ok := r.Context().Value(flowTraceKey{}).(flowTrace); ok {
+	if trace := requestTrace(r); trace.planID != "" {
 		evt.PlanID, evt.NodeID = trace.planID, trace.nodeID
 		if trace.role != "" {
 			evt.AttemptType = trace.role

@@ -114,6 +114,8 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, kind AP
 	s.scheduler.AcquireRequestBudget(scheduleKey, budget)
 	defer s.scheduler.ReleaseRequest(scheduleKey)
 	r = r.WithContext(context.WithValue(r.Context(), scheduleCtxKey{}, scheduleKey))
+	// 路由 Judge 可能先于最终计划运行，提前分配请求内唯一的计划 ID。
+	r = r.WithContext(context.WithValue(r.Context(), flowTraceKey{}, flowTrace{planID: randomID("plan_")}))
 	rec.Header().Set("x-request-id", requestID)
 
 	s.emitEvent(NewRequestEvent(requestID, "started", "", model))
@@ -158,6 +160,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, kind AP
 		}
 		s.writeDryRun(rec, decision)
 		return
+	}
+	if !getBool(body, "stream") && (decision.Route.Type == "mov" || decision.Route.Type == "moa") {
+		plan := s.planner.CompileTypedPlan(decision.Route, &ModelRoutingResult{}, ModeExecute)
+		plan.RouteID = decision.RouteName
+		r = s.bindExecutionPlan(r, plan)
 	}
 	if kind == APIResponses {
 		switch decision.Route.Type {
@@ -638,14 +645,16 @@ func (s *Server) handleStreamWithFallback(w http.ResponseWriter, r *http.Request
 		s.handleTwoStageStream(w, r, body, decision, kind, sid)
 		return
 	}
-	if len(decision.TargetNames) > 0 {
-		s.launchShadowCalls(r, body, decision, kind, decision.TargetNames[0])
-	}
+	plan := s.planner.CompileResolvedPlan(decision)
+	r = s.bindExecutionPlan(r, plan)
 	var last UpstreamResult
-	for _, targetName := range decision.TargetNames {
-		res := s.streamTarget(r.Context(), w, targetName, kind, body, r)
+	for i, targetName := range decision.TargetNames {
+		res := s.streamTarget(r.Context(), w, targetName, kind, body, withExecutionNode(r, plan.Nodes[i]))
 		s.metrics.RecordResult(r.Context(), decision.RouteName, targetName, res)
 		last = res
+		if res.Err == nil && res.Status >= 200 && res.Status < 300 && res.ResponseStatus != "failed" && res.ResponseStatus != "incomplete" {
+			s.launchShadowCalls(r, body, decision, kind, res.TargetName)
+		}
 		if res.Wrote {
 			if res.Err == nil && res.Status >= 200 && res.Status < 300 && sid != "" && decision.Route.Type == "auto" {
 				s.sticky.Set(sid, targetName, time.Duration(decision.Route.StickyTTLSeconds)*time.Second)
@@ -675,7 +684,7 @@ func (s *Server) handleStreamWithFallback(w http.ResponseWriter, r *http.Request
 
 func (s *Server) callWithFallback(ctx context.Context, body map[string]any, d RouteDecision, kind APIKind, incoming *http.Request) UpstreamResult {
 	plan := s.planner.CompileResolvedPlan(d)
-	s.emitEvent(s.planner.buildPlanEvent(PlanRequest{RequestID: requestIDFromContext(incoming)}, plan))
+	incoming = s.bindExecutionPlan(incoming, plan)
 	result := s.executor.Execute(ctx, plan, body, kind, incoming, ExecModeNormal)
 	if result.FinalResult == nil {
 		return UpstreamResult{Err: result.Err}

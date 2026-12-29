@@ -83,12 +83,13 @@ func (pe *PlanExecutor) Execute(ctx context.Context, plan *TypedPlan, body map[s
 				continue
 			}
 			var res UpstreamResult
+			nodeRequest := withExecutionNode(incoming, *n)
 			if len(n.CandidateTargets) > 0 {
 				// Auto 节点在其 Model/Pool 获准范围内重新选择部署；TargetID 只是预测展示。
 				// 每次真实派发的指标已在 executeAutoNode 内逐次记录。
-				res = pe.server.executeAutoNode(ctx, plan, n, kind, body, incoming)
+				res = pe.server.executeAutoNode(ctx, plan, n, kind, body, nodeRequest)
 			} else {
-				res = pe.server.callTargetWithLease(ctx, n.TargetID, kind, body, incoming, WorkClassEssential)
+				res = pe.server.callTargetWithLease(ctx, n.TargetID, kind, body, nodeRequest, WorkClassEssential)
 				// 指标与执行记录使用实际派发的 Target，而不是规划预测。
 				pe.server.metrics.RecordResult(ctx, plan.RouteID, res.TargetName, res)
 			}

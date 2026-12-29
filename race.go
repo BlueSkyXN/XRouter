@@ -72,7 +72,7 @@ func (s *Server) movSerialBoundaryEscalate(ctx context.Context, r *http.Request,
 		return UpstreamResult{}, fmt.Errorf("serial_boundary_escalate requires target/candidates")
 	}
 	body0 := bodyWithRaceVariant(body, "")
-	first := s.callTargetWithLease(ctx, primary, APIChat, body0, r, WorkClassEssential)
+	first := s.callTargetWithLease(ctx, primary, APIChat, body0, withFlowNode(r, "stage_0", "primary"), WorkClassEssential)
 	s.metrics.RecordResult(ctx, decision.RouteName+"/race-primary", primary, first)
 	attempts := []raceAttempt{{Index: 0, Target: primary, Replica: 1, Result: first, Metrics: metricsFromResult(first, route.Race)}}
 	attempts[0].Succeeded = raceSucceeded(attempts[0].Result)
@@ -91,7 +91,7 @@ func (s *Server) movSerialBoundaryEscalate(ctx context.Context, r *http.Request,
 		if target == "" || target == primary {
 			continue
 		}
-		res := s.callTargetWithLease(ctx, target, APIChat, bodyWithRaceVariant(body, ""), r, WorkClassEnhancement)
+		res := s.callTargetWithLease(ctx, target, APIChat, bodyWithRaceVariant(body, ""), withFlowNode(r, fmt.Sprintf("stage_%d", idx), "escalation"), WorkClassEnhancement)
 		s.metrics.RecordResult(ctx, decision.RouteName+"/race-escalate", target, res)
 		att := raceAttempt{Index: idx, Target: target, Replica: 1, Result: res, Metrics: metricsFromResult(res, route.Race)}
 		att.Succeeded = raceSucceeded(att.Result)
@@ -184,7 +184,11 @@ func (s *Server) runFastestAcceptableRaceAttempts(ctx context.Context, r *http.R
 func (s *Server) runOneRaceAttempt(ctx context.Context, r *http.Request, body map[string]any, route RouteConfig, routeName string, index int, p racePlan) raceAttempt {
 	att := raceAttempt{Index: index, Target: p.Target, Effort: p.Effort, Replica: p.Replica}
 	variant := bodyWithRaceVariant(body, p.Effort)
-	res := s.callTargetWithLease(ctx, p.Target, APIChat, variant, r, WorkClassEssential)
+	nodeID := fmt.Sprintf("race_%d", index)
+	if route.Flow == "hedged_race_v1" {
+		nodeID = fmt.Sprintf("hedge_%d", index)
+	}
+	res := s.callTargetWithLease(ctx, p.Target, APIChat, variant, withFlowNode(r, nodeID, "race"), WorkClassEssential)
 	s.metrics.RecordResult(ctx, routeName+"/race", p.Target, res)
 	att.Result = res
 	att.Metrics = metricsFromResult(res, route.Race)

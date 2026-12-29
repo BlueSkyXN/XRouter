@@ -65,10 +65,12 @@ func (s *Server) handleResponsesDirectLike(w http.ResponseWriter, r *http.Reques
 	}
 
 	chatBody, shimErr := responsesToChatBody(body)
+	plan := s.planner.CompileResolvedPlan(decision)
+	r = s.bindExecutionPlan(r, plan)
 	var result UpstreamResult
 	attempted := false
 	// 保留已解析的主备顺序；协议只决定当前目标怎样调用，不重新排序。
-	for _, name := range decision.TargetNames {
+	for i, name := range decision.TargetNames {
 		t, ok := s.targetByName(name)
 		if !ok {
 			continue
@@ -86,7 +88,7 @@ func (s *Server) handleResponsesDirectLike(w http.ResponseWriter, r *http.Reques
 		}
 		d := decision
 		d.TargetNames = []string{name}
-		result = s.callWithFallback(r.Context(), payload, d, kind, r)
+		result = s.callWithFallback(r.Context(), payload, d, kind, withExecutionNode(r, plan.Nodes[i]))
 		attempted = true
 		if result.Err != nil || result.Status < 200 || result.Status >= 300 {
 			if (result.Status > 0 && !retryableStatus(result.Status)) || r.Context().Err() != nil {

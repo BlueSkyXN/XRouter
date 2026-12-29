@@ -129,6 +129,12 @@ The Core binary binds five extension points in `extensions.go`. Startup checks e
 
 The scheduler, request scope, journal, HTTP transport and downstream writer remain under Core control. These bindings grant no additional model calls. The diagnostic sink is separate from the persistent call journal.
 
+### Attempt correlation
+
+Core generates an execution `plan_id` for each inference request before the routing probe. The optional `plan_id` and `node_id` in `xrouter.call.v1` link dispatched attempts to their plan and stage. They come from the execution site, including repeated stages on one target, parallel samples and the selected writer. A retry within a deployment node has its own `attempt_id`. The auxiliary nodes `router_judge`, `listener_N` and `shadow_N` share the plan ID and remain outside the static core-strategy call bound.
+
+Journal start, terminal and recovered interruption records preserve these identifiers. Consumers must allow both fields to be absent on historical records and work outside an inference plan. They should use the recorded attempt ID to join events and leave missing stage identities unknown.
+
 `best_of_n_self_consistency_v1` groups canonical JSON or whitespace-normalized text and returns an original completion when a strict majority of usable samples agrees. With no majority it synthesizes through the configured aggregator, without calling the samples again. This is exact-form consistency, not a proof of semantic correctness. `allow_partial=false` rejects failed required MoA references or self-consistency samples; `true` still requires at least one usable sample. Judge-selected answers retain their original completion metadata.
 
 

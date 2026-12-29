@@ -92,8 +92,7 @@ func (s *Server) handleMoVStream(w http.ResponseWriter, r *http.Request, body ma
 		return
 	}
 	plan := flow.plan
-	s.emitEvent(s.planner.buildPlanEvent(PlanRequest{RequestID: d.RequestID}, plan))
-	r = r.WithContext(context.WithValue(r.Context(), flowTraceKey{}, flowTrace{planID: plan.PlanID}))
+	r = s.bindExecutionPlan(r, plan)
 	var result UpstreamResult
 	switch plan.FlowID {
 	case "parallel_synthesize_v2":
