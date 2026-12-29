@@ -50,7 +50,7 @@ func parseCallRecord(raw any, producer string) (callRecord, string, error) {
 		r.RequestID == "" || r.AttemptID == "" || r.RuntimeRevision == "" || r.TargetID == "" || r.AccountID == "" || r.ProviderID == "" || (r.AppID == "") != (r.ServiceID == "") {
 		return r, "", fmt.Errorf("调用记录身份不完整或不一致")
 	}
-	if r.WorkClass != "essential" && r.WorkClass != "enhancement" && r.WorkClass != "background" {
+	if r.WorkClass != "essential" && r.WorkClass != "enhancement" && r.WorkClass != "background" && r.WorkClass != "probe" {
 		return r, "", fmt.Errorf("调用记录 work_class 无效")
 	}
 	if _, err = time.Parse(time.RFC3339Nano, r.Timestamp); err != nil || r.DurationMS < 0 || r.Status < 0 || r.Status > 599 {
@@ -129,7 +129,10 @@ func (s *Server) ingestRecord(ctx context.Context, tx *sql.Tx, r callRecord, raw
 		ts, _ := time.Parse(time.RFC3339Nano, r.Timestamp)
 		_, err = tx.ExecContext(ctx, `INSERT INTO attempts(producer_id,attempt_id,app_id,service_id,request_id,phase,total_tokens,usage_state,timestamp,period,record) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 			r.ProducerID, r.AttemptID, r.AppID, r.ServiceID, r.RequestID, r.Phase, nil, r.UsageState, r.Timestamp, ts.In(s.location).Format("2006-01"), raw)
-		return err
+		if err != nil {
+			return err
+		}
+		return recordEvalAttempt(ctx, tx, r)
 	}
 	if err != nil {
 		return fmt.Errorf("尝试终态缺少已归集开始记录")
@@ -145,7 +148,10 @@ func (s *Server) ingestRecord(ctx context.Context, tx *sql.Tx, r callRecord, raw
 	// period 与稳定分页 ID 固定在 started；终态跨月或迟到都不挪账。
 	_, err = tx.ExecContext(ctx, "UPDATE attempts SET phase=?,total_tokens=?,usage_state=?,timestamp=?,record=? WHERE producer_id=? AND attempt_id=?",
 		r.Phase, r.TotalTokens, r.UsageState, r.Timestamp, raw, r.ProducerID, r.AttemptID)
-	return err
+	if err != nil {
+		return err
+	}
+	return recordEvalAttempt(ctx, tx, r)
 }
 
 type journalObservation struct {

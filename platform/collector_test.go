@@ -186,6 +186,7 @@ func TestCollectorRejectsInvalidRecordsWithoutAck(t *testing.T) {
 		"overflow":            func(r []map[string]any) { r[1]["total_tokens"] = json.Number("9223372036854775808") },
 		"fraction":            func(r []map[string]any) { r[1]["total_tokens"] = 0.5 },
 		"phase":               func(r []map[string]any) { r[1]["phase"] = "skipped" },
+		"work class":          func(r []map[string]any) { r[0]["work_class"] = "unrecognized" },
 		"response status":     func(r []map[string]any) { r[1]["response_status"] = "unrecognized" },
 		"early response end":  func(r []map[string]any) { r[0]["response_status"] = "completed" },
 		"changed app":         func(r []map[string]any) { r[1]["app_id"] = "another" },
@@ -207,6 +208,28 @@ func TestCollectorRejectsInvalidRecordsWithoutAck(t *testing.T) {
 				t.Fatal("invalid page acknowledged")
 			}
 		})
+	}
+}
+
+func TestCollectorAccountsForRoutingProbe(t *testing.T) {
+	// Core 的 Router Judge 用 probe 租约，journal 按原样记录租约的 work_class。
+	core := &collectorCore{}
+	for i, class := range []string{"probe", "essential", "enhancement", "background"} {
+		for j, phase := range []string{"started", "completed"} {
+			record := collectorRecord(2*i+j+1, class, phase)
+			record["work_class"] = class
+			core.records = append(core.records, record)
+		}
+	}
+	s := testPlatform(t, core)
+	for range 2 {
+		if err := s.collect(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		assertIngestion(t, s, 8, 4, 8, 32)
+	}
+	if core.ack != 8 {
+		t.Fatal("probe blocked journal acknowledgement", core.ack)
 	}
 }
 

@@ -49,13 +49,19 @@ func authorizedServices(ctx context.Context, db sqlReader, app string) (map[stri
 	return out, rows.Err()
 }
 func (s *Server) authenticateKey(r *http.Request) (applicationKey, error) {
+	return authenticateApplicationKey(s.db, r)
+}
+
+func authenticateApplicationKey(db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, r *http.Request) (applicationKey, error) {
 	var k applicationKey
 	auth := strings.Fields(r.Header.Get("Authorization"))
 	if len(auth) != 2 || !strings.EqualFold(auth[0], "Bearer") {
 		return k, fmt.Errorf("API Key required")
 	}
 	var raw string
-	err := s.db.QueryRowContext(r.Context(), `SELECT k.id,k.app_id,p.team_id,p.id,k.services,a.max_inflight,a.quota,p.quota,t.quota,t.max_inflight,p.max_inflight,k.max_inflight FROM api_keys k JOIN apps a ON a.id=k.app_id JOIN projects p ON p.id=a.project_id JOIN teams t ON t.id=p.team_id WHERE k.digest=? AND k.enabled=1 AND a.enabled=1 AND p.enabled=1 AND t.enabled=1`, digest(auth[1])).Scan(&k.ID, &k.AppID, &k.TeamID, &k.ProjectID, &raw, &k.MaxInflight, &k.AppQuota, &k.ProjectQuota, &k.TeamQuota, &k.TeamInflight, &k.ProjectInflight, &k.KeyInflight)
+	err := db.QueryRowContext(r.Context(), `SELECT k.id,k.app_id,p.team_id,p.id,k.services,a.max_inflight,a.quota,p.quota,t.quota,t.max_inflight,p.max_inflight,k.max_inflight FROM api_keys k JOIN apps a ON a.id=k.app_id JOIN projects p ON p.id=a.project_id JOIN teams t ON t.id=p.team_id WHERE k.digest=? AND k.enabled=1 AND a.enabled=1 AND p.enabled=1 AND t.enabled=1`, digest(auth[1])).Scan(&k.ID, &k.AppID, &k.TeamID, &k.ProjectID, &raw, &k.MaxInflight, &k.AppQuota, &k.ProjectQuota, &k.TeamQuota, &k.TeamInflight, &k.ProjectInflight, &k.KeyInflight)
 	if err != nil {
 		return k, fmt.Errorf("API Key invalid or application disabled")
 	}
@@ -219,22 +225,12 @@ func (s *Server) inference(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "invalid request payload")
 		return
 	}
-	sum := sha256.Sum256(payload)
 	requestID := randomToken("req_")
-	execution := map[string]any{"version": "xrouter.context.v1", "request_id": requestID, "app_id": k.AppID, "service_id": id, "revision": revision, "expires_at": time.Now().Add(3 * time.Minute).Unix(), "path": r.URL.Path, "body_sha256": hex.EncodeToString(sum[:])}
-	c, _ := json.Marshal(execution)
-	encoded := base64.RawURLEncoding.EncodeToString(c)
-	mac := hmac.New(sha256.New, []byte(s.cfg.SigningKey))
-	mac.Write([]byte(encoded))
-	signature := encoded + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
-	req, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(s.cfg.CoreURL, "/")+r.URL.Path, bytes.NewReader(payload))
+	req, err := s.managedRequest(ctx, managedCall{requestID, k.AppID, id, revision, r.URL.Path}, payload)
 	if err != nil {
 		fail(w, 502, "Core request creation failed")
 		return
 	}
-	req.Header.Set("Authorization", "Bearer "+s.cfg.DataKey)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-XRouter-Context", signature)
 	if session := r.Header.Get("X-Session-ID"); len(session) <= 256 {
 		req.Header.Set("X-Session-ID", session)
 	}
@@ -276,4 +272,27 @@ func (s *Server) inference(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+// 普通代理和显式评测共用同一份签名与 Core 推理身份，不能转发调用者的凭据。
+type managedCall struct {
+	requestID, appID, serviceID, revision, path string
+}
+
+func (s *Server) managedRequest(ctx context.Context, call managedCall, payload []byte) (*http.Request, error) {
+	sum := sha256.Sum256(payload)
+	execution := map[string]any{"version": "xrouter.context.v1", "request_id": call.requestID, "app_id": call.appID, "service_id": call.serviceID, "revision": call.revision, "expires_at": time.Now().Add(3 * time.Minute).Unix(), "path": call.path, "body_sha256": hex.EncodeToString(sum[:])}
+	c, _ := json.Marshal(execution)
+	encoded := base64.RawURLEncoding.EncodeToString(c)
+	mac := hmac.New(sha256.New, []byte(s.cfg.SigningKey))
+	mac.Write([]byte(encoded))
+	signature := encoded + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	req, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(s.cfg.CoreURL, "/")+call.path, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+s.cfg.DataKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-XRouter-Context", signature)
+	return req, nil
 }
