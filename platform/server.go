@@ -177,7 +177,9 @@ func (s *Server) Routes() http.Handler {
 		m.HandleFunc("POST /api/"+name, s.withSession(func(w http.ResponseWriter, r *http.Request) { s.createResource(w, r, name) }))
 		m.HandleFunc("PATCH /api/"+name+"/{id}", s.withSession(func(w http.ResponseWriter, r *http.Request) { s.updateResource(w, r, name) }))
 	}
+	m.HandleFunc("GET /api/memberships", s.withSession(s.listMemberships))
 	m.HandleFunc("POST /api/memberships", s.withSession(s.membership))
+	m.HandleFunc("GET /api/grants", s.withSession(s.listGrants))
 	m.HandleFunc("POST /api/grants", s.withSession(s.grant))
 	m.HandleFunc("GET /api/keys", s.withSession(s.listKeys))
 	m.HandleFunc("POST /api/keys", s.withSession(s.createKey))

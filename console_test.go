@@ -173,6 +173,36 @@ func TestConsoleCallQueryValidationAndDisabledJournal(t *testing.T) {
 	}
 }
 
+func TestConsolePreviousRevisionReadOnly(t *testing.T) {
+	s, cfg, h, calls := consoleFixture(t, false, nil)
+	cookie := consoleLogin(t, h)
+	read := func() *httptest.ResponseRecorder {
+		return consoleRequest(h, "GET", "/console/api/runtime/previous", nil, cookie)
+	}
+	if w := read(); w.Code != http.StatusNotFound {
+		t.Fatalf("unexpected predecessor: %d", w.Code)
+	}
+	oldID := s.CurrentRevision().RevisionID
+	cfg.Routes["later"] = RouteConfig{Type: "direct", Target: "t"}
+	raw, _ := json.Marshal(cfg)
+	if err := s.ApplyManifest(raw, "compare"); err != nil {
+		t.Fatal(err)
+	}
+	w := read()
+	var previous struct {
+		Revision string `json:"revision_id"`
+		Manifest Config `json:"manifest"`
+	}
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &previous) != nil ||
+		previous.Revision != oldID || previous.Manifest.Routes["direct"].Target != "t" ||
+		previous.Manifest.Routes["later"].Target != "" || strings.Contains(w.Body.String(), "fixture-upstream") {
+		t.Fatalf("wrong comparison snapshot: %d %s", w.Code, previous.Revision)
+	}
+	if calls.Load() != 0 || s.CurrentRevision().RevisionID == oldID {
+		t.Fatal("comparing versions must not call an upstream or roll back")
+	}
+}
+
 func TestConsoleCallDetailsPinActualRuntimeAcrossApply(t *testing.T) {
 	started, finish := make(chan struct{}), make(chan struct{})
 	var once sync.Once

@@ -22,7 +22,9 @@ func (s *Server) upstreamResources(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := "/admin/v1/" + r.PathValue("resource")
-	if r.PathValue("resource") != "accounts" && r.PathValue("resource") != "targets" {
+	switch r.PathValue("resource") {
+	case "accounts", "targets", "health":
+	default:
 		fail(w, 404, "资源不存在")
 		return
 	}

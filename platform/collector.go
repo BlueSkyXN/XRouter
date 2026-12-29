@@ -19,6 +19,8 @@ type callRecord struct {
 	EventID         string `json:"event_id"`
 	RequestID       string `json:"request_id"`
 	AttemptID       string `json:"attempt_id"`
+	PlanID          string `json:"plan_id,omitempty"`
+	NodeID          string `json:"node_id,omitempty"`
 	AppID           string `json:"app_id,omitempty"`
 	ServiceID       string `json:"service_id,omitempty"`
 	RuntimeRevision string `json:"runtime_revision"`
@@ -90,7 +92,8 @@ func parseCallRecord(raw any, producer string) (callRecord, string, error) {
 func sameAttempt(a, b callRecord) bool {
 	return a.RequestID == b.RequestID && a.AppID == b.AppID && a.ServiceID == b.ServiceID &&
 		a.RuntimeRevision == b.RuntimeRevision && a.TargetID == b.TargetID && a.AccountID == b.AccountID &&
-		a.ProviderID == b.ProviderID && a.WorkClass == b.WorkClass
+		a.ProviderID == b.ProviderID && a.WorkClass == b.WorkClass &&
+		a.PlanID == b.PlanID && a.NodeID == b.NodeID
 }
 
 func decodeStoredRecord(raw string) (any, error) {

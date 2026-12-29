@@ -55,6 +55,7 @@ func (a *AdminAPI) Routes() http.Handler {
 	mux.HandleFunc("/admin/v1/runtime/apply", a.withAdminAuth(a.handleRuntimeApply))
 	mux.HandleFunc("/admin/v1/runtime/rollback", a.withAdminAuth(a.handleRuntimeRollback))
 	mux.HandleFunc("/admin/v1/runtime/export", a.withAdminAuth(a.handleRuntimeExport))
+	mux.HandleFunc("/admin/v1/runtime/previous", a.withAdminAuth(a.handleRuntimePrevious))
 
 	mux.HandleFunc("/admin/v1/validate", a.withAdminAuth(a.handleValidate))
 	mux.HandleFunc("/admin/v1/plan", a.withAdminAuth(a.handlePlan))
@@ -370,12 +371,32 @@ func (a *AdminAPI) handleRuntimeExport(w http.ResponseWriter, r *http.Request) {
 	enc.Encode(export)
 }
 
+// 比较只读当前的回滚前驱，不按浏览器传入的路径或历史版本号加载配置。
+func (a *AdminAPI) handleRuntimePrevious(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "use GET")
+		return
+	}
+	previous := a.server.snapshots.Previous()
+	if previous == nil {
+		writeError(w, http.StatusNotFound, "no_previous_revision", "no previous revision available")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"revision_id": previous.RevisionID,
+		"manifest":    redactedConfigExport(previous.Config),
+	})
+}
+
 // redactedConfigExport creates a safe copy of the config for export.
 // All credential values and API keys are replaced with redaction markers.
 func redactedConfigExport(cfg Config) map[string]any {
 	b, _ := json.Marshal(cfg)
 	var out map[string]any
-	_ = json.Unmarshal(b, &out)
+	decoder := json.NewDecoder(bytes.NewReader(b))
+	decoder.UseNumber()
+	_ = decoder.Decode(&out)
 	if len(cfg.Auth.APIKeys) > 0 {
 		out["auth"].(map[string]any)["api_keys"] = []string{"**REDACTED**"}
 	}
