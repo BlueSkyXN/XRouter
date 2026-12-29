@@ -1,17 +1,11 @@
 # XRouter
 
-XRouter 是一个自托管、OpenAI-compatible 的 LLM 路由控制层，当前正式实现是单一 Go gateway。
+XRouter 是一个自托管的模型路由服务。客户端通过 `/v1/chat/completions` 或 `/v1/responses` 调用，在 `model` 中选择已配置的策略。Core 执行固定映射、智能选模、多模型编排与竞速，并记录实际尝试和用量。
 
-本仓库正在增量实现独立的 Go/SQLite Platform 与 React Console。已验证本地基础闭环，完整两阶段算法和企业产品功能尚未交付；参见 [实施状态](docs/IMPLEMENTATION_STATUS.md)。以下单 module/单制品说明指 Core，不包含新增的可选 Platform。
+- 单独使用时，运行 `xrouter`。带界面的构建内嵌 Console，可配置上游、核对计划、比较版本与排查调用。
+- 团队共享时，另行启动 `xrouter-platform`。Platform 用 SQLite 管理团队、项目、应用、服务授权、周期用量和批量评测，实际推理由 Core 负责。
 
-它的目标不是做一个 OpenRouter 替代品，而是在你自己的基础设施里提供可审计、可配置、可发布的模型路由控制面。XRouter 把请求里的 `model` 字段视为策略入口，不只是上游模型名：同一个 OpenAI-style client 可以继续调用 `/v1/chat/completions` 或 `/v1/responses`，由 XRouter 在后端执行 direct alias、smart router、MoV / MoA、race / degradation guard、prefix-cache bookkeeping、explicit passthrough 等策略。
-
-本仓库是早期 dual-language / local package 的 Go-only 正式化版本。可部署单元明确收敛为：
-
-- 一个 Go module：`github.com/BlueSkyXN/XRouter`
-- 一个 Docker image
-- 一个 `xrouter` binary
-- 一套 GitHub Actions CI / release packaging workflow
+用 `make build-console build-platform-web` 构建两份带页面的程序。只需要 API 时可用 `make build` 或 `make build-platform`，无需 Node。两个 Go 模块各有独立测试，在仓库根运行 `make check-product` 可以一起验证。
 
 ## 算法设计与当前实现
 
@@ -102,6 +96,8 @@ Provider credentials 应优先通过环境变量注入，例如 `OPENAI_API_KEY`
 ## 文档入口
 
 - [Platform 与 Console](docs/PLATFORM.md)：当前闭环、配置和构建。
+- [批量评测](docs/EVALUATIONS.md)：显式执行样本、核实用量和比较版本。
+- [备份与回迁](docs/RESTORE.md)：核对两端状态，在新目录验证续办和回滚。
 - [开发实施状态](docs/IMPLEMENTATION_STATUS.md)：M0–M5 实际进度与未完成项。
 
 - `docs/README.md`：文档地图、阅读顺序和文档维护规则。

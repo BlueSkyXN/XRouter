@@ -77,14 +77,14 @@ jobs:
           go test ./...
           go test -race -count=1 ./...
       - name: Build
-        run: make build VERSION="${RELEASE_TAG}" COMMIT="${GITHUB_SHA}" DATE=release-preflight
+        run: make build VERSION="${RELEASE_TAG}" COMMIT="$(git rev-parse HEAD)" DATE=release-preflight
       - name: Version smoke
         run: ./dist/xrouter -version
       - name: Local non-live smoke
         run: scripts/smoke-local.sh
       - name: Platform binary version smoke
         run: |
-          make build-platform VERSION="${RELEASE_TAG}" COMMIT="${GITHUB_SHA}" DATE=release-preflight
+          make build-platform VERSION="${RELEASE_TAG}" COMMIT="$(git rev-parse HEAD)" DATE=release-preflight
           ./dist/xrouter-platform -version
       - name: WebUI binary build smoke
         run: |
@@ -94,6 +94,7 @@ jobs:
           python3 scripts/smoke-platform.py --expect-web
           python3 scripts/smoke-console.py
           python3 scripts/smoke-recovery.py
+          python3 scripts/smoke-restore.py
 
   binaries:
     name: Build ${{ matrix.goos }}/${{ matrix.goarch }}

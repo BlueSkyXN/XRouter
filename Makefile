@@ -15,7 +15,7 @@ ifneq ($(strip $(WEBUI_MISSING)),)
 .PHONY: $(WEBUI_STAMP)
 endif
 
-.PHONY: test-platform build-platform build-web build-console build-platform-web check-product smoke-platform smoke-console smoke-recovery
+.PHONY: test-platform build-platform build-web build-console build-platform-web check-product smoke-platform smoke-console smoke-recovery smoke-restore
 
 test-platform:
 	cd platform && $(GO) vet ./...
@@ -52,11 +52,15 @@ smoke-console: build-console
 smoke-recovery: build build-platform
 	python3 scripts/smoke-recovery.py
 
+smoke-restore: build build-platform
+	python3 scripts/smoke-restore.py
+
 check-product: check-docs vet test race test-platform
 	$(MAKE) build-console build-platform-web
 	python3 scripts/smoke-platform.py --expect-web
 	python3 scripts/smoke-console.py
 	python3 scripts/smoke-recovery.py
+	python3 scripts/smoke-restore.py
 
 GO ?= go
 BINARY ?= xrouter

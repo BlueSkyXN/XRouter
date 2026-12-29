@@ -36,6 +36,9 @@ required_files=(
   "scripts/smoke-console.py"
   "scripts/smoke-platform.py"
   "scripts/smoke-recovery.py"
+  "scripts/smoke-restore.py"
+  "docs/RESTORE.md"
+  "docs/EVALUATIONS.md"
 )
 
 missing=()
@@ -137,6 +140,7 @@ for needle in (
     "scripts/smoke-platform.py --expect-web",
     "scripts/smoke-console.py",
     "scripts/smoke-recovery.py",
+    "scripts/smoke-restore.py",
     "make package-current",
 ):
     if needle not in release:

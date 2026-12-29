@@ -5,7 +5,7 @@ Platform/Console、SecretStore、持久调用日志与环境变量见 [Platform 
 用量页面区分统计读取时间、补拉确认时间和源事件时间；已知 Token 不含估算/未知部分。
 归集遇到 producer 变化、游标越出保留范围或重复内容冲突时，先核对成套备份，不能手改游标跳过。
 Core 日志只回收不再参与恢复的连续段前缀；长请求或删除失败可使已确认日志仍占空间。
-日志达到上限将拒绝新派发，不覆盖未确认记录。完整备份回迁和保留期工具仍待 TASK-23 验收。
+日志达到上限将拒绝新派发，不覆盖未确认记录。按[成套备份与恢复](RESTORE.md)同时核对两端状态。可用 `make smoke-restore` 在临时目录演练回迁。
 Console 的 `/console/api/calls` 只读查询实际保留尝试；已回收历史不补猜，游标失效后刷新。
 独立模式可用 `make smoke-console` 验证无 Platform 的管理/推理/恢复链路。
 Console 持久发布的待定操作指针保存在当前标签页会话，只查询回执或显式结束，不自动重发。
@@ -241,7 +241,7 @@ Do not create tags, GitHub Releases, GHCR pushes, or production deployments from
 
 Build a fresh binary before running it; root-level `XRouter` binaries and old copied `local/` projects are not the maintained source. The current `Makefile` writes `dist/xrouter` for the host platform (use `.exe` on Windows).
 
-To enable runtime management, set `admin.enabled=true` in the startup file, keep `admin.listen=127.0.0.1:8081`, and populate the environment variable named by `admin.api_keys_env`. The service binds both required listeners before serving either one. An unavailable Admin port is a startup failure, not a warning followed by partial startup.
+To enable runtime management, set `admin.enabled=true` in the startup file and populate the environment variable named by `admin.api_keys_env`. For a single host with a shared network namespace, keep `admin.listen=127.0.0.1:8081`. When running in separate containers, use a dedicated internal network and bind the Admin listener to a private address reachable from Platform. Keep the Admin port off the public host interface. Mount a writable persistent Core volume at `server.state_dir` for revisions, operation receipts, the credential store and the call journal. Platform needs a separate persistent volume for SQLite. The gateway opens both required listeners before serving either one.
 
 ```bash
 # A running service must already have the matching admin token.

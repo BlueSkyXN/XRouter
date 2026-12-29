@@ -19,6 +19,8 @@ Read these files in order when onboarding or reviewing a change:
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Runtime architecture, request lifecycle, route dispatch order, and invariants. |
 | [CONFIGURATION.md](CONFIGURATION.md) | Canonical config schema, route kinds, provider targets, request overrides, and security-sensitive fields. |
 | [OPERATIONS.md](OPERATIONS.md) | Local runbook, production deployment baseline, smoke checks, and troubleshooting. |
+| [RESTORE.md](RESTORE.md) | 成套备份、迁入新目录、恢复游标和回滚的验证方法。 |
+| [EVALUATIONS.md](EVALUATIONS.md) | 显式批量评测、版本对照、调用记录与已知限制。 |
 | [OPENAI_COMPATIBILITY.md](OPENAI_COMPATIBILITY.md) | OpenAI-compatible endpoint support and explicit compatibility limits. |
 | [TESTING_AND_CI.md](TESTING_AND_CI.md) | Local validation commands and GitHub Actions coverage. |
 | [PERFORMANCE.md](PERFORMANCE.md) | 代码瘦身范围、实测前后数据、复测步骤与不变的行为边界。 |
