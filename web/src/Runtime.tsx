@@ -148,8 +148,9 @@ export function Runtime() {
     setBase(current.revision_id); setDraft(undefined); setDirty(false);
     await runtime.reload();
   }
-  async function loadDraft(id: string) {
+  async function loadDraft(id: string, savedVersion?: number) {
     const value = await api<Row>('/drafts/' + encodeURIComponent(id));
+    if (savedVersion !== undefined && value.version !== savedVersion) throw new Error('保存后草稿已被其他操作修改。请重新读取并核对版本。');
     if (!isObject(value.manifest)) throw new Error('草稿配置格式错误');
     setBaseline(value.manifest); setActive(undefined);
     setText(JSON.stringify(value.manifest, null, 2)); setBase(value.base_revision);
@@ -160,7 +161,9 @@ export function Runtime() {
   async function saveDraft() {
     const saved = await api<Row>('/drafts', 'POST', { id: draft?.id, expected_version: draft?.version ?? 0, base_revision: base, manifest: config });
     // 重新读取已固定的服务定义，确保编辑器与将要发布的草稿一致。
-    await loadDraft(saved.id); setRefresh(v => v + 1); setResult(saved);
+    setDraft({ id: saved.id, version: saved.version }); setDirty(true);
+    setRefresh(v => v + 1); setResult(saved);
+    await loadDraft(saved.id, saved.version);
   }
   async function publish() {
     let input: Row;
@@ -172,11 +175,23 @@ export function Runtime() {
     } else {
       input = { manifest: config, expected_revision: base };
     }
-    const publication = await (consoleMode ? consoleMutation('apply', input) : api<Row>('/publish', 'POST', input));
+    const publication = await (consoleMode ? consoleMutation('apply', input) : platformMutation('/publish', input));
     setResult(publication);
     if (consoleMode && publication.revision_id) { setBase(publication.revision_id); setDirty(false); }
     await runtime.reload(); setRefresh(v => v + 1);
     try { await readActive(); } catch (e) { setActive(undefined); setError('已收到发布结果，请重新读取生效配置。' + String(e)); }
+  }
+
+  async function platformMutation(path: '/publish' | '/rollback', input: Row) {
+    try { return await api<Row>(path, 'POST', input); }
+    catch (e) {
+      if (e instanceof APIError && e.data.status && e.data.id) setResult(e.data);
+      if (!(e instanceof APIError) || e.status >= 500 || e.status === 408) {
+        await runtime.reload(); setRefresh(v => v + 1);
+        throw new Error('未核实操作结果，请先检查发布记录与运行版本。' + String(e));
+      }
+      throw e;
+    }
   }
 
   return <Page title="配置、草稿与发布" description="草稿不等于生效配置；发布固定版本，冲突不会静默覆盖。">
@@ -184,7 +199,7 @@ export function Runtime() {
     <ErrorBox error={error || runtime.error || capabilities.error} />
     <Alert type="info" message={`当前模型服务可发布算法：${(capabilities.data.service_algorithms ?? []).join('、') || '尚未读取'}`}
       description={consoleMode ? '编辑表单和高级 JSON 会更新同一份配置。请先校验，再检查版本差异。' : '保存草稿或直接发布时，平台会从模型服务目录固定启用的服务。先保存草稿再校验，可核对将要发布的服务与预算。'} />
-    {readOnly && <Alert type="info" message="Platform 托管模式：Console 只读，修改由 Platform 发布。" />}
+    {consoleMode && runtime.data.mode === 'managed' && <Alert type="info" message="Platform 托管模式：Console 只读，修改由 Platform 发布。" />}
     {consoleMode && runtime.data.persistent_state === false && <Alert type="warning" message="未启用持久状态：运行修改在重启后不恢复，也没有持久操作回执。"/>}
     {consoleMode && pending && <Card title="上次操作结果待核实" className="section"><Typography.Paragraph>操作 {pending.kind} · {pending.id}</Typography.Paragraph>
       <Typography.Paragraph type="secondary">查询不到回执不代表没有执行。不会自动重新发布；查询终态，或显式取消尚未开始的操作以阻止迟到提交。该操作 ID 保存在当前浏览器标签页会话中。</Typography.Paragraph>
@@ -198,8 +213,12 @@ export function Runtime() {
       {!consoleMode && <DraftPicker busy={busy} refresh={refresh} onLoad={id => replaceEditor(() => loadDraft(id))} />}
       <Button danger disabled={readOnly || busy || Boolean(pending) || !runtime.data.previous_revision}
         onClick={() => modal.confirm({ title: '回滚到前一运行版本？', content: '不回滚账号、Key 或已发生用量。', onOk: () => perform(async () => {
-          setResult(await (consoleMode ? consoleMutation('rollback', { expected_active_revision: runtime.data.revision_id }) : api<Row>('/rollback', 'POST', { expected_revision: runtime.data.revision_id })));
+          setResult(await (consoleMode ? consoleMutation('rollback', { expected_active_revision: runtime.data.revision_id }) : platformMutation('/rollback', { expected_revision: runtime.data.revision_id })));
           await runtime.reload(); setRefresh(v => v + 1);
+          if (active) {
+            try { await readActive(); }
+            catch (e) { setActive(undefined); setError('已收到回滚结果，请重新读取配置。' + String(e)); }
+          }
         }) })}>回滚</Button>
     </Space>
     {base && <Typography.Paragraph type="secondary">编辑基线：{base}{draft ? ` · 草稿版本 ${draft.version}` : ''}{dirty ? ' · 有未保存修改' : ''}</Typography.Paragraph>}

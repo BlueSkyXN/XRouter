@@ -8,8 +8,12 @@ async page => {
   const button = name => page.getByRole('button', { name, exact: typeof name === 'string' });
   const click = name => button(name).click();
   const pick = async (name, text) => {
-    await page.getByRole('combobox', { name, exact: true, disabled: false }).press('ArrowDown');
-    await page.locator('.ant-select-dropdown:visible .ant-select-item-option-content').filter({ hasText: text }).first().click();
+    const combo = page.getByRole('combobox', { name, disabled: false });
+    await combo.fill(text);
+    const choice = page.locator('.ant-select-dropdown:visible .ant-select-item-option-content').filter({ hasText: text }).last();
+    await choice.waitFor();
+    await combo.press('Enter');
+    if (name !== '允许的 Target') await choice.waitFor({ state: 'hidden' });
   };
   const noOverflow = () => page.waitForFunction(() => document.documentElement.scrollWidth <= innerWidth);
   const unexpected = [];
@@ -44,10 +48,14 @@ async page => {
       const input = req.postDataJSON();
       writes.push({ method: req.method(), path, input });
       if (path === 'teams/team-1') { Object.assign(team, input); return ok(); }
+      if (path === 'services' && role === 'admin') return json({ id: input.id });
+      if (path === 'apps' && role === 'team_admin') return json({ id: 'app-3' });
+      if (path === 'projects' && role === 'team_admin') return json({ id: 'project-3' });
       if (path === 'services/model-1') { Object.assign(svc, input); return ok(); }
       if (path === 'memberships' && role === 'admin') { added = !input.remove; return ok(); }
       if (path === 'grants' && input.app_id === app.id) { granted = !input.remove; return ok(); }
       if (path === 'keys') { keyBody = input; return json({ id: 'test-id', key: 'synthetic-single-use' }); }
+      if (path === 'keys/test-id') return ok();
       if (path === 'targets/t/test') return json({ ok: true, target_id: 't', duration_ms: 9, upstream_status: 200, request_id: 'req-1', upstream_attempted: true, usage: null });
       if (path === 'drafts') return json({ id: 'draft-one', version: 1, base_revision: 'rev-ui' });
       if (path === 'publish') return fail(409, '草稿版本冲突');
@@ -98,9 +106,18 @@ async page => {
   expect(team.quota === null, '清空配额没有提交 null');
   await goto('/services');
   await page.getByRole('row').filter({ hasText: '示例服务' }).getByRole('button', { name: /编.*辑/ }).click();
+  await page.getByLabel('并行上限', { exact: true }).fill('8'); await click(/保.*存/);
+  await page.getByText('请输入 0 至 7 之间的整数').waitFor();
   await page.getByLabel('并行上限', { exact: true }).fill('4'); await click(/保.*存/);
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
   expect(JSON.stringify(writes.at(-1).input) === '{"max_parallel":4}', '预算提交错误');
+  await click('新增模型服务');
+  await page.getByLabel('名称', { exact: true }).fill('新服务');
+  await page.getByLabel('公开服务 ID', { exact: true }).fill('public/model');
+  await pick('绑定 Core Route ID', 'auto');
+  await pick('允许的 Target', 't'); await page.getByLabel('调用上限', { exact: true }).focus(); await click(/保.*存/);
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  expect(writes.at(-1).input.targets.join() === 't' && writes.at(-1).input.route_id === 'auto', '创建服务缺少绑定');
   await goto('/grants'); await pick('选择团队', '开发团队');
   await pick('团队成员选择', '成员'); await click('添加成员');
   await page.getByText('成员', { exact: true }).waitFor();
@@ -127,8 +144,16 @@ async page => {
   await button('撤销授权').waitFor();
   expect(granted && writes.at(-1).input.service_id === svc.id && writes.at(-1).input.app_id === app.id && !writes.at(-1).input.team_id, '应用授权范围错误');
   await goto('/users'); await page.getByText('无权访问用户', { exact: true }).waitFor();
-  await goto('/projects'); await click('新增项目'); await page.getByLabel('所属团队').waitFor();
-  await page.keyboard.press('Escape');
+  await goto('/projects'); await click('新增项目');
+  await page.getByLabel('名称', { exact: true }).fill('新项目');
+  await pick('所属团队', '开发团队'); await click(/保.*存/);
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  expect(writes.at(-1).input.team_id === team.id && writes.at(-1).input.quota === null, '团队管理员项目归属或默认配额错误');
+  await goto('/apps'); await click('新增应用');
+  await page.getByLabel('名称', { exact: true }).fill('新应用');
+  await pick('所属项目', '服务项目'); await pick('应用负责人', '成员'); await click(/保.*存/);
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  expect(writes.at(-1).input.project_id === project.id && writes.at(-1).input.owner_id === 'm', '应用归属或成员分配错误');
 
   role = 'member';
   await goto('/grants'); await page.getByText('无权访问成员与授权', { exact: true }).waitFor();
@@ -139,6 +164,10 @@ async page => {
   await page.getByLabel('Key 名称').fill('示例 Key'); await click('创建 Key');
   await page.getByText('请立即复制完整 Key，关闭后无法找回', { exact: true }).waitFor();
   expect(keyBody.app_id === app.id && keyBody.max_inflight === 10, 'Key 没有绑定应用');
+  await click('修改并发');
+  await page.getByRole('dialog').getByLabel('Key 并发上限').fill('3'); await click('保存并发');
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  expect(writes.at(-1).input.max_inflight === 3 && writes.at(-1).method === 'PATCH', '并发修改未落到所选 Key');
   await pick('选择应用', '尚未授权的应用');
   await page.getByText(/应用当前没有可用服务/).waitFor();
   expect(await page.getByRole('combobox', { name: '进一步缩小服务范围' }).isDisabled() &&
