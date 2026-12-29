@@ -492,7 +492,7 @@ func (s *Server) streamLeasedWithGate(ctx context.Context, w http.ResponseWriter
 		}
 		return UpstreamResult{TargetName: targetName, Target: target, Err: err}
 	}
-	res := s.streamTargetUnleased(ctx, w, targetName, kind, body, incoming, gate)
+	res := s.streamTargetUnleased(ctx, w, lease, kind, body, incoming, gate)
 	s.scheduler.ReserveAttemptBytes(lease, int64(len(res.Body)))
 	s.finishTargetLease(ctx, lease, res)
 	if s.journal != nil {
@@ -503,7 +503,8 @@ func (s *Server) streamLeasedWithGate(ctx context.Context, w http.ResponseWriter
 	s.emitLeaseAttempt(incoming, lease, kind, res)
 	return res
 }
-func (s *Server) streamTargetUnleased(ctx context.Context, w http.ResponseWriter, targetName string, kind APIKind, body map[string]any, incoming *http.Request, gate func() error) UpstreamResult {
+func (s *Server) streamTargetUnleased(ctx context.Context, w http.ResponseWriter, lease *Lease, kind APIKind, body map[string]any, incoming *http.Request, gate func() error) UpstreamResult {
+	targetName := lease.TargetID
 	start := time.Now()
 	target, ok := s.targetByName(targetName)
 	if !ok {
@@ -536,7 +537,14 @@ func (s *Server) streamTargetUnleased(ctx context.Context, w http.ResponseWriter
 	}
 	defer resp.Body.Close()
 	if retryableStatus(resp.StatusCode) || (gate != nil && (resp.StatusCode < 200 || resp.StatusCode >= 300)) {
-		data, readErr := readLimitedResponseBody(resp.Body, s.cfg.Server.MaxUpstreamBodyBytes)
+		limit, budgetBound := s.cfg.Server.MaxUpstreamBodyBytes, false
+		if gate != nil {
+			limit, budgetBound = s.attemptReadLimit(lease)
+		}
+		data, readErr := readLimitedResponseBody(resp.Body, limit)
+		if budgetBound && errors.Is(readErr, errResponseBodyLimit) {
+			readErr = ErrIntermediateSpace
+		}
 		return UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), Body: data, Duration: time.Since(start), Err: readErr, UpstreamAttempted: true}
 	}
 	capture := newStreamUsageCapture(start)

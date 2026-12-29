@@ -32,6 +32,10 @@ func (s *Server) prepareFlowStream(body map[string]any, d RouteDecision, kind AP
 	}
 	flow := &flowStreamPlan{}
 	switch route.Flow {
+	case "hedged_race_v1", "parallel_race_max_output_v1", "race_max_output_v1", "max_output_race_v1":
+		if err := validateStreamRace(route, body, kind); err != nil {
+			return nil, err
+		}
 	case "parallel_synthesize_v2":
 		var err error
 		route, err = synthesisRoute(route)
@@ -90,7 +94,13 @@ func (s *Server) handleMoVStream(w http.ResponseWriter, r *http.Request, body ma
 	plan := flow.plan
 	s.emitEvent(s.planner.buildPlanEvent(PlanRequest{RequestID: d.RequestID}, plan))
 	r = r.WithContext(context.WithValue(r.Context(), flowTraceKey{}, flowTrace{planID: plan.PlanID}))
-	result := s.streamSynthesis(w, r, body, kind, flow)
+	var result UpstreamResult
+	switch plan.FlowID {
+	case "parallel_synthesize_v2":
+		result = s.streamSynthesis(w, r, body, kind, flow)
+	default:
+		result = s.streamRace(w, r, body, kind, plan)
+	}
 	if result.Wrote {
 		if r.Context().Err() == nil && result.Err == nil && result.ResponseStatus != "failed" && result.ResponseStatus != "incomplete" {
 			s.launchShadowCalls(r, body, d, kind, result.TargetName)

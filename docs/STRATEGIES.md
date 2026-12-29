@@ -238,4 +238,4 @@ XRouter v5 keeps a `race` strategy family for provider/runtime anomalies such as
 The default boundary sequence is `516 + 518(n-1)`, but both start and step are route-level config values.
 For `race.selection: fastest_acceptable`, XRouter returns the first successful non-degraded attempt and cancels remaining attempts; comparison-based selections still wait for all results.
 
-See [Race details](DEGRADATION_GUARD_AND_RACE.md) and [current/target Race contracts](design/05_RACE_AND_ACCEPTANCE.md). All current MoA/MoV wrappers require stream=false. The [flow chapter](design/04_FLOW_CONTRACTS.md) spells out partial/failure behavior and remaining requirements for all ten flows.
+See [Race details](DEGRADATION_GUARD_AND_RACE.md) and [streaming compatibility](OPENAI_COMPATIBILITY.md#explicit-streaming-flows) for the current selection and writer rules. The [flow chapter](design/04_FLOW_CONTRACTS.md) preserves the design goals and historical behavior.
