@@ -55,6 +55,10 @@ type CompileResult struct {
 // Compile 执行完整的 Manifest 编译流程
 // Strict Decode → Normalize → Validate → Resolve References → Detect Cycle → Compute Digest → Snapshot
 func (mc *ManifestCompiler) Compile(data []byte, sourcePath string) CompileResult {
+	return mc.compile(data, sourcePath, "")
+}
+
+func (mc *ManifestCompiler) compile(data []byte, sourcePath, restoredStateDir string) CompileResult {
 	result := CompileResult{Problems: make([]string, 0)}
 
 	// Step 1: Strict Decode (shared entry point, FIX FIND-006)
@@ -79,6 +83,11 @@ func (mc *ManifestCompiler) Compile(data []byte, sourcePath string) CompileResul
 	}
 
 	// Step 4: Resolve References
+	// 仅在读取或复核持久版本时使用当前状态目录。旧文件可能仍记着备份前的路径；
+	// state_dir 属于启动设置，不参与版本摘要，普通发布仍按输入校验。
+	if restoredStateDir != "" {
+		cfg.Server.StateDir = restoredStateDir
+	}
 	if err := cfg.resolveSecrets(); err != nil {
 		result.Err = err
 		return result
@@ -114,11 +123,15 @@ func (mc *ManifestCompiler) Compile(data []byte, sourcePath string) CompileResul
 
 // CompileFromFile 从文件编译 Manifest
 func (mc *ManifestCompiler) CompileFromFile(path string) CompileResult {
+	return mc.compileFromFile(path, "")
+}
+
+func (mc *ManifestCompiler) compileFromFile(path, restoredStateDir string) CompileResult {
 	data, err := readConfigFile(path)
 	if err != nil {
 		return CompileResult{Err: fmt.Errorf("read manifest: %w", err)}
 	}
-	return mc.Compile(data, path)
+	return mc.compile(data, path, restoredStateDir)
 }
 
 // detectReferenceCycles 检测引用循环
@@ -369,7 +382,7 @@ func (sh *SnapshotHolder) persistRevisionFile(dir string, snap *RuntimeSnapshot)
 	}
 	path := filepath.Join(dir, snap.RevisionID+".json")
 	if b, err := readConfigFile(path); err == nil {
-		r := NewManifestCompiler().Compile(b, path)
+		r := NewManifestCompiler().compile(b, path, sh.stateDir)
 		if r.Err != nil {
 			return fmt.Errorf("existing revision is corrupt: %w", r.Err)
 		}
@@ -446,7 +459,7 @@ func (sh *SnapshotHolder) readRevision(c *ManifestCompiler, id string) (*Runtime
 	if !revisionNamePattern.MatchString(id) {
 		return nil, fmt.Errorf("invalid revision name")
 	}
-	r := c.CompileFromFile(filepath.Join(sh.stateDir, "revisions", id+".json"))
+	r := c.compileFromFile(filepath.Join(sh.stateDir, "revisions", id+".json"), sh.stateDir)
 	if r.Err != nil {
 		return nil, r.Err
 	}
