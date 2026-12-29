@@ -5,28 +5,35 @@ import { api } from './api';
 export type Row = Record<string, any>;
 export type Identity = { id: string; username: string; role: string };
 
-export function useData(path: string) {
+export function useData(path: string | null) {
   const [data, setData] = useState<Row>({});
+  const [loadedPath, setLoadedPath] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const sequence = useRef(0);
+  const current = useRef(path);
+  current.current = path;
   async function reload() {
+    if (!path || current.current !== path) return;
     const ticket = ++sequence.current;
     setLoading(true); setError('');
     try {
       const next = await api<Row>(path);
-      if (ticket === sequence.current) setData(next);
+      if (ticket === sequence.current) { setData(next); setLoadedPath(path); }
     } catch (e) {
-      if (ticket === sequence.current) setError(String(e));
+      if (ticket === sequence.current) { setError(String(e)); setData({}); setLoadedPath(path); }
     } finally {
       if (ticket === sequence.current) setLoading(false);
     }
   }
   useEffect(() => {
-    setData({}); void reload();
+    setData({}); setError('');
+    if (path) void reload();
+    else { setLoadedPath(null); setLoading(false); }
     return () => { sequence.current++; };
   }, [path]);
-  return { data, loading, error, reload };
+  // 切换应用或团队时，同一渲染周期内即隐藏旧归属数据。
+  return { data: path && path === loadedPath ? data : {}, loading: !!path && (path !== loadedPath || loading), error: path === loadedPath ? error : '', reload };
 }
 export function ErrorBox({ error }: { error: string }) {
   return error ? <Alert type="error" showIcon message={error} style={{ marginBottom: 16 }} /> : null;
