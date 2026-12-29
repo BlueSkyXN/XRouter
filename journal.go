@@ -299,6 +299,10 @@ func (j *CallJournal) Finish(id string, res UpstreamResult) error {
 	return j.complete(r)
 }
 func knownTotalTokens(b []byte) *int64 {
+	return linkedExtensions().Provider.UsageTotal(b)
+}
+
+func openAIUsageTotal(b []byte) *int64 {
 	var v struct {
 		Usage struct {
 			Total      *int64 `json:"total_tokens"`

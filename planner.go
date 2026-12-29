@@ -438,7 +438,7 @@ func (p *PurePlanner) CompileTypedPlan(route RouteConfig, modelResult *ModelRout
 	case "moa":
 		p.compileMoAPlan(plan, route, modelResult)
 	case "mov":
-		p.compileMoVPlan(plan, route, modelResult, mode)
+		linkedExtensions().CompileMoV(p, plan, route, modelResult, mode)
 	default:
 		p.compileDirectPlan(plan, route, modelResult)
 	}

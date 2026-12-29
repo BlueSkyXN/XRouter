@@ -44,7 +44,7 @@ func firstStreamEvent(reader io.Reader, kind APIKind, limit int64) (io.Reader, e
 				eventName = ""
 				continue
 			}
-			if !validFirstEvent(kind, eventName, data) {
+			if !linkedExtensions().Guard.FirstEvent(kind, eventName, data) {
 				return nil, errFirstStreamEvent
 			}
 			return io.MultiReader(bytes.NewReader(prefix), buffered), nil

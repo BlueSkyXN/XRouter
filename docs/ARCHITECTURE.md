@@ -115,6 +115,20 @@ A runtime view owns configuration, resolved endpoints, captured data keys, plann
 
 Direct/auto execution compiles the **already selected** target order, rather than rescoring it through another planner. Advanced flows still use their explicit strategy algorithms; TypedPlan is not a universal DAG interpreter. All actual upstream work goes through the same lease boundary, including streams and optional work. The static plan is a useful core-strategy description, not an execution replay incorporating live Judge/cache/health observations or every auxiliary call.
 
+### Statically linked extensions
+
+The Core binary binds five extension points in `extensions.go`. Startup checks every required function. Each caller receives a value copy of the bindings. Replacing an implementation requires a source change and rebuild. Configuration and HTTP requests cannot load code or register handlers.
+
+| Binding | Responsibility |
+|---|---|
+| `ProviderAdapter` | OpenAI-compatible request preparation, protocol support, SSE capture, usage and retry classification |
+| `RoutingProbe` | Build a Judge request and return scores for eligible candidates, with an empty result on abstention |
+| `ResponseGuard` | Check the first SSE event or classify complete Race evidence as pass, fail or unknown |
+| `EventSink` | Receive diagnostic events in a bounded in-memory sink with drop accounting |
+| `FlowCompiler` | Compile supported MoV contracts into typed nodes with call and parallelism bounds |
+
+The scheduler, request scope, journal, HTTP transport and downstream writer remain under Core control. These bindings grant no additional model calls. The diagnostic sink is separate from the persistent call journal.
+
 `best_of_n_self_consistency_v1` groups canonical JSON or whitespace-normalized text and returns an original completion when a strict majority of usable samples agrees. With no majority it synthesizes through the configured aggregator, without calling the samples again. This is exact-form consistency, not a proof of semantic correctness. `allow_partial=false` rejects failed required MoA references or self-consistency samples; `true` still requires at least one usable sample. Judge-selected answers retain their original completion metadata.
 
 

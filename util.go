@@ -100,6 +100,10 @@ func randomID(prefix string) string {
 }
 
 func retryableStatus(status int) bool {
+	return linkedExtensions().Provider.Retryable(status)
+}
+
+func openAIRetryableStatus(status int) bool {
 	return status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500
 }
 

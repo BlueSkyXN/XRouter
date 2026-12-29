@@ -39,14 +39,20 @@ func (s *Server) judgeRouterScores(r *http.Request, body map[string]any, route R
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	judgeBody := buildJudgeRouterBody(body, route, judgedCandidates)
+	probe := linkedExtensions().Judge
+	judgeBody := probe.Request(body, route, judgedCandidates)
 	res := s.callTargetWithLease(ctx, route.Judge.Target, APIChat, judgeBody, r, WorkClassProbe)
 	s.metrics.RecordResult(ctx, "judge_router", route.Judge.Target, res)
 	if res.Err != nil || res.Status < 200 || res.Status >= 300 {
 		return out
 	}
+	return probe.Scores(res.Body, judgedCandidates)
+}
+
+func judgeEvidence(raw []byte, judgedCandidates []string) map[string]float64 {
+	out := map[string]float64{}
 	var obj map[string]any
-	if err := json.Unmarshal(res.Body, &obj); err != nil {
+	if err := json.Unmarshal(raw, &obj); err != nil {
 		return out
 	}
 	text := strings.TrimSpace(extractChatText(obj))

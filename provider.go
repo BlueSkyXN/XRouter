@@ -173,7 +173,7 @@ func (s *Server) acquireTargetLeaseMode(ctx context.Context, targetName string, 
 	}
 	// Account for the actual target-specific payload, including extra_body;
 	// the same bound feeds cost reservation below.
-	prepared := prepareBodyForTarget(body, target, endpoint, kind)
+	prepared := linkedExtensions().Provider.Prepare(body, target, endpoint, kind)
 	payload, err := json.Marshal(prepared)
 	if err != nil {
 		return fail(err)
@@ -408,7 +408,7 @@ func (s *Server) callTargetBytesUnleased(ctx context.Context, targetName string,
 	if err != nil {
 		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
 	}
-	upBody := prepareBodyForTarget(body, target, endpoint, kind)
+	upBody := linkedExtensions().Provider.Prepare(body, target, endpoint, kind)
 	payload, err := json.Marshal(upBody)
 	if err != nil {
 		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
@@ -521,7 +521,7 @@ func (s *Server) streamTargetUnleased(ctx context.Context, w http.ResponseWriter
 	if err != nil {
 		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
 	}
-	upBody := prepareBodyForTarget(body, target, endpoint, kind)
+	upBody := linkedExtensions().Provider.Prepare(body, target, endpoint, kind)
 	payload, err := json.Marshal(upBody)
 	if err != nil {
 		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
@@ -547,7 +547,7 @@ func (s *Server) streamTargetUnleased(ctx context.Context, w http.ResponseWriter
 		}
 		return UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), Body: data, Duration: time.Since(start), Err: readErr, UpstreamAttempted: true}
 	}
-	capture := newStreamUsageCapture(start)
+	capture := linkedExtensions().Provider.Capture(start)
 	reader := io.TeeReader(resp.Body, capture)
 	result := UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), UpstreamAttempted: true}
 	if gate != nil {
@@ -759,6 +759,9 @@ func targetAllowsKind(target ResolvedTarget, kind APIKind) bool {
 	}
 }
 func targetSupportsKind(target ResolvedTarget, endpoint ResolvedEndpoint, kind APIKind) bool {
+	return linkedExtensions().Provider.Supports(target, endpoint, kind)
+}
+func openAIProtocolSupported(target ResolvedTarget, endpoint ResolvedEndpoint, kind APIKind) bool {
 	return targetAllowsKind(target, kind) && endpointSupportsKind(endpoint, kind)
 }
 

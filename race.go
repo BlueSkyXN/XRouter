@@ -278,7 +278,7 @@ func selectRaceResult(attempts []raceAttempt, route RouteConfig, routeName strin
 		if !a.Succeeded {
 			continue
 		}
-		if rank := verdictRank(raceGuardVerdict(a.Metrics, route.Race)); rank < bestRank {
+		if rank := verdictRank(linkedExtensions().Guard.Verdict(a.Metrics, route.Race)); rank < bestRank {
 			winner, found, bestRank = a, true, rank
 		}
 	}
@@ -608,7 +608,7 @@ func addRaceMetadata(raw []byte, route string, winner raceAttempt, attempts []ra
 		"route":         route,
 		"strategy":      "race",
 		"selection":     cfg.Selection,
-		"guard":         raceGuardVerdict(winner.Metrics, cfg),
+		"guard":         linkedExtensions().Guard.Verdict(winner.Metrics, cfg),
 		"winner_target": winner.Target,
 		"winner_effort": winner.Effort,
 		"winner_score":  winner.Score,
