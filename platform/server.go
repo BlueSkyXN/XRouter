@@ -38,6 +38,7 @@ type Server struct {
 	collectMu                                sync.Mutex
 	observedJournal                          journalObservation
 	observedAt                               string
+	evalCancels                              sync.Map // 运行 ID -> context.CancelFunc
 }
 type User struct {
 	ID       string `json:"id"`
@@ -88,6 +89,10 @@ func NewServer(cfg Settings) (*Server, error) {
 		return nil, err
 	}
 	if _, err = db.Exec("UPDATE releases SET status='unconfirmed' WHERE status='publishing'"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err = interruptEvalRuns(db); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -198,6 +203,9 @@ func (s *Server) Routes() http.Handler {
 	m.HandleFunc("GET /api/evaluations/{id}", s.withSession(s.evaluations))
 	m.HandleFunc("DELETE /api/evaluations/{id}", s.withSession(s.evaluations))
 	m.HandleFunc("POST /api/evaluations/{id}/runs", s.withSession(s.evalRunCreate))
+	m.HandleFunc("POST /api/evaluations/{id}/preview", s.withSession(s.evalPreview))
+	m.HandleFunc("POST /api/evaluations/{id}/execute", s.withSession(s.evalExecute))
+	m.HandleFunc("POST /api/eval_runs/{runid}/cancel", s.withSession(s.evalCancel))
 	m.HandleFunc("GET /api/eval_runs/{runid}", s.withSession(s.evalRunGet))
 	m.HandleFunc("POST /api/eval_runs/{runid}", s.withSession(s.evalRunPost))
 	m.HandleFunc("GET /api/retention", s.withSession(s.handleRetention))

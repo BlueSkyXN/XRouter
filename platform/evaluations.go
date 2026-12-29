@@ -4,12 +4,9 @@ package main
 // 只记录显式提交的数据集、配置版本与结果；普通调用绝不自动积累内容。
 // 版本对照通过 base_revision/target_revision 记录，不支持按请求任意回跑历史 revision。
 import (
-	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
-	"sort"
 	"strings"
 	"time"
 )
@@ -28,11 +25,11 @@ func (s *Server) evaluations(w http.ResponseWriter, r *http.Request) {
 			s.listEvals(w, r, u)
 			return
 		}
-		s.getEval(w, r, u, path)
+		s.getEval(w, r, path)
 	case http.MethodPost:
-		s.createEval(w, r, u)
+		s.createEval(w, r)
 	case http.MethodDelete:
-		s.deleteEval(w, r, u, r.PathValue("id"))
+		s.deleteEval(w, r, r.PathValue("id"))
 	default:
 		fail(w, http.StatusMethodNotAllowed, "use GET/POST/DELETE")
 	}
@@ -51,335 +48,248 @@ func (s *Server) listEvals(w http.ResponseWriter, r *http.Request, u User) {
 		args = append(args, u.ID)
 	}
 	query += ` ORDER BY e.created_at DESC, e.id`
-	rows, err := s.db.Query(query, args...)
+	out, err := queryMaps(s.db, query, args...)
 	if err != nil {
-		fail(w, 500, err.Error())
+		fail(w, 500, "无法读取评测数据集列表")
 		return
-	}
-	defer rows.Close()
-	out := []map[string]any{}
-	for rows.Next() {
-		var id, teamID, name, createdAt string
-		var samples int
-		if err := rows.Scan(&id, &teamID, &name, &createdAt, &samples); err != nil {
-			fail(w, 500, err.Error())
-			return
-		}
-		out = append(out, map[string]any{"id": id, "team_id": teamID, "name": name, "samples": samples, "created_at": createdAt})
 	}
 	writeJSON(w, 200, map[string]any{"data": out})
 }
 
-func (s *Server) getEval(w http.ResponseWriter, r *http.Request, u User, id string) {
+func (s *Server) getEval(w http.ResponseWriter, r *http.Request, id string) {
+	tx, err := s.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		fail(w, 500, "无法读取评测数据集")
+		return
+	}
+	defer tx.Rollback()
 	var teamID, name, createdAt string
-	if err := s.db.QueryRow(`SELECT team_id, name, created_at FROM eval_datasets WHERE id=?`, id).Scan(&teamID, &name, &createdAt); err != nil {
-		fail(w, 404, "eval dataset not found")
+	if err := tx.QueryRow("SELECT team_id,name,created_at FROM eval_datasets WHERE id=?", id).Scan(&teamID, &name, &createdAt); err != nil {
+		fail(w, 404, "评测数据集不存在")
 		return
 	}
-	if u.Role != "admin" {
-		if !s.teamAccess(u, teamID, false) {
-			fail(w, 403, "dataset belongs to another team")
-			return
-		}
+	u, err := sessionUser(tx, r)
+	if err != nil || !teamAccess(tx, u, teamID, false) {
+		fail(w, 403, "没有读取该数据集的权限")
+		return
 	}
-	samples := []map[string]any{}
-	rows, err := s.db.Query(`SELECT id, input, expected FROM eval_samples WHERE dataset_id=? ORDER BY id`, id)
+	samples, err := queryMaps(tx, "SELECT id,input,expected FROM eval_samples WHERE dataset_id=? ORDER BY rowid", id)
 	if err != nil {
-		fail(w, 500, err.Error())
+		fail(w, 500, "无法读取评测样本")
 		return
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var sid, input, expected string
-		if err := rows.Scan(&sid, &input, &expected); err == nil {
-			samples = append(samples, map[string]any{"id": sid, "input": input, "expected": expected})
-		}
-	}
-	runs := []map[string]any{}
-	runRows, err := s.db.Query(`SELECT id, service_id, base_revision, target_revision, status, created_at FROM eval_runs WHERE dataset_id=? ORDER BY created_at DESC`, id)
+	runs, err := queryMaps(tx, "SELECT "+evalRunColumns+" FROM eval_runs WHERE dataset_id=? AND team_id=? ORDER BY rowid DESC", id, teamID)
 	if err != nil {
-		fail(w, 500, err.Error())
+		fail(w, 500, "无法读取评测运行")
 		return
 	}
-	defer runRows.Close()
-	for runRows.Next() {
-		var rid, service, base, target, status, created string
-		if err := runRows.Scan(&rid, &service, &base, &target, &status, &created); err == nil {
-			runs = append(runs, map[string]any{"id": rid, "service_id": service, "base_revision": base, "target_revision": target, "status": status, "created_at": created})
+	if u.Role == "member" {
+		for _, run := range runs {
+			if app := run["app_id"].(string); app != "" && !appAccess(tx, u, app) {
+				delete(run, "app_id")
+			}
 		}
+	}
+	if tx.Commit() != nil {
+		fail(w, 500, "无法读取评测快照")
+		return
 	}
 	writeJSON(w, 200, map[string]any{"id": id, "team_id": teamID, "name": name, "created_at": createdAt, "samples": samples, "runs": runs})
 }
 
-// createEval 创建数据集（admin/team_admin）并幂等导入样本。
-func (s *Server) createEval(w http.ResponseWriter, r *http.Request, u User) {
-	if u.Role != "admin" && u.Role != "team_admin" {
-		fail(w, 403, "only admins manage evaluation datasets")
-		return
-	}
+func (s *Server) createEval(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		ID      string            `json:"id"`
 		TeamID  string            `json:"team_id"`
 		Name    string            `json:"name"`
 		Samples []evalSampleInput `json:"samples"`
 	}
-	if err := decode(w, r, &in); err != nil {
+	if decode(w, r, &in) != nil || strings.TrimSpace(in.Name) == "" || in.TeamID == "" || len(in.Samples) == 0 {
+		fail(w, 400, "请填写团队、数据集名称和至少一条样本")
 		return
 	}
-	if in.Name == "" || len(in.Samples) == 0 {
-		fail(w, 400, "name and at least one sample are required")
+	tx, r := s.beginMutation(w, r)
+	if tx == nil {
 		return
 	}
-	if u.Role != "admin" {
-		if !s.teamAccess(u, in.TeamID, false) {
-			fail(w, 403, "team_admin may only manage own team datasets")
-			return
-		}
+	defer tx.Rollback()
+	u := currentUser(r)
+	if !teamAccess(tx, u, in.TeamID, true) {
+		fail(w, 403, "需要本团队的评测管理权限")
+		return
 	}
-	if in.TeamID == "" {
-		fail(w, 400, "team_id is required")
+	var n int
+	if tx.QueryRow("SELECT 1 FROM teams WHERE id=?", in.TeamID).Scan(&n) != nil {
+		fail(w, 400, "团队不存在")
 		return
 	}
 	id := in.ID
 	if id == "" {
 		id = randomToken("eval_")
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		fail(w, 500, err.Error())
+	// 历史运行保留在原团队。禁止用删除后的 ID 重建数据集并挂接旧结果。
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM eval_runs WHERE dataset_id=? UNION ALL SELECT 1 FROM eval_datasets WHERE id=?)", id, id).Scan(&n); err != nil || n != 0 {
+		fail(w, 409, "数据集 ID 已使用，请更换 ID")
 		return
 	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`INSERT INTO eval_datasets(id,team_id,name,created_by,created_at) VALUES(?,?,?,?,?)`, id, in.TeamID, in.Name, u.ID, nowRFC3339()); err != nil {
-		fail(w, 500, err.Error())
+	if _, err := tx.Exec("INSERT INTO eval_datasets(id,team_id,name,created_by,created_at) VALUES(?,?,?,?,?)", id, in.TeamID, in.Name, u.ID, now()); err != nil {
+		fail(w, 500, "无法保存评测数据集")
 		return
 	}
 	for i, sample := range in.Samples {
 		if strings.TrimSpace(sample.Input) == "" {
-			fail(w, 400, fmt.Sprintf("sample %d input is empty", i))
+			fail(w, 400, fmt.Sprintf("第 %d 条样本缺少输入", i+1))
 			return
 		}
-		if _, err := tx.Exec(`INSERT INTO eval_samples(id,dataset_id,input,expected) VALUES(?,?,?,?)`, randomToken("smp_"), id, sample.Input, sample.Expected); err != nil {
-			fail(w, 500, err.Error())
+		if _, err := tx.Exec("INSERT INTO eval_samples(id,dataset_id,input,expected) VALUES(?,?,?,?)", randomToken("smp_"), id, sample.Input, sample.Expected); err != nil {
+			fail(w, 500, "无法保存评测样本")
 			return
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		fail(w, 500, err.Error())
+	if !commitMutation(w, tx, u, "create_evaluation", id, AuditDetails{TeamID: in.TeamID}) {
 		return
 	}
 	writeJSON(w, 201, map[string]any{"id": id, "team_id": in.TeamID, "name": in.Name, "samples": len(in.Samples)})
 }
 
-func (s *Server) deleteEval(w http.ResponseWriter, r *http.Request, u User, id string) {
-	if u.Role != "admin" && u.Role != "team_admin" {
-		fail(w, 403, "only admins manage evaluation datasets")
+func (s *Server) deleteEval(w http.ResponseWriter, r *http.Request, id string) {
+	tx, r := s.beginMutation(w, r)
+	if tx == nil {
 		return
 	}
-	var teamID string
-	if err := s.db.QueryRow(`SELECT team_id FROM eval_datasets WHERE id=?`, id).Scan(&teamID); err != nil {
-		fail(w, 404, "eval dataset not found")
+	defer tx.Rollback()
+	u := currentUser(r)
+	var team string
+	if err := tx.QueryRow("SELECT team_id FROM eval_datasets WHERE id=?", id).Scan(&team); err != nil {
+		fail(w, 404, "评测数据集不存在")
 		return
 	}
-	if u.Role != "admin" {
-		if !s.teamAccess(u, teamID, false) {
-			fail(w, 403, "dataset belongs to another team")
-			return
-		}
-	}
-	if _, err := s.db.Exec(`DELETE FROM eval_samples WHERE dataset_id=?`, id); err != nil {
-		fail(w, 500, err.Error())
+	if !teamAccess(tx, u, team, true) {
+		fail(w, 403, "没有删除该数据集的权限")
 		return
 	}
-	if _, err := s.db.Exec(`DELETE FROM eval_datasets WHERE id=?`, id); err != nil {
-		fail(w, 500, err.Error())
+	var running int
+	if err := tx.QueryRow("SELECT count(*) FROM eval_runs WHERE dataset_id=? AND app_id<>'' AND status='running'", id).Scan(&running); err != nil || running != 0 {
+		fail(w, 409, "请先结束正在执行的评测")
 		return
 	}
-	w.WriteHeader(204)
+	if _, err := tx.Exec("DELETE FROM eval_samples WHERE dataset_id=?", id); err != nil {
+		fail(w, 500, "无法删除评测样本")
+		return
+	}
+	if _, err := tx.Exec("DELETE FROM eval_datasets WHERE id=?", id); err != nil {
+		fail(w, 500, "无法删除评测数据集")
+		return
+	}
+	if commitMutation(w, tx, u, "delete_evaluation", id, AuditDetails{TeamID: team}) {
+		w.WriteHeader(204)
+	}
 }
 
-// createEvalRun 记录一次评测运行：必须引用已发布 target revision（当前 active 或历史记录值），
-// 不允许借评测切换生产配置。
-func (s *Server) createEvalRun(w http.ResponseWriter, r *http.Request, u User, datasetID string) {
-	if u.Role != "admin" && u.Role != "team_admin" {
-		fail(w, 403, "only admins manage evaluation runs")
-		return
-	}
+// 保留原有外部登记入口。它不会启动执行器，也不能指定应用或内部请求标识。
+func (s *Server) evalRunCreate(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		ServiceID      string `json:"service_id"`
 		TargetRevision string `json:"target_revision"`
 		Algorithm      string `json:"algorithm"`
 	}
-	if err := decode(w, r, &in); err != nil {
+	if decode(w, r, &in) != nil || in.ServiceID == "" || in.TargetRevision == "" {
+		fail(w, 400, "请指定服务和目标版本")
 		return
 	}
-	var teamID string
-	if err := s.db.QueryRow(`SELECT team_id FROM eval_datasets WHERE id=?`, datasetID).Scan(&teamID); err != nil {
-		fail(w, 404, "eval dataset not found")
+	tx, r := s.beginMutation(w, r)
+	if tx == nil {
 		return
 	}
-	if u.Role != "admin" {
-		if !s.teamAccess(u, teamID, false) {
-			fail(w, 403, "dataset belongs to another team")
-			return
-		}
-	}
-	if in.ServiceID == "" || in.TargetRevision == "" {
-		fail(w, 400, "service_id and target_revision are required")
+	defer tx.Rollback()
+	u := currentUser(r)
+	datasetID := r.PathValue("id")
+	var team, base string
+	if err := tx.QueryRow("SELECT team_id FROM eval_datasets WHERE id=?", datasetID).Scan(&team); err != nil {
+		fail(w, 404, "评测数据集不存在")
 		return
 	}
-	// 运行引用的服务必须真实存在；结果关联在结果录入时校验。
-	var serviceKnown int
-	if err := s.db.QueryRow(`SELECT count(*) FROM services WHERE id=?`, in.ServiceID).Scan(&serviceKnown); err != nil {
-		fail(w, 500, err.Error())
+	if !teamAccess(tx, u, team, true) {
+		fail(w, 403, "需要本团队的评测管理权限")
 		return
 	}
-	if serviceKnown == 0 {
-		fail(w, 400, "service_id does not exist")
+	if err := tx.QueryRow(`SELECT revision FROM releases WHERE status='active' AND revision=?
+		AND EXISTS(SELECT 1 FROM services WHERE id=?) LIMIT 1`, in.TargetRevision, in.ServiceID).Scan(&base); err != nil {
+		fail(w, 400, "请指定已存在的服务和已生效的版本")
 		return
 	}
-	// target revision 必须是真实存在的历史发布；当前 active 版本由调用方读取后显式传入。
-	var known int
-	if err := s.db.QueryRow(`SELECT count(*) FROM releases WHERE revision=? AND status='active'`, in.TargetRevision).Scan(&known); err != nil {
-		fail(w, 500, err.Error())
+	id := randomToken("run_")
+	if _, err := tx.Exec(`INSERT INTO eval_runs(id,dataset_id,team_id,service_id,base_revision,target_revision,algorithm,status,created_by,created_at)
+		VALUES(?,?,?,?,?,?,?,'running',?,?)`, id, datasetID, team, in.ServiceID, base, in.TargetRevision, in.Algorithm, u.ID, now()); err != nil {
+		fail(w, 500, "无法登记评测运行")
 		return
 	}
-	if known == 0 {
-		fail(w, 400, "target_revision must reference an active release; evaluation cannot run arbitrary historical configs")
-		return
+	if commitMutation(w, tx, u, "register_evaluation", id, AuditDetails{TeamID: team, ServiceID: in.ServiceID}) {
+		writeJSON(w, 201, map[string]any{"id": id, "base_revision": base, "target_revision": in.TargetRevision, "status": "running", "source": "external"})
 	}
-	var base string
-	if err := s.db.QueryRow(`SELECT revision FROM releases WHERE status='active' ORDER BY created_at DESC LIMIT 1`).Scan(&base); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		fail(w, 500, err.Error())
-		return
-	}
-	runID := randomToken("run_")
-	if _, err := s.db.Exec(`INSERT INTO eval_runs(id,dataset_id,team_id,service_id,base_revision,target_revision,algorithm,status,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		runID, datasetID, teamID, in.ServiceID, base, in.TargetRevision, in.Algorithm, "running", u.ID, nowRFC3339()); err != nil {
-		fail(w, 500, err.Error())
-		return
-	}
-	writeJSON(w, 201, map[string]any{"id": runID, "base_revision": base, "target_revision": in.TargetRevision, "status": "running"})
-}
-
-// evalRunResults 录入/查询结果。结果由显式评测执行者提交，必须关联真实存在的
-// 样本（属于该运行的数据集）与已归集尝试 ID；同一 run 内每样本只允许一条结果。
-func (s *Server) evalRunResults(w http.ResponseWriter, r *http.Request, u User, runID string) {
-	var teamID, datasetID, runStatus string
-	if err := s.db.QueryRow(`SELECT team_id, dataset_id, status FROM eval_runs WHERE id=?`, runID).Scan(&teamID, &datasetID, &runStatus); err != nil {
-		fail(w, 404, "eval run not found")
-		return
-	}
-	if u.Role != "admin" {
-		if !s.teamAccess(u, teamID, false) {
-			fail(w, 403, "run belongs to another team")
-			return
-		}
-	}
-	if r.Method == http.MethodPost {
-		if u.Role != "admin" && u.Role != "team_admin" {
-			fail(w, 403, "only admins record evaluation results")
-			return
-		}
-		if runStatus != "running" {
-			fail(w, 409, "eval run is finished; recorded results are immutable")
-			return
-		}
-		var in struct {
-			SampleID   string   `json:"sample_id"`
-			AttemptIDs []string `json:"attempt_ids"`
-			Output     string   `json:"output"`
-			Verdict    string   `json:"verdict"`
-			Error      string   `json:"error"`
-		}
-		if err := decode(w, r, &in); err != nil {
-			return
-		}
-		if in.Verdict != "pending" && in.Verdict != "pass" && in.Verdict != "fail" && in.Verdict != "error" {
-			fail(w, 400, "verdict must be pending/pass/fail/error")
-			return
-		}
-		if in.SampleID == "" {
-			fail(w, 400, "sample_id is required")
-			return
-		}
-		var sampleKnown int
-		if err := s.db.QueryRow(`SELECT count(*) FROM eval_samples WHERE id=? AND dataset_id=?`, in.SampleID, datasetID).Scan(&sampleKnown); err != nil {
-			fail(w, 500, err.Error())
-			return
-		}
-		if sampleKnown == 0 {
-			fail(w, 400, "sample_id does not belong to this run's dataset")
-			return
-		}
-		seenAttempt := map[string]bool{}
-		placeholders := make([]string, 0, len(in.AttemptIDs))
-		args := make([]any, 0, len(in.AttemptIDs))
-		for i, id := range in.AttemptIDs {
-			if id == "" || seenAttempt[id] {
-				fail(w, 400, fmt.Sprintf("attempt_ids[%d] is empty or duplicated", i))
-				return
-			}
-			seenAttempt[id] = true
-			placeholders = append(placeholders, "?")
-			args = append(args, id)
-		}
-		if len(args) > 0 {
-			var known int
-			query := `SELECT count(*) FROM attempts WHERE attempt_id IN (` + strings.Join(placeholders, ",") + `)`
-			if err := s.db.QueryRow(query, args...).Scan(&known); err != nil {
-				fail(w, 500, err.Error())
-				return
-			}
-			if known != len(args) {
-				fail(w, 400, "attempt_ids reference attempts never collected from Core")
-				return
-			}
-		}
-		attempts, _ := json.Marshal(in.AttemptIDs)
-		if _, err := s.db.Exec(`INSERT INTO eval_results(id,run_id,sample_id,attempt_ids,output,verdict,error) VALUES(?,?,?,?,?,?,?)`,
-			randomToken("res_"), runID, in.SampleID, string(attempts), in.Output, in.Verdict, in.Error); err != nil {
-			if strings.Contains(err.Error(), "UNIQUE constraint failed") {
-				fail(w, 409, "a result for this sample is already recorded; recorded results are immutable")
-				return
-			}
-			fail(w, 500, err.Error())
-			return
-		}
-		writeJSON(w, 201, map[string]bool{"ok": true})
-		return
-	}
-	results := []map[string]any{}
-	rows, err := s.db.Query(`SELECT sample_id, attempt_ids, output, verdict, error FROM eval_results WHERE run_id=? ORDER BY id`, runID)
-	if err != nil {
-		fail(w, 500, err.Error())
-		return
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var sample, attemptsRaw, output, verdict, failure string
-		if err := rows.Scan(&sample, &attemptsRaw, &output, &verdict, &failure); err == nil {
-			attempts := []string{}
-			_ = json.Unmarshal([]byte(attemptsRaw), &attempts)
-			results = append(results, map[string]any{"sample_id": sample, "attempt_ids": attempts, "output": output, "verdict": verdict, "error": failure})
-		}
-	}
-	sort.Slice(results, func(i, j int) bool { return fmt.Sprint(results[i]["sample_id"]) < fmt.Sprint(results[j]["sample_id"]) })
-	writeJSON(w, 200, map[string]any{"data": results})
-}
-
-func nowRFC3339() string { return time.Now().UTC().Format(time.RFC3339) }
-
-// evalRunGet / evalRunPost 是 /api/eval_runs/{runid} 的入口。
-func (s *Server) evalRunGet(w http.ResponseWriter, r *http.Request) {
-	s.evalRunResults(w, r, currentUser(r), r.PathValue("runid"))
 }
 
 func (s *Server) evalRunPost(w http.ResponseWriter, r *http.Request) {
-	s.evalRunResults(w, r, currentUser(r), r.PathValue("runid"))
+	var in struct {
+		SampleID   string   `json:"sample_id"`
+		AttemptIDs []string `json:"attempt_ids"`
+		Output     string   `json:"output"`
+		Verdict    string   `json:"verdict"`
+		Error      string   `json:"error"`
+	}
+	if decode(w, r, &in) != nil {
+		fail(w, 400, "评测结果格式错误")
+		return
+	}
+	tx, r := s.beginMutation(w, r)
+	if tx == nil {
+		return
+	}
+	defer tx.Rollback()
+	u := currentUser(r)
+	runID := r.PathValue("runid")
+	var team, dataset, status, app, service, revision string
+	if err := tx.QueryRow("SELECT team_id,dataset_id,status,app_id,service_id,target_revision FROM eval_runs WHERE id=?", runID).Scan(&team, &dataset, &status, &app, &service, &revision); err != nil {
+		fail(w, 404, "评测运行不存在")
+		return
+	}
+	if !teamAccess(tx, u, team, true) {
+		fail(w, 403, "没有登记评测结果的权限")
+		return
+	}
+	if app != "" || status != "running" {
+		fail(w, 409, "只能向未结束的外部登记运行提交结果")
+		return
+	}
+	if in.Verdict != "pending" && in.Verdict != "pass" && in.Verdict != "fail" && in.Verdict != "error" {
+		fail(w, 400, "判定须为 pending、pass、fail 或 error")
+		return
+	}
+	var found int
+	if tx.QueryRow("SELECT 1 FROM eval_samples WHERE id=? AND dataset_id=?", in.SampleID, dataset).Scan(&found) != nil {
+		fail(w, 400, "样本不属于此数据集")
+		return
+	}
+	if len(in.AttemptIDs) > 0 {
+		attempts, err := externalEvalAttempts(tx, in.AttemptIDs, team, service, revision)
+		if err != nil || len(attempts) == 0 {
+			fail(w, 400, "尝试须来自本团队同一应用、服务和版本的同一请求，且已经归集")
+			return
+		}
+	}
+	ids, _ := json.Marshal(in.AttemptIDs)
+	if _, err := tx.Exec(`INSERT INTO eval_results(id,run_id,sample_id,attempt_ids,output,verdict,error) VALUES(?,?,?,?,?,?,?)`,
+		randomToken("res_"), runID, in.SampleID, string(ids), in.Output, in.Verdict, in.Error); err != nil {
+		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			fail(w, 409, "该样本已登记，不能重复提交")
+			return
+		}
+		fail(w, 500, "评测结果保存失败")
+		return
+	}
+	if commitMutation(w, tx, u, "register_evaluation_result", runID, AuditDetails{TeamID: team, ServiceID: service}) {
+		writeJSON(w, 201, map[string]bool{"ok": true})
+	}
 }
 
-// evalRunCreate 是 POST /api/evaluations/{id}/runs 的入口。
-func (s *Server) evalRunCreate(w http.ResponseWriter, r *http.Request) {
-	s.createEvalRun(w, r, currentUser(r), r.PathValue("id"))
-}
+func nowRFC3339() string { return time.Now().UTC().Format(time.RFC3339) }

@@ -120,8 +120,14 @@ func TestEvaluationsLifecycleAndRoles(t *testing.T) {
 	}
 
 	// 结果录入必须关联真实样本与已归集尝试；同一样本只允许一条结果。
+	if _, err := s.db.Exec("INSERT INTO projects(id,team_id,name) VALUES('eval_project',?,'evaluation')", teamID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("INSERT INTO apps(id,project_id,owner_id,name) VALUES('app','eval_project',?,'evaluation')", memberID); err != nil {
+		t.Fatal(err)
+	}
 	for _, id := range []string{"att_1", "att_2"} {
-		if _, err := s.db.Exec(`INSERT INTO attempts(producer_id,attempt_id,app_id,service_id,request_id,phase,total_tokens,usage_state,timestamp,period,record) VALUES('p1',?,'app','service','req','completed',10,'known',?,?,'{}')`,
+		if _, err := s.db.Exec(`INSERT INTO attempts(producer_id,attempt_id,app_id,service_id,request_id,phase,total_tokens,usage_state,timestamp,period,record) VALUES('p1',?,'app','service','req','completed',10,'known',?,?,'{"runtime_revision":"rev_test_1","work_class":"essential"}')`,
 			id, nowRFC3339(), timeNowPeriod()); err != nil {
 			t.Fatal(err)
 		}
@@ -142,7 +148,7 @@ func TestEvaluationsLifecycleAndRoles(t *testing.T) {
 		t.Fatalf("bogus verdict accepted: %d", w.Code)
 	}
 	w = request(t, s, "GET", "/api/eval_runs/"+runID, nil, member)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "pass") {
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "pass") || !strings.Contains(w.Body.String(), `"known_tokens":20`) || !strings.Contains(w.Body.String(), `"source":"external"`) {
 		t.Fatalf("member run read: %d %s", w.Code, w.Body.String())
 	}
 

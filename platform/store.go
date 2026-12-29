@@ -96,6 +96,24 @@ const migration8 = `
 CREATE TABLE IF NOT EXISTS usage_summary(period TEXT NOT NULL,team_id TEXT NOT NULL,service_id TEXT NOT NULL,app_id TEXT NOT NULL,attempts INTEGER NOT NULL,known_tokens INTEGER NOT NULL,estimated_tokens INTEGER NOT NULL,estimated_attempts INTEGER NOT NULL DEFAULT 0,unknown_attempts INTEGER NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(period,team_id,service_id,app_id));
 INSERT INTO schema_migrations(version) VALUES(8);`
 
+// v8 的运行是外部登记，保留原样。只有执行器能写非空 app_id 和 request_id。
+const migration9 = `
+ALTER TABLE eval_runs ADD COLUMN app_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE eval_runs ADD COLUMN error TEXT NOT NULL DEFAULT '';
+ALTER TABLE eval_results ADD COLUMN request_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE eval_results ADD COLUMN outcome TEXT NOT NULL DEFAULT 'external'
+  CHECK(outcome IN ('external','running','answered','failed','canceled','interrupted'));
+CREATE UNIQUE INDEX eval_result_request ON eval_results(request_id) WHERE request_id<>'';
+CREATE INDEX eval_runs_dataset ON eval_runs(dataset_id,created_at);
+CREATE INDEX eval_samples_dataset ON eval_samples(dataset_id);
+CREATE TABLE eval_attempts(
+  result_id TEXT NOT NULL REFERENCES eval_results(id),
+  producer_id TEXT NOT NULL,attempt_id TEXT NOT NULL,work_class TEXT NOT NULL,
+  phase TEXT NOT NULL,usage_state TEXT NOT NULL,total_tokens INTEGER,
+  PRIMARY KEY(result_id,producer_id,attempt_id)
+);
+INSERT INTO schema_migrations(version) VALUES(9);`
+
 func openDB(path string) (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, err
@@ -132,7 +150,7 @@ func openDB(path string) (*sql.DB, error) {
 		db.Close()
 		return nil, err
 	}
-	if version > 8 {
+	if version > 9 {
 		tx.Rollback()
 		db.Close()
 		return nil, fmt.Errorf("database schema is newer than this Platform")
@@ -181,6 +199,13 @@ func openDB(path string) (*sql.DB, error) {
 	}
 	if version < 8 {
 		if _, err = tx.Exec(migration8); err != nil {
+			tx.Rollback()
+			db.Close()
+			return nil, err
+		}
+	}
+	if version < 9 {
+		if _, err = tx.Exec(migration9); err != nil {
 			tx.Rollback()
 			db.Close()
 			return nil, err
