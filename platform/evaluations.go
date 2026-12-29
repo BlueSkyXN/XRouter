@@ -83,18 +83,22 @@ func (s *Server) getEval(w http.ResponseWriter, r *http.Request, id string) {
 		fail(w, 500, "无法读取评测运行")
 		return
 	}
-	if u.Role == "member" {
-		for _, run := range runs {
-			if app := run["app_id"].(string); app != "" && !appAccess(tx, u, app) {
-				delete(run, "app_id")
-			}
+	current, historical := []map[string]any{}, []map[string]any{}
+	for _, run := range runs {
+		if app := run["app_id"].(string); app != "" && u.Role == "member" && !appAccess(tx, u, app) {
+			delete(run, "app_id")
+		}
+		if run["dataset_binding"] == "current" {
+			current = append(current, run)
+		} else {
+			historical = append(historical, run)
 		}
 	}
 	if tx.Commit() != nil {
 		fail(w, 500, "无法读取评测快照")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"id": id, "team_id": teamID, "name": name, "created_at": createdAt, "samples": samples, "runs": runs})
+	writeJSON(w, 200, map[string]any{"id": id, "team_id": teamID, "name": name, "created_at": createdAt, "samples": samples, "runs": current, "historical_runs": historical})
 }
 
 func (s *Server) createEval(w http.ResponseWriter, r *http.Request) {
@@ -248,8 +252,8 @@ func (s *Server) evalRunPost(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback()
 	u := currentUser(r)
 	runID := r.PathValue("runid")
-	var team, dataset, status, app, service, revision string
-	if err := tx.QueryRow("SELECT team_id,dataset_id,status,app_id,service_id,target_revision FROM eval_runs WHERE id=?", runID).Scan(&team, &dataset, &status, &app, &service, &revision); err != nil {
+	var team, dataset, status, app, service, revision, binding string
+	if err := tx.QueryRow("SELECT team_id,dataset_id,status,app_id,service_id,target_revision,"+evalDatasetBinding+" FROM eval_runs WHERE id=?", runID).Scan(&team, &dataset, &status, &app, &service, &revision, &binding); err != nil {
 		fail(w, 404, "评测运行不存在")
 		return
 	}
@@ -259,6 +263,10 @@ func (s *Server) evalRunPost(w http.ResponseWriter, r *http.Request) {
 	}
 	if app != "" || status != "running" {
 		fail(w, 409, "只能向未结束的外部登记运行提交结果")
+		return
+	}
+	if binding != "current" {
+		fail(w, 409, "无法确认该运行属于当前数据集，请单独查看历史记录")
 		return
 	}
 	if in.Verdict != "pending" && in.Verdict != "pass" && in.Verdict != "fail" && in.Verdict != "error" {

@@ -12,13 +12,15 @@
 
 每条输入作为一条用户消息提交到现有的非流式 Chat Completions 入口。参考答案不发送给上游。平台仅保留可见的文本回答，单条回答最多 64 KiB，接收的响应包最多 4 MiB。非文本、工具调用、拒答、明确未完成的输出及格式错误会停止本批次，已完成的样本保留。自动执行的文本结果标为“未判定”。“文本一致”仅比较两个输出字符串，不能作为回答正确率。
 
+兼容服务可以省略纯文本回答中的 `message.role` 或 `finish_reason`。字段出现时分别要求 `assistant` 和 `stop`；显式 `null` 或空串不能确认回答完整。带有实际 `function_call` 或 `tool_calls` 的消息即使有可见文本也会停止批次。
+
 ## 接口
 
 管理接口使用 Platform 登录会话。预览和执行还需要同一团队的应用 Key，通过 `Authorization: Bearer <application-key>` 传入。Key 只用于校验权限和并发限制，不写入评测记录、审计或浏览器持久存储。浏览器不接触 Core 管理凭据。POST 请求采用 `application/json`。
 
 | 操作 | 接口 | 说明 |
 | --- | --- | --- |
-| 数据集列表与详情 | `GET /api/evaluations`、`GET /api/evaluations/{id}` | 详情含样本和运行列表。按 `sample_id` 对齐结果，同一数据集内可比较不同运行 |
+| 数据集列表与详情 | `GET /api/evaluations`、`GET /api/evaluations/{id}` | 详情含样本和可对照的 `runs`。按 `sample_id` 对齐结果，同团队的历史或待核运行单列在 `historical_runs` |
 | 保存数据集 | `POST /api/evaluations` | 提交 `team_id`、`name`、`samples` 数组。每项含 `input` 和可选的 `expected` |
 | 核对待执行批次 | `POST /api/evaluations/{id}/preview` | 提交 `{}`。返回 `app_id`、`target_revision`、`sample_count`、`services`、`snapshot` 与本次 `run_id` |
 | 确认并逐条执行 | `POST /api/evaluations/{id}/execute` | 提交预览的 `run_id`、`app_id`、`target_revision`、`snapshot`、所选 `service_id` 及 `confirm: true`。同步返回运行记录，须检查 `status` 与 `error` |
@@ -36,6 +38,8 @@
 尝试可以晚于回答到达。执行器按内部请求、应用、服务与运行版本关联归集记录，用量以持久调用记录为准，按生产者和尝试 ID 去重。已知、估算、未知分别显示，未归集不补零。汇总只反映查询时已经可见的尝试，仍可能有后续 Judge、备用或旁路调用记录到达。
 
 SQLite v9 通过事务升级 v8，旧登记保留为外部来源。评测有独立的材料和结果记录。删除数据集前请注意，历史结果仍可通过运行 ID 在原团队权限范围内回读。普通用量明细归档不会清除已关联的平台评测尝试摘要。升级前请按 [Platform 运行说明](PLATFORM.md) 备份数据库，旧二进制不能直接打开更高版本的库。
+
+旧版允许删除后复用同一个数据集 ID。只有能与当前团队、创建时间和原始样本 ID 对应的运行才纳入对照（`dataset_binding=current`）。早于数据集创建的旧运行，以及样本已删除、混用新旧样本或同秒登记且缺少样本和审计依据的待核运行，均只供独立查阅（`historical` 或 `unverified`）。使用“查看历史”可按原样本 ID 核对原回答和用量。向这类运行追加新结果会返回 409。
 
 ## 本地验证
 

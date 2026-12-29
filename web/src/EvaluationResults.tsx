@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react';
-import { Alert, Button, Card, Empty, Pagination, Select, Space, Spin, Tag, Typography } from 'antd';
+import { Alert, Button, Card, Drawer, Empty, Pagination, Select, Space, Spin, Tag, Typography } from 'antd';
 import { api } from './api';
-import { AttemptStatus, ErrorBox } from './shared';
+import { AttemptStatus, ErrorBox, useData } from './shared';
 
 export type Sample = { id: string; input: string; expected: string };
 export type Run = {
   id: string; service_id: string; target_revision: string; base_revision: string; algorithm: string;
   status: string; created_at: string; source: 'platform' | 'external'; app_id?: string; error?: string;
+  dataset_binding: 'current' | 'historical' | 'unverified';
 };
 type Attempt = {
   producer_id: string; attempt_id: string; phase: string; work_class: string;
@@ -23,18 +24,20 @@ const verdicts: Record<string, string> = { pending: '待判定', pass: '通过',
 const label = (run: Run) => [new Date(run.created_at).toLocaleString(), run.service_id, run.target_revision,
   run.source === 'external' ? '外部登记' : statusNames[run.status], run.id.slice(-6)].join(' · ');
 
-function RunInfo({ report, canManage, refresh }: { report: Report; canManage: boolean; refresh: () => void }) {
+function RunInfo({ report, canManage, refresh }: { report: Report; canManage: boolean; refresh?: () => void }) {
   const { run, usage } = report;
   const [error, setError] = useState('');
   const external = run.source === 'external';
   async function cancel() {
-    try { await api('/eval_runs/' + encodeURIComponent(run.id) + '/cancel', 'POST', {}); refresh(); }
+    try { await api('/eval_runs/' + encodeURIComponent(run.id) + '/cancel', 'POST', {}); refresh?.(); }
     catch (e) { setError(String(e)); }
   }
   return <div className="eval-summary">
     <Space wrap>
       <Tag color={external ? 'gold' : 'blue'}>{external ? '外部登记' : '平台执行'}</Tag>
-      <Tag color={run.status === 'completed' ? 'green' : undefined}>{external && run.status === 'running' ? '登记中' : statusNames[run.status]}</Tag>
+      <Tag color={run.status === 'completed' ? 'green' : undefined}>
+        {external && run.status === 'running' ? (run.dataset_binding === 'current' ? '登记中' : '只读') : statusNames[run.status]}
+      </Tag>
       <strong>{run.service_id}</strong>
       <span>{run.algorithm || '算法版本未登记'}</span>
       {canManage && !external && run.status === 'running' && <Button size="small" danger onClick={cancel}>取消运行</Button>}
@@ -82,12 +85,45 @@ function Answer({ result, title }: { result?: Result; title: string }) {
   </div>;
 }
 
+// 原始样本可能已经删除，只按旧运行自己的样本 ID 展示，不能套用当前输入或参考答案。
+function HistoricalReport({ id }: { id: string }) {
+  const state = useData('/eval_runs/' + encodeURIComponent(id));
+  if (state.error) return <ErrorBox error={state.error} />;
+  if (state.loading || state.data.run?.id !== id) return <Spin />;
+  const report = state.data as Report;
+  return <>
+    <RunInfo report={report} canManage={false} />
+    {report.data.length ? report.data.map(result => <Answer key={result.sample_id} result={result} title={'原样本 ' + result.sample_id} />)
+      : <Empty description="该运行没有已登记的结果" />}
+  </>;
+}
+
+function HistoricalRuns({ runs }: { runs: Run[] }) {
+  const [id, setID] = useState<string>();
+  const [open, setOpen] = useState(false);
+  const selected = runs.find(run => run.id === id) ?? runs[0];
+  return <>
+    <Alert className="eval-notice" type="warning" showIcon message={runs.length + ' 条历史运行未纳入当前对照'}
+      description="原始样本已删除或归属待核。历史结果和用量可单独查看。"
+      action={<Button size="small" onClick={() => setOpen(true)}>查看历史</Button>} />
+    <Drawer title="历史运行详情" width="min(540px, 100%)" open={open} onClose={() => setOpen(false)} destroyOnHidden>
+      <Select className="eval-select" style={{ width: '100%' }} aria-label="历史运行" value={selected.id} onChange={setID}
+        options={runs.map(run => ({ value: run.id, label: label(run) }))} />
+      <Typography.Paragraph className="eval-details" type="secondary">
+        {selected.dataset_binding === 'unverified' ? '样本归属待核' : '旧数据集记录'}。仅显示原运行的结果和用量。
+      </Typography.Paragraph>
+      <div className="evaluations"><HistoricalReport key={selected.id} id={selected.id} /></div>
+    </Drawer>
+  </>;
+}
+
 type Props = {
   samples: Sample[]; runs: Run[]; canManage: boolean; selected?: string;
+  historical?: Run[];
   onSelect: (value: string) => void; refresh: () => void; refreshKey: number;
 };
 
-export function EvaluationResults({ samples, runs, canManage, selected, onSelect, refresh, refreshKey }: Props) {
+export function EvaluationResults({ samples, runs, historical = [], canManage, selected, onSelect, refresh, refreshKey }: Props) {
   const [other, setOther] = useState<string>();
   const [reports, setReports] = useState<Report[]>([]);
   const [error, setError] = useState('');
@@ -101,7 +137,11 @@ export function EvaluationResults({ samples, runs, canManage, selected, onSelect
     setError(''); setLoading(true);
     const ids = baseline ? [current, baseline] : [current];
     Promise.all(ids.map(id => api<Report>('/eval_runs/' + encodeURIComponent(id))))
-      .then(next => { if (active) setReports(next); })
+      .then(next => {
+        if (!active) return;
+        if (next.some(report => report.run.dataset_binding !== 'current')) throw new Error('运行的样本归属已变化，请刷新结果。');
+        setReports(next);
+      })
       .catch(e => { if (active) { setReports([]); setError(String(e)); } })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
@@ -112,7 +152,8 @@ export function EvaluationResults({ samples, runs, canManage, selected, onSelect
   const options = runs.map(run => ({ value: run.id, label: label(run) }));
   return <Card className="section" title="样本与版本对照" extra={<Button onClick={refresh}>刷新结果</Button>}>
     <ErrorBox error={error} />
-    {!runs.length ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="还没有运行记录，以下是待评测样本" /> : <>
+    {historical.length > 0 && <HistoricalRuns runs={historical} />}
+    {!runs.length ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前样本还没有可用于对照的运行" /> : <>
       <div className="two-col">
         <label>查看运行<Select aria-label="查看运行" className="eval-select" options={options} value={current}
           onChange={value => { if (value === other) setOther(undefined); onSelect(value); }} /></label>

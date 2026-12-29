@@ -502,6 +502,82 @@ func TestEvalV8UpgradeAndInterruptedRecovery(t *testing.T) {
 	}
 }
 
+func TestEvalV8ReusedDatasetIDDoesNotRelinkHistoricalRuns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "reused.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{migration, migration2, migration3, migration4, migration5, migration6, migration7, migration8,
+		`INSERT INTO eval_datasets VALUES('set','team','replacement','owner','2026-01-01T00:00:01Z')`,
+		`INSERT INTO eval_samples VALUES('new1','set','new one',''),('new2','set','new two','')`,
+		`INSERT INTO eval_runs VALUES
+			('detached','set','team','svc','v1','v2','prior','running','owner','2026-01-01T00:00:01Z',''),
+			('mixed','set','team','svc','v1','v2','prior','running','owner','2026-01-01T00:00:01Z',''),
+			('normal','set','team','svc','v1','v2','prior','running','owner','2026-01-01T00:00:01Z',''),
+			('earlier','set','team','svc','v1','v2','prior','running','owner','2026-01-01T00:00:00Z',''),
+			('uncertain','set','team','svc','v1','v2','prior','running','owner','2026-01-01T00:00:01Z',''),
+			('later','set','team','svc','v1','v2','prior','running','owner','2026-01-01T00:00:02Z',''),
+			('other','set','another','svc','v1','v2','prior','running','owner','2026-01-01T00:00:02Z','')`,
+		`INSERT INTO eval_results VALUES
+			('a','detached','deleted','[]','old output','pass',''),
+			('b','mixed','deleted','[]','old output','pass',''),
+			('c','mixed','new1','[]','mixed output','pass',''),
+			('d','normal','new1','[]','valid output','pass','')`,
+	} {
+		if _, err = db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f := newEvalFixture(t)
+	cfg := f.s.cfg
+	cfg.DBPath = path
+	s, err := NewServer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	cookie := adminLogin(t, s)
+	w := request(t, s, "GET", "/api/evaluations/set", nil, cookie)
+	var detail struct {
+		Runs       []struct{ ID string }
+		Historical []struct{ ID string } `json:"historical_runs"`
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &detail) != nil {
+		t.Fatal(w.Code)
+	}
+	bindings := map[string]string{}
+	for _, run := range detail.Runs {
+		bindings[run.ID] = "current"
+	}
+	for _, run := range detail.Historical {
+		bindings[run.ID] = "historical"
+	}
+	if len(detail.Runs) != 2 || len(detail.Historical) != 4 || bindings["normal"] != "current" || bindings["later"] != "current" || bindings["other"] != "" {
+		t.Error("incorrect dataset binding", bindings)
+	}
+	for _, id := range []string{"detached", "mixed", "earlier", "uncertain", "other", "normal", "later"} {
+		path := "/api/eval_runs/" + id
+		want := 409
+		if id == "normal" || id == "later" {
+			want = 201
+		}
+		w = request(t, s, "POST", path, map[string]any{"sample_id": "new2", "output": "appended", "verdict": "pending"}, cookie)
+		if w.Code != want {
+			t.Error(id, w.Code, w.Body.String())
+		}
+		w = request(t, s, "GET", path, nil, cookie)
+		if w.Code != 200 || (want == 409 && strings.Contains(w.Body.String(), "appended")) ||
+			(id == "detached" && !strings.Contains(w.Body.String(), "old output")) ||
+			(id == "uncertain" && !strings.Contains(w.Body.String(), `"dataset_binding":"unverified"`)) {
+			t.Error("historical run lost or incorrectly attributed", id, w.Code)
+		}
+	}
+}
+
 func TestEvalFaultsAndEvidenceIsolation(t *testing.T) {
 	f := newEvalFixture(t)
 	in := f.plan(t)
