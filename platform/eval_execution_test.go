@@ -341,6 +341,47 @@ func TestEvalFailureAndMidRunChangesStopDispatch(t *testing.T) {
 	}
 }
 
+func TestEvalOnlyAcceptsCompleteTextReplies(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		choice string
+		valid  bool
+	}{
+		{"assistant", `{"message":{"role":"assistant","content":"visible"},"finish_reason":"stop"}`, true},
+		{"optional metadata omitted", `{"message":{"content":"visible"}}`, true},
+		{"unused tools", `{"message":{"role":"assistant","content":"visible","tool_calls":[],"function_call":null,"refusal":null},"finish_reason":"stop"}`, true},
+		{"non assistant", `{"message":{"role":"user","content":"visible"},"finish_reason":"stop"}`, false},
+		{"null role", `{"message":{"role":null,"content":"visible"},"finish_reason":"stop"}`, false},
+		{"legacy call", `{"message":{"role":"assistant","content":"visible","function_call":{"name":"f","arguments":"{}"}},"finish_reason":"stop"}`, false},
+		{"unfinished legacy call", `{"message":{"role":"assistant","content":"visible","function_call":{"name":"f","arguments":"{}"}},"finish_reason":null}`, false},
+		{"null finish", `{"message":{"role":"assistant","content":"visible"},"finish_reason":null}`, false},
+		{"empty finish", `{"message":{"role":"assistant","content":"visible"},"finish_reason":""}`, false},
+		{"truncated", `{"message":{"role":"assistant","content":"visible"},"finish_reason":"length"}`, false},
+		{"tools with text", `{"message":{"role":"assistant","content":"visible","tool_calls":[{"id":"t"}]},"finish_reason":"stop"}`, false},
+		{"refused", `{"message":{"role":"assistant","content":"visible","refusal":"declined"},"finish_reason":"stop"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newEvalFixture(t)
+			f.core.reply = func(w http.ResponseWriter, _ *http.Request, _ int) {
+				fmt.Fprintf(w, `{"choices":[%s]}`, tc.choice)
+			}
+			in := f.plan(t)
+			w := f.post(context.Background(), "/execute", in)
+			wantStatus, wantOutcome, wantOutput, n := "failed", "failed", "", 1
+			if tc.valid {
+				wantStatus, wantOutcome, wantOutput, n = "completed", "answered", "visible", 2
+			}
+			if w.Code != 201 || !strings.Contains(w.Body.String(), `"status":"`+wantStatus+`"`) || f.core.count() != n {
+				t.Fatalf("expected %s with %d dispatches, got %d and %s", wantStatus, n, f.core.count(), w.Body.String())
+			}
+			var got int
+			if err := f.s.db.QueryRow("SELECT count(*) FROM eval_results WHERE run_id=? AND outcome=? AND output=?", in.ID, wantOutcome, wantOutput).Scan(&got); err != nil || got != n {
+				t.Fatal("wrong recorded outcome or output", got, err)
+			}
+		})
+	}
+}
+
 func TestEvalCancellationAndDuplicateWhileInFlight(t *testing.T) {
 	for _, mode := range []string{"cancel", "disconnect", "deadline"} {
 		t.Run(mode, func(t *testing.T) {
