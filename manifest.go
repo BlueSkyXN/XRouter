@@ -20,6 +20,7 @@ import (
 
 // RuntimeSnapshot 是不可变的运行时配置快照
 type RuntimeSnapshot struct {
+	OperationID string `json:"-"`
 	// Revision 信息
 	RevisionID     string    `json:"revision_id"`
 	RevisionDigest string    `json:"revision_digest"`
@@ -78,6 +79,10 @@ func (mc *ManifestCompiler) Compile(data []byte, sourcePath string) CompileResul
 	}
 
 	// Step 4: Resolve References
+	if err := cfg.resolveSecrets(); err != nil {
+		result.Err = err
+		return result
+	}
 	catalog := cfg.Resolve()
 
 	// Step 5: Detect Cycle/Conflict
@@ -271,7 +276,7 @@ func persistableConfig(cfg Config) error {
 	}
 	for id, a := range cfg.Accounts {
 		if a.Credential.Value != "" {
-			return fmt.Errorf("non_persistable_secret: account %q must use credential_ref.env", id)
+			return fmt.Errorf("non_persistable_secret: account %q must use credential_ref.env or credential_ref.secret", id)
 		}
 		for h := range a.Headers {
 			if sensitiveHeader(h) {
@@ -316,9 +321,10 @@ func (sh *SnapshotHolder) commit(next, previous *RuntimeSnapshot) error {
 }
 
 type persistedState struct {
-	Active    string `json:"active_revision"`
-	Previous  string `json:"previous_revision,omitempty"`
-	UpdatedAt string `json:"updated_at"`
+	OperationID string `json:"operation_id,omitempty"`
+	Active      string `json:"active_revision"`
+	Previous    string `json:"previous_revision,omitempty"`
+	UpdatedAt   string `json:"updated_at"`
 }
 
 func (sh *SnapshotHolder) persist(next, previous *RuntimeSnapshot) error {
@@ -344,7 +350,7 @@ func (sh *SnapshotHolder) persist(next, previous *RuntimeSnapshot) error {
 			}
 		}
 	}
-	st := persistedState{Active: next.RevisionID, UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+	st := persistedState{Active: next.RevisionID, OperationID: next.OperationID, UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
 	if previous != nil {
 		st.Previous = previous.RevisionID
 	}
@@ -430,6 +436,9 @@ func (sh *SnapshotHolder) readState() (persistedState, error) {
 	}
 	if !revisionNamePattern.MatchString(st.Active) || (st.Previous != "" && !revisionNamePattern.MatchString(st.Previous)) {
 		return st, fmt.Errorf("invalid persisted revision name")
+	}
+	if st.OperationID != "" && !runtimeOperationID.MatchString(st.OperationID) {
+		return st, fmt.Errorf("invalid persisted operation ID")
 	}
 	return st, nil
 }

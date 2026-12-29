@@ -48,6 +48,12 @@ jobs:
           go-version: stable
           check-latest: true
           cache-dependency-path: go.mod
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - name: Format check
         run: |
           files="$(gofmt -l ./*.go)"
@@ -63,12 +69,26 @@ jobs:
         run: make test
       - name: Race tests
         run: go test -race -count=1 ./...
+      - name: Platform module gates
+        run: |
+          cd platform
+          go vet ./...
+          go test ./...
+          go test -race -count=1 ./...
       - name: Build
         run: make build VERSION="${RELEASE_TAG}" COMMIT="${GITHUB_SHA}" DATE=release-preflight
       - name: Version smoke
         run: ./dist/xrouter -version
       - name: Local non-live smoke
         run: scripts/smoke-local.sh
+      - name: Platform binary version smoke
+        run: |
+          make build-platform VERSION="${RELEASE_TAG}" COMMIT="${GITHUB_SHA}" DATE=release-preflight
+          ./dist/xrouter-platform -version
+      - name: WebUI binary build smoke
+        run: |
+          make build-console VERSION="${RELEASE_TAG}" COMMIT="${GITHUB_SHA}" DATE=release-preflight
+          ./dist/xrouter -version
 
   binaries:
     name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
@@ -99,6 +119,12 @@ jobs:
           go-version: stable
           check-latest: true
           cache-dependency-path: go.mod
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - name: Build and package
         env:
           GOOS: ${{ matrix.goos }}
@@ -109,13 +135,19 @@ jobs:
           build_commit="$(git rev-parse HEAD)"
           pkg="xrouter_${RELEASE_TAG}_${GOOS}_${GOARCH}"
           bin="xrouter"
+          plat_bin="xrouter-platform"
           if [ "$GOOS" = "windows" ]; then
             bin="xrouter.exe"
+            plat_bin="xrouter-platform.exe"
           fi
+          (cd web && npm ci --ignore-scripts && npm run build)
           mkdir -p "dist/${pkg}"
-          go build -trimpath \
+          go build -tags webui -trimpath \
             -ldflags="-s -w -X main.version=${RELEASE_TAG} -X main.commit=${build_commit} -X main.date=${build_date}" \
             -o "dist/${pkg}/${bin}" .
+          (cd platform && CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -tags webui -trimpath \
+            -ldflags="-s -w -X main.version=${RELEASE_TAG} -X main.commit=${build_commit} -X main.date=${build_date}" \
+            -o "../dist/${pkg}/${plat_bin}" .)
           cp README.md LICENSE config.example.json "dist/${pkg}/"
           cp -R docs examples "dist/${pkg}/"
           if [ "$GOOS" = "windows" ]; then

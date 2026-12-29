@@ -45,6 +45,14 @@ func StrictDecodeConfig(data []byte) (Config, error) {
 	if err := decoder.Decode(&cfg); err != nil {
 		return cfg, fmt.Errorf("strict decode: %w", err)
 	}
+	if cfg.SchemaVersion != "xrouter/v1" {
+		return cfg, fmt.Errorf("schema_version must be xrouter/v1; unversioned configurations are not supported")
+	}
+	for id, route := range cfg.Routes {
+		if normalizeRouteKind(firstNonEmpty(route.Kind, route.Type)) == "auto" && route.Algorithm != twoStageVersion {
+			return cfg, fmt.Errorf("route %q requires algorithm=%s; legacy Auto configurations must be explicitly updated", id, twoStageVersion)
+		}
+	}
 
 	// Reject multiple JSON documents or trailing non-whitespace.
 	// A second Decode must return io.EOF.
@@ -73,6 +81,8 @@ func LoadConfig(path string) (Config, error) {
 
 func (c Config) Validate() error {
 	var problems []string
+	problems = append(problems, c.validateManaged()...)
+	problems = append(problems, c.routingProblems()...)
 	if err := c.validateRawValues(); err != nil {
 		problems = append(problems, err.Error())
 	}
@@ -146,6 +156,9 @@ func (c Config) Validate() error {
 		if account.Credential.File != "" {
 			srcCount++
 		}
+		if account.Credential.Secret != "" {
+			srcCount++
+		}
 		if srcCount == 0 {
 			problems = append(problems, fmt.Sprintf("account %q credential_ref must specify exactly one of env or value", name))
 		}
@@ -165,13 +178,8 @@ func (c Config) Validate() error {
 			problems = append(problems, fmt.Sprintf("account %q max_inflight must be non-negative", name))
 		}
 		// failure_domain 校验
-		if account.FailureDomain != "" {
-			switch account.FailureDomain {
-			case "provider", "account", "region", "endpoint":
-				// 合法
-			default:
-				problems = append(problems, fmt.Sprintf("account %q failure_domain must be provider/account/region/endpoint", name))
-			}
+		if len(account.FailureDomain) > 256 || strings.TrimSpace(account.FailureDomain) != account.FailureDomain {
+			problems = append(problems, fmt.Sprintf("account %q failure_domain must be a trimmed label of at most 256 bytes", name))
 		}
 	}
 
@@ -556,8 +564,8 @@ func (c Config) validateRawValues() error {
 	}
 	for name, t := range c.Targets {
 		nonnegative("target "+name+" max_inflight", int64(t.MaxInflight))
-		if t.Pricing.CostIn < 0 || t.Pricing.CostOut < 0 {
-			problems = append(problems, "target "+name+" pricing must be non-negative")
+		if t.Pricing.CostIn < 0 || t.Pricing.CostOut < 0 || math.IsNaN(t.Pricing.CostIn) || math.IsNaN(t.Pricing.CostOut) || math.IsInf(t.Pricing.CostIn, 0) || math.IsInf(t.Pricing.CostOut, 0) {
+			problems = append(problems, "target "+name+" pricing must be finite and non-negative")
 		}
 	}
 	for name, m := range c.Models {
@@ -570,21 +578,9 @@ func (c Config) validateRawValues() error {
 	for name, r := range c.Routes {
 		nonnegative("route "+name+" parallelism", int64(r.Parallelism))
 		nonnegative("route "+name+" judge.timeout_ms", int64(r.Judge.TimeoutMS))
-		if n := r.ScoreNormalization; n != nil {
-			switch n.Version {
-			case "", "candidate_max_v3":
-				if n.CostScale != 0 || n.LatencyScaleMS != 0 {
-					problems = append(problems, "route "+name+" fixed scales require score_normalization.version=fixed_scale_v1")
-				}
-			case "fixed_scale_v1":
-				for field, value := range map[string]float64{"cost_scale": n.CostScale, "latency_scale_ms": n.LatencyScaleMS} {
-					if value <= 0 || math.IsNaN(value) || math.IsInf(value, 0) {
-						problems = append(problems, "route "+name+" score_normalization."+field+" must be finite and positive")
-					}
-				}
-			default:
-				problems = append(problems, "route "+name+" has unsupported score_normalization.version")
-			}
+		// 旧路由级归一化已被 two_stage_v1 routing_profiles 取代，任何路由类型都不再接受。
+		if r.ScoreNormalization != nil {
+			problems = append(problems, "route "+name+" score_normalization is replaced by routing_profiles cost/latency scales; no legacy scoring path remains")
 		}
 		if r.Type != "" && r.Kind != "" && normalizeRouteKind(r.Type) != normalizeRouteKind(r.Kind) {
 			problems = append(problems, "route "+name+" kind and type conflict")

@@ -2,7 +2,7 @@
 
 [返回目录](README.md) · [完整目标](03_TARGET_ROUTING.md)
 
-本章描述当前代码，不把目标公式冒充正在运行的算法。实现依据：`router.go`、`auto.go`、`planner.go`、`judge.go`、`prefix_cache.go`、`metrics.go`、`sticky.go`；本次一致性测试集中在 `algorithm_parity_test.go`。
+本章描述当前代码，不把目标公式冒充正在运行的算法。实现依据：`router.go`、`two_stage.go`（特征/选模/部署评分）、`two_stage_execute.go`（计划编译与实际派发）、`executor.go`、`routing_profile.go`、`judge.go`、`prefix_cache.go`、`metrics.go`、`sticky.go`；新版行为测试集中在 `two_stage_test.go`，旧公式保真基线在 `legacy_routing_test.go` 与 `algorithm_parity_test.go`。
 
 ## 1. 入口匹配：先确定策略，再讨论评分
 
@@ -18,19 +18,29 @@ exact route → 最长 prefix（match_prefixes 与 route 名末尾 * 一起比�
 
 `direct_alias` 只改变目标/模型映射并去掉 XRouter 私有字段，不使用 Auto 的分数改选目标，也不擅自改写用户 messages、tools、tool choice 或生成参数。原生协议直转与有限 shim 的转换边界见第 7 章。
 
-## 2. Auto 的实际顺序
+## 2. Auto 的实际顺序（two_stage_v1）
+
+2026-09-12 起，Auto 路由必须声明 `algorithm: two_stage_v1`；旧 Target-relative 评分不再是生产路径。
 
 ```text
-请求特征 → 多模型触发检查
+请求特征（一次分析）→ 多模型触发检查
               ├── 触发：生成 MoA/MoV 决策，走对应 flow
-              └── 不触发：单目标候选处理
+              └── 不触发：two_stage_v1 两阶段处理
                            ↓
-           协议/能力/required keyword 筛选
+     硬资格筛选（协议/能力/context/output/required keyword/Pool 范围）
                            ↓
-           读取 sticky / prefix / metrics / 可选 Judge
+     按 Model 分组（账号副本折叠为一票）→ Model 评分排序
                            ↓
-           旧版评分 → 稳定排序 → 追加显式 fallback
+     读取 sticky / prefix / metrics / 可选 Judge（Model ID 维度）
+                           ↓
+     compileTwoStagePlan：逻辑 Model 节点 + 获准 CandidateTargets
+                           ↓
+     执行期刷新观测 → 最高可用 priority 层 → Weighted P2C → 原子租约
+                           ↓
+     租约拒绝同范围重选；retryable 失败进入下一 Model；非 retryable 停止
 ```
+
+旧公式描述（第 5 章保留部分）与旧规划移入 `legacy_routing_test.go`，仅作为差分基线编译到测试二进制；差分脚本 `scripts/compare-legacy-algorithms.py` 继续校验历史公式保真，不构成新旧 selector 等价证明。新增部署选择语义：满载/本地租约拒绝在节点获准范围内重选未试部署，不计为上游失败；真实 retryable 失败按计划进入下一逻辑 Model；一旦流式响应提交，writer 固定。Responses 请求对 Smart 决策只执行一份计划，协议（原生或受限 shim）由实际部署决定。
 
 当前多模型检查早于完整候选排名，不具备目标设计中根据 top1/top2 差距计算 ambiguity 的完整逻辑。当前激活配置主要是 `never / always / auto` 与复杂度阈值；完整的 `sample / budget_guarded` 不能靠在 JSON 里填入名字就获得。
 
@@ -81,7 +91,13 @@ math、sql、rust、golang、kubernetes、distributed、并发、架构、推理
 
 关键词规则是：`Any` 为空或至少一个命中，**并且** `All` 全部命中。命中规则后按 Targets 或 Tags 匹配候选。`require=true` 将选择范围变成硬条件；普通规则贡献 `boost - penalty`，其中 `boost=0` 会用旧默认值 `0.05`，不是禁用规则。
 
-## 5. 评分公式：默认保留旧版，稳定尺度显式版本化
+## 5. 评分公式
+
+### 5.1 two_stage_v1 当前评分（生产路径）
+
+Model 层：`model_utility = w_quality·quality_fit + w_capability·context_headroom + w_task_match·task_match − w_uncertainty·model_uncertainty`，其中 quality_fit 由 Model 的任务质量先验与请求任务信号按 `prior_strength` 平滑合成。Deployment 层：`deployment_utility = w_reliability·reliability + w_cost·exp(−expected_cost/cost_scale) + w_latency·exp(−latency/latency_scale_ms) + w_cache·cache + w_sticky·sticky − w_load·load − w_uncertainty·deployment_uncertainty`。总分六位量化，tie-break 依次比较可靠性、已知费用、延迟与 Model ID。权重与尺度来自 `routing_profiles`（`version: two_stage_v1`）或 objective 预设；价率量级基准见 [03_TARGET_ROUTING §5.2](03_TARGET_ROUTING.md)。计划/执行解释边界保持 `bound_scope=core_strategy_only` 与"非请求预算"标注。
+
+### 5.2 已退役的旧公式（差分基线）
 
 令 `Q=clamp01(quality)`，`R=clamp01(reliability)`，`K` 为能力适配分，`A` 为实际前缀证据分，`J` 为 Judge 分，`S` 为是否命中 sticky。
 
@@ -110,7 +126,7 @@ score = wQ·Q + wC·C + wL·L + wR·R + wK·K + wA·A + wJ·J
 
 同分使用稳定排序：显式 candidates 的先后顺序会影响同分胜者，隐式枚举则按字典序。目标版“固定六位精度 + 可靠性/费用/延迟/ID”次序还没有切换。
 
-2026-09-08 新增 `score_normalization.version=fixed_scale_v1`，必须同时给出正数 `cost_scale` 与 `latency_scale_ms`，仅将 C/L 改为：
+以下小节描述 2026-09-12 之前的生产公式。它已从生产移除、仅保留在测试基线中，不再接受 `score_normalization` 配置；保留原文仅供历史差分对照。2026-09-08 曾新增 `score_normalization.version=fixed_scale_v1`，必须同时给出正数 `cost_scale` 与 `latency_scale_ms`，仅将 C/L 改为：
 
 ```text
 C = exp(-(cost_in + cost_out) / cost_scale)

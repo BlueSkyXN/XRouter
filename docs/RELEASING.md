@@ -13,6 +13,10 @@ make race
 make build
 ./dist/xrouter -version
 make smoke
+# Platform module gates (release preflight runs these too):
+cd platform && go vet ./... && go test ./... && go test -race -count=1 ./... && cd ..
+make build-platform
+./dist/xrouter-platform -version
 ```
 
 Build local release archives for all supported platforms:
@@ -54,6 +58,7 @@ Each archive contains:
 
 ```text
 xrouter / xrouter.exe
+xrouter-platform / xrouter-platform.exe
 README.md
 LICENSE
 config.example.json

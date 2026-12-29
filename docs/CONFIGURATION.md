@@ -10,8 +10,18 @@ Use this file as the deployment baseline, then create an environment-specific co
 
 ## Top-level shape
 
+External JSON must declare `schema_version: "xrouter/v1"`; unversioned inputs are rejected.
+This schema boundary does not imply that the complete new routing algorithm has landed.
+See [implementation status](IMPLEMENTATION_STATUS.md).
+
 ```json
 {
+  "schema_version": "xrouter/v1",
+  "mode": "standalone",
+  "managed": {},
+  "services": {},
+  "console": {},
+  "journal": {},
   "server": {},
   "admin": {},
   "auth": {},
@@ -39,6 +49,37 @@ Route           客户端可见 model ID 的策略入口
 ```
 
 ## Server
+
+New Platform fields:
+
+- `mode`: `standalone` (default) or `managed`; not hot-switchable.
+- `managed.signing_key_env`: HMAC key environment variable, minimum 32 bytes.
+- `admin.platform_keys_env`: separate platform writer identity. Ordinary Admin keys cannot mutate managed configuration, credentials or journal acknowledgements.
+- `server.secret_key_env`: defaults to `XROUTER_SECRET_MASTER_KEY`; base64-encoded 32-byte AES-GCM key.
+- `credential_ref.secret`: immutable SecretStore reference; mutually exclusive with other credential sources. File credentials remain unsupported.
+- `services`: mapping to `{route, targets, max_calls}` with explicit target scope and max_calls in 1..1024.
+  Service-bound routes require an implemented contract: `direct_v1` (one fixed target, no fallback/Judge/Flow/side work), `auto_v1` (single-model two_stage_v1 routing with `algorithm: two_stage_v1`, `multi_model: never`, no multi-model activation or side work), or `mov_v2` (one of the accepted v2 flow contracts: `parallel_synthesize_v2`, `map_reduce_specialists_v2`, `parallel_judge_select_v2`, `best_of_n_v2`, `propose_critique_revise_v2`, `serial_chain_relay_v2`, `verify_then_escalate_v2`, `cascade_budget_v2`, plus the `hedged_race_v1` and `judge_after_race_v1` race compositions and `dual_path_tool_acting_v2`). Every role a route can dispatch — primary, candidates, fallbacks, Judge target — must fall inside the service `targets` closure. Legacy v1 flows remain runnable as unbound routes but are not publishable as model services. Unbound legacy routes are not evidence of new algorithm readiness. `/admin/v1/capabilities` exposes the same Core gate used during validation and publication.
+
+  Service definitions carry the versioned per-request budget: `max_calls` (required), `max_parallel`, `max_probe_calls`, `max_background_calls`, `deadline_ms` (0..600000; the deadline starts before admission, so queue waiting consumes it, and expiry maps to 504), `max_intermediate_bytes` (0..1GiB; cumulative response bytes across all attempts of the request, enforced as a hard per-read cap — an upstream response that would push the request over the remaining budget fails the attempt with an intermediate-space error instead of being buffered and returned, while already-committed streaming responses are bounded by `max_upstream_body_bytes` only), and `max_request_cost_milli` (optional per-request cost cap in price-currency milli-units; when set, dispatch is refused while pricing is unknown or in a mismatched currency, and missing usage keeps the conservative reservation instead of refunding it — settlement recognizes Chat `prompt_tokens/completion_tokens` and Responses `input_tokens/output_tokens` usage). `max_probe_calls` bounds only the `probe` work class — router-Judge style probes; flow critics and race escalations are `enhancement` work bounded by the cumulative `max_calls`, never by the probe cap. A signed request cannot enlarge any of these; the service definition is the ceiling.
+
+  New-generation v2 flow semantics: `parallel_synthesize_v2` requires all references to succeed unless an explicit `quorum` is configured (failed references are reported to the reducer as errors, never as empty text); `map_reduce_specialists_v2` performs a real structured split (2..`max_subtasks` subtasks, default 4, bound 8; duplicates/empty/over-bound splits fail with zero map dispatch; every map receives a distinct subtask input and the single reducer sees stable ID-ordered outputs); `parallel_judge_select_v2` shows the judge anonymized stable candidate letters and falls back to the configured base ranking on low confidence, noise, or unknown picks (recorded as `judge_degraded:*` metadata); `best_of_n_v2` samples `sample_min` (default 3), appends batches of two up to `sample_max` (default 5, bound 16) until a strict majority of normalized answers exists, otherwise aggregates explicitly; `propose_critique_revise_v2` requires every critic to return structured `issues` (a failed critic fails the flow, it is never "no concerns"); `serial_chain_relay_v2` keeps per-stage accounting with distinct stage IDs (the same target may appear in several stages and is billed per stage); `verify_then_escalate_v2` uses a strict pass/fail/abstain verdict where anything other than `pass` escalates and a crashed verifier never counts as a pass; `cascade_budget_v2` retries each stage fresh (a rejected earlier answer is not injected into the next stage) and fails when no stage produces an acceptable result; `hedged_race_v1` dispatches one primary attempt and starts backups only after `hedge_threshold_ms` (or a primary failure), with the first acceptable response winning; `judge_after_race_v1` lets the judge re-pick among successful race candidates as one enhancement probe and falls back to the race ranking on low confidence; `dual_path_tool_acting_v2` keeps the actor as the only tool owner — observers and shadows run posthoc with `tools` stripped. Race winners carry a three-state `guard` verdict (`pass`/`unknown`/`fail`) in `xrouter.race`; `unknown` (missing usage evidence) never silently passes over a known-good candidate.
+- `console`: `{enabled, password_env}`; served on the Admin listener at `/console/`.
+- `journal`: `{enabled, max_bytes}`; managed mode always enables it and requires state_dir. Default cap: 64 MiB.
+
+SecretStore resolves references into the immutable request runtime, so an in-flight
+call keeps its old credential after publication. A failed credential resolution or
+revision write does not replace the active view. Deletion checks every retained
+revision, including revisions older than the rollback predecessor. Invalid JSON,
+schema or revision-digest mismatches block deletion rather than assuming no references.
+Encrypted credential reads are bounded at 64 KiB; invalid IDs, metadata/nonces and
+failed AES-GCM authentication are errors, never an empty-key fallback.
+
+Managed inference, Console/Admin and Platform writer identities must have disjoint
+actual key values, not merely different environment variable names. Startup and
+manifest validation reject intersecting key sets without including key values in errors.
+
+Mode, Console, journal and secret bootstrap settings cannot change during runtime apply.
+See [Platform operations](PLATFORM.md) for deployment and API contracts.
 
 ```json
 "server": {
@@ -375,21 +416,30 @@ Capability filters for tools, JSON output, and vision are hard filters. If every
 
 Auto uses the serialized UTF-8 byte count of request input fields (`messages`, `instructions`, `input`, `tools`, `tool_choice`, `response_format`, `text`) as a conservative input-token estimate. It is not an exact tokenizer and can exclude requests that would fit a provider's actual token count. Image/file/audio tokenization and stored Responses history remain provider-specific and are not fully bounded by this estimate. The estimate and its basis are exposed in static features. Chat reads `max_completion_tokens` before `max_tokens`; Responses reads `max_output_tokens`. Unknown limits do not become zero capacity, and eligibility never rewrites the client's generation parameters. These checks also apply to Auto fallback candidates; Direct remains a fixed mapping.
 
-### Score normalization and compatibility
+### Auto algorithm, routing profiles, and legacy scoring removal
 
-An omitted `score_normalization` retains `candidate_max_v3`, including its candidate-relative cost/latency denominators. For stable scales independent of unrelated candidates, explicitly configure:
+Every Auto route must declare `"algorithm": "two_stage_v1"`; strict decoding rejects Auto routes without it. The retired route-level `score_normalization` field (`candidate_max_v3` / `fixed_scale_v1`) is rejected at load time. The legacy target-relative formula survives only as a test-only diff baseline (`legacy_routing_test.go`); there is no legacy production scoring path to fall back to.
+
+Two-stage scoring separates logical Model ranking from deployment selection. The request is analyzed once; candidates are grouped by logical Model (account replicas collapse into one vote), hard eligibility and required keyword rules apply per target, and Model utility combines task quality priors, context headroom and prior-strength uncertainty. Deployment utility combines reliability, cost fit `exp(-expected_cost/cost_scale)`, latency fit `exp(-latency/latency_scale_ms)`, cache affinity, sticky affinity, load and uncertainty. At dispatch the executor re-reads live evidence, restricts selection to the highest available priority tier inside the node's authorized Model/Pool scope, and picks a deployment with seeded Weighted P2C; a lease rejection re-selects another untried deployment in the same scope.
+
+Scales and weights come from `routing_profiles`. A named profile is referenced by `routes.<id>.profile`:
 
 ```json
-"score_normalization": {
-  "version": "fixed_scale_v1",
-  "cost_scale": 20,
-  "latency_scale_ms": 2600
+"routing_profiles": {
+  "balanced-v1": {
+    "version": "two_stage_v1",
+    "weights": { "quality": 0.3, "cost": 0.18, "latency": 0.14, "reliability": 0.16, "capability": 0.1, "cache": 0.08, "sticky": 0.02, "judge": 0.02 },
+    "cost_scale": 0.02,
+    "latency_scale_ms": 2000
+  }
 }
 ```
 
-Both scales must be finite and positive. These are illustrative scales, not calibrated model-quality settings. `cost_scale` has the same units as `pricing.cost_in + pricing.cost_out` (the existing per-1K-token price-rate index); it is **not a request spending limit**. The new fits are `exp(-(cost_in + cost_out)/cost_scale)` and `exp(-latency_ms/latency_scale_ms)`. Health's latency penalty also uses the fixed latency scale. Other weights, keyword/cache/Judge signals and tie order are unchanged. Static plans identify the explicit scoring version. Unknown versions and fixed scales attached to `candidate_max_v3` are rejected.
+`version` must be `two_stage_v1`. Profile weights are normalized to sum to one; `cost_scale` shares the per-1K-token price-rate units of `pricing.cost_in/cost_out` (the default `0.02` matches the design manual's price magnitude, e.g. $0.002 per 1K input tokens) and `latency_scale_ms` shares latency milliseconds. Neither scale is a request spending limit or deadline. Scales, weights, token estimates and capacities must be finite and non-negative; `soft_affinity_load_limit` and `rule_max_adjustment` are bounded by 1. Routes without an explicit profile use objective presets (`balanced`/`quality`/`cost`/`latency`); a route with explicit `weights` keeps them, and a request-level `objective` override selects that objective's preset profile. `request_overrides.enabled=false` still disables the override. Profile defaults are not calibrated model-quality settings; treat them as the current baseline subject to the M2 boundary review.
 
-To migrate, set the explicit version and scales on selected routes, compare static plans and task-level measurements, then apply the intended configuration through the existing runtime workflow. Existing routes are not automatically migrated; removing the profile or selecting `candidate_max_v3` restores legacy normalization. Loading this profile into an older binary is unsupported; remove the new field before a binary downgrade. Request-level `objective` selects that objective's entire preset weight vector, including when config loading has materialized default/custom weights. Without an objective override, configured weights remain unchanged. `request_overrides.enabled=false` still disables the override.
+Numeric bounds keep the arithmetic well-defined: profile weights are capped at 1000 each, `prior_strength`/`cost_scale` at 1e6, `latency_scale_ms` at 86400000 (one day), profile output-token estimates at 1e6, image-token allowances at 1e8, and load capacity at 1e6; non-finite or negative values are rejected, as are non-finite `pricing.cost_in/cost_out`. A route may set `profile` or explicit `weights`, never both. `task_match` is the average Model quality prior over the task signals active in this request; it never adds a second quality copy of the base prior, and account replicas never boost a Model's score.
+
+Two context facts keep feasibility honest. The input estimate is the serialized UTF-8 byte count of visible request fields plus a configured image allowance — a hard screening bound, not provider tokenization. Requests that require native Responses state (`previous_response_id`/`conversation`) carry `unknown_history=true`: stored history cannot be bounded locally, so context feasibility is not claimed for them and the upstream enforces its own limit.
 
 Keyword rules are score adjustments by default. When a matching rule sets `require: true`, it becomes a hard target/tag gate: only candidates listed in `targets` or carrying one of the rule `tags` remain eligible. Startup validation rejects `require: true` rules that do not declare `targets` or `tags`.
 
@@ -557,6 +607,9 @@ The running Admin API accepts these operations:
 
 ```text
 GET  /admin/v1/runtime/status
+GET  /admin/v1/capabilities
+GET  /admin/v1/runtime/operations/{id}
+POST /admin/v1/runtime/operations/{id}/cancel
 POST /admin/v1/runtime/apply
 POST /admin/v1/runtime/rollback
 GET  /admin/v1/runtime/export
@@ -570,6 +623,7 @@ POST /admin/v1/preview
 ```json
 {
   "manifest": {
+    "schema_version": "xrouter/v1",
     "auth": {}, "providers": {}, "accounts": {}, "models": {},
     "targets": {}, "pools": {}, "routes": {}, "routing": {},
     "request_overrides": {}, "prefix_cache": {}
@@ -579,6 +633,8 @@ POST /admin/v1/preview
 ```
 
 This illustrates the transport shape, **not a runnable configuration**. Supply the complete intended runtime configuration: apply is replacement, not a partial merge. Raw Admin manifests must omit both `server` and `admin`. The CLI accepts a full startup configuration and strips those bootstrap sections. File paths are not accepted as remote apply instructions. Bootstrap configuration is retained from the running process.
+
+In managed mode, apply and rollback additionally require `operation_id` in the wrapper/body, alongside `expected_active_revision`. Platform generates this immutable operation identity automatically. Receipt-backed writes are also available to standalone Admin clients with a state directory. The receipt protocol, duplicate-ID behavior, crash recovery and explicit cancellation are documented in [Platform operations](PLATFORM.md). Existing standalone CLI/Console writes without an operation ID retain their CAS behavior; they do not create operation receipts.
 
 A nonempty `expected_active_revision` is checked while serializing writers; a stale value returns HTTP 409 without changing the active revision. `rollback` accepts the same field in its JSON body. With no previous version, rollback returns 409. Reapplying an unchanged configuration refreshes captured environment credentials without changing its revision ID or inventing a previous version. Revision identity describes normalized configuration, not the current contents of environment variables. Changing the environment of an external shell does not change an already running server's environment; restart it after a normal external secret rotation.
 
@@ -594,9 +650,9 @@ The current process-wide defaults are 100 admitted public requests, 50 queued re
 
 `accounts.<id>.max_inflight` and `targets.<id>.max_inflight` are enforced across strategies. `rpm` and `tpm` use a per-account fixed 60-second window beginning with the first admitted attempt; they are not rolling windows and are not shared across gateway replicas. Zero leaves that particular limit unset. TPM reserves the prepared JSON payload's byte count plus an output-token bound and reconciles returned non-streaming `usage.total_tokens` when available. This is conservative local accounting, not provider billing or exact multimodal tokenization. Supply a reasonable explicit output bound for TPM-enabled accounts. Streaming does not parse SSE usage and retains its reservation.
 
-Five consecutive retryable failures open an account breaker for the cooldown period (60 seconds by default). After cooldown it becomes available again; this version does not implement a single-probe half-open stage. Health persists across reloads for unchanged endpoint/credential identity. A replaced endpoint starts fresh. `failure_domain` remains metadata, and executable Pool routing is rejected. Define explicit Targets/fallbacks for alternate accounts.
+Five consecutive retryable failures open an account breaker for the cooldown period (60 seconds by default). After the cooldown only one half-open probe is admitted at a time; a successful probe closes the breaker, a failed one reopens it, and cancellations or local rejections release the probe without penalty. An upstream `Retry-After` (seconds or HTTP-date, capped at five minutes) sets the cooldown even on the first retryable failure; illegal values are ignored. Health persists across reloads for unchanged endpoint/credential identity. A replaced endpoint starts fresh. `failure_domain` identifies the compiled fallback domain per target (defaulting to the account, never folding all accounts into one label); same-tier re-selection after a retryable failure prefers a different domain without leaving the authorized Model/Pool scope.
 
-Auto's target-level EWMA/cooldown is also bound to the request's runtime view. Endpoint, resolved credential, header/protocol support, account, logical/upstream model, target protocol or `extra_body` changes start fresh target observations; unchanged targets retain observations within the bounded store, including late completions from older requests. Changes only to routing weights, price or quality priors do not reset observed health. Superseded requests cannot write into the replacement target's observations. Cumulative request/latency metrics and scheduler counters remain shared. Failed apply does not switch observations; rollback to a different calling identity starts fresh instead of resurrecting an earlier view's cooldown. This changes observation lifetime, not the `candidate_max_v3` or `fixed_scale_v1` formulas or configuration schema.
+Auto's target-level EWMA/cooldown is also bound to the request's runtime view. Endpoint, resolved credential, header/protocol support, account, logical/upstream model, target protocol or `extra_body` changes start fresh target observations; unchanged targets retain observations within the bounded store, including late completions from older requests. Changes only to routing weights, price or quality priors do not reset observed health. Superseded requests cannot write into the replacement target's observations. Cumulative request/latency metrics and scheduler counters remain shared. Failed apply does not switch observations; rollback to a different calling identity starts fresh instead of resurrecting an earlier view's cooldown. This changes observation lifetime, not the two_stage_v1 profile formulas or configuration schema.
 
 This identity check uses the same target resolver as execution, including dynamic passthrough targets that are absent from `targets`. Changing the passthrough provider policy or account priority/weight so that a different account is selected starts fresh observations for that target. Changes to an unrelated endpoint or priority values that keep the same selected account do not discard its observations. Streaming and non-streaming attempts establish a bounded observation slot before calling upstream, so their first late results can be retained across same-identity reloads.
 

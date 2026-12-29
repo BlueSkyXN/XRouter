@@ -74,10 +74,10 @@ func TestRequestBoundaryBodyKeyOverrideReachesJudge(t *testing.T) {
 				reviewCompletion(w, "answer", "answer")
 			}))
 			defer up.Close()
-			c := testConfigWithUpstream(up.URL, map[string]string{"answer": "answer", "judge": "judge"})
+			c := testConfigWithUpstream(up.URL, map[string]string{"answer": "answer", "answer2": "answer2", "judge": "judge"})
 			c.RequestOverrides.Enabled = true
 			c.RequestOverrides.AllowProviderKeyOverride = true
-			c.Routes["auto"] = RouteConfig{Kind: "smart_router", Candidates: []string{"answer"}, Judge: JudgeConfig{Enabled: true, Target: "judge"}}
+			c.Routes["auto"] = RouteConfig{Kind: "smart_router", Candidates: []string{"answer", "answer2"}, Judge: JudgeConfig{Enabled: true, Target: "judge", MarginThreshold: judgeAlwaysFire(), ComplexityThreshold: judgeZeroThreshold()}}
 			s := NewServer(c)
 			body := map[string]any{"model": "auto", "messages": []any{map[string]any{"role": "user", "content": "hello"}}}
 			if source == "body" {
@@ -111,9 +111,9 @@ func TestRequestBoundaryJudgeDisableHeader(t *testing.T) {
 				reviewCompletion(w, "answer", "answer")
 			}))
 			defer up.Close()
-			c := testConfigWithUpstream(up.URL, map[string]string{"answer": "answer", "judge": "judge"})
+			c := testConfigWithUpstream(up.URL, map[string]string{"answer": "answer", "answer2": "answer2", "judge": "judge"})
 			c.RequestOverrides.Enabled = true
-			c.Routes["auto"] = RouteConfig{Kind: "smart_router", Candidates: []string{"answer"}, Judge: JudgeConfig{Enabled: true, Target: "judge"}}
+			c.Routes["auto"] = RouteConfig{Kind: "smart_router", Candidates: []string{"answer", "answer2"}, Judge: JudgeConfig{Enabled: true, Target: "judge", MarginThreshold: judgeAlwaysFire(), ComplexityThreshold: judgeZeroThreshold()}}
 			s := NewServer(c)
 			body := map[string]any{"model": "auto", "messages": []any{map[string]any{"role": "user", "content": "hello"}}}
 			if source == "body" {
@@ -286,7 +286,7 @@ func TestRequestBoundaryDerivedKeyScope(t *testing.T) {
 						reviewCompletion(w, model, text)
 					}))
 					defer up.Close()
-					c := testConfigWithUpstream(up.URL, map[string]string{"answer": "answer", "aux": "aux"})
+					c := testConfigWithUpstream(up.URL, map[string]string{"answer": "answer", "answer2": "answer2", "aux": "aux"})
 					c.RequestOverrides.Enabled = scope != "overrides-disabled"
 					c.RequestOverrides.AllowProviderKeyOverride = scope != "keys-disabled"
 					if scope == "other-provider" {
@@ -300,7 +300,10 @@ func TestRequestBoundaryDerivedKeyScope(t *testing.T) {
 					}
 					switch flow {
 					case "router-judge":
-						c.Routes["route"] = RouteConfig{Kind: "smart_router", Candidates: []string{"answer"}, Judge: JudgeConfig{Enabled: true, Target: "aux"}}
+						zero := 0.0
+						c.Routes["route"] = RouteConfig{Kind: "smart_router", Candidates: []string{"answer", "answer2"}, Judge: JudgeConfig{Enabled: true, Target: "aux", MarginThreshold: judgeAlwaysFire(), ComplexityThreshold: &zero}}
+						c.Targets["answer2"] = TargetSpec{Model: "answer2", Account: "p-main", UpstreamModel: "answer2", Protocol: "chat"}
+						c.Models["answer2"] = ModelSpec{Quality: 0.4, Capabilities: ModelCapabilitySpec{Chat: true, Responses: true, Tools: true, Vision: true, JSON: true}}
 					case "mov-judge":
 						c.Routes["route"] = RouteConfig{Kind: "mov", Flow: "parallel_judge_select_v1", References: []string{"answer"}, Judge: JudgeConfig{Target: "aux"}}
 					case "listener":
@@ -382,4 +385,16 @@ func TestRequestBoundaryRefusalPreservesOtherOutput(t *testing.T) {
 	if call := output[1].(map[string]any); call["type"] != "function_call" || call["call_id"] != "call_test" {
 		t.Fatalf("tool call changed: %s", wrapped)
 	}
+}
+
+// judgeAlwaysFire 返回恒满足的 margin 阈值，供必须触发 Judge 的测试使用。
+func judgeAlwaysFire() *float64 {
+	v := 1.0
+	return &v
+}
+
+// judgeZeroThreshold 显式 0 复杂度阈值：任何请求都满足。
+func judgeZeroThreshold() *float64 {
+	v := 0.0
+	return &v
 }

@@ -28,3 +28,13 @@ go.work.sum
 .DS_Store
 .idea/
 .vscode/
+
+# Platform and frontend generated/private state
+/platform/ui/
+/platform/platform-data/
+/platform/xrouter-platform
+/web/node_modules/
+/web/console/dist/
+*.db
+*.db-wal
+*.db-shm

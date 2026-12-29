@@ -43,6 +43,11 @@ func (s *Server) launchShadowCalls(r *http.Request, body map[string]any, decisio
 		target := target
 		shadowBody := cloneTopLevelJSONMap(body)
 		shadowBody["stream"] = false
+		// Observer 是 posthoc 旁路：不执行工具（Actor 是唯一工具所有者），
+		// 工具定义对旁路评估没有意义还可能诱发伪造 tool_calls。
+		delete(shadowBody, "tools")
+		delete(shadowBody, "tool_choice")
+		delete(shadowBody, "parallel_tool_calls")
 		key := scheduleID(asyncReq.Context())
 		retained := s.scheduler.RetainRequest(key)
 		go func() {

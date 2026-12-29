@@ -1,6 +1,9 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -8,6 +11,15 @@ import (
 
 func (s *Server) controlsFromRequest(r *http.Request, body map[string]any) (XRouterControls, error) {
 	var c XRouterControls
+	if s.access != nil {
+		if sid := sessionIDFromRequest(r, body); sid != "" {
+			material, _ := json.Marshal([2]string{s.access.AppID, sid})
+			sum := sha256.Sum256(material)
+			c.SessionID = "app_session_v1:" + hex.EncodeToString(sum[:])
+		}
+		c.Namespace = s.access.AppID
+		return c, nil
+	}
 	if !s.cfg.RequestOverrides.Enabled {
 		return c, nil
 	}

@@ -11,6 +11,12 @@ import (
 )
 
 type Config struct {
+	Console          ConsoleConfig                  `json:"console"`
+	Journal          JournalConfig                  `json:"journal"`
+	SchemaVersion    string                         `json:"schema_version"`
+	Mode             string                         `json:"mode"`
+	Managed          ManagedConfig                  `json:"managed"`
+	Services         map[string]ServiceSpec         `json:"services"`
 	Server           ServerConfig                   `json:"server"`
 	Admin            AdminConfig                    `json:"admin"`
 	Auth             AuthConfig                     `json:"auth"`
@@ -23,11 +29,14 @@ type Config struct {
 	Targets          map[string]TargetSpec          `json:"targets"`
 	Pools            map[string]PoolSpec            `json:"pools"`
 	Routes           map[string]RouteConfig         `json:"routes"`
+	RoutingProfiles  map[string]RoutingProfile      `json:"routing_profiles,omitempty"`
 	Runtime          RuntimeCatalog                 `json:"-"`
+	secretValues     map[string]string
 }
 
 // AdminConfig controls the Admin API listener and credentials.
 type AdminConfig struct {
+	PlatformKeysEnv     string `json:"platform_keys_env"`
 	Enabled             bool   `json:"enabled"`
 	Listen              string `json:"listen"`
 	APIKeysEnv          string `json:"api_keys_env"`
@@ -35,6 +44,7 @@ type AdminConfig struct {
 }
 
 type ServerConfig struct {
+	SecretKeyEnv         string `json:"secret_key_env"`
 	Listen               string `json:"listen"`
 	RequestTimeoutMS     int    `json:"request_timeout_ms"`
 	ReadHeaderTimeoutMS  int    `json:"read_header_timeout_ms"`
@@ -67,9 +77,10 @@ type ProviderSpec struct {
 
 // CredentialRef 定义凭据引用（三选一）
 type CredentialRef struct {
-	Env   string `json:"env"`   // 环境变量名
-	Value string `json:"value"` // 内联值（敏感，生产禁用）
-	File  string `json:"file"`  // 文件路径
+	Secret string `json:"secret,omitempty"`
+	Env    string `json:"env"`   // 环境变量名
+	Value  string `json:"value"` // 内联值（敏感，生产禁用）
+	File   string `json:"file"`  // 文件路径
 }
 
 // UpstreamAccountSpec 定义具体账号、Endpoint、凭据、容量
@@ -89,16 +100,19 @@ type UpstreamAccountSpec struct {
 
 // ModelCapabilitySpec 定义模型能力（保留 CapabilityConfig 字段名兼容）
 type ModelCapabilitySpec struct {
-	Chat      bool `json:"chat"`
-	Responses bool `json:"responses"`
-	Tools     bool `json:"tools"`
-	Vision    bool `json:"vision"`
-	JSON      bool `json:"json"`
-	Reasoning bool `json:"reasoning"`
+	JSONSchema *bool `json:"json_schema,omitempty"`
+	Chat       bool  `json:"chat"`
+	Responses  bool  `json:"responses"`
+	Tools      bool  `json:"tools"`
+	Vision     bool  `json:"vision"`
+	JSON       bool  `json:"json"`
+	Reasoning  bool  `json:"reasoning"`
 }
 
 // ModelSpec 定义逻辑模型能力和质量画像（与账号无关）
 type ModelSpec struct {
+	DeploymentPool    string              `json:"deployment_pool,omitempty"`
+	QualitySamples    int64               `json:"quality_samples,omitempty"`
 	Family            string              `json:"family"`
 	ContextWindow     int                 `json:"context_window"`
 	MaxOutputTokens   int                 `json:"max_output_tokens"`
@@ -113,20 +127,23 @@ type ModelSpec struct {
 
 // PricingSpec 定义定价
 type PricingSpec struct {
-	CostIn   float64 `json:"cost_in"`  // 每 1K input tokens
-	CostOut  float64 `json:"cost_out"` // 每 1K output tokens
-	Currency string  `json:"currency"` // USD
+	Known      *bool   `json:"known,omitempty"`
+	UnitTokens int     `json:"unit_tokens,omitempty"`
+	CostIn     float64 `json:"cost_in"`  // 每 1K input tokens
+	CostOut    float64 `json:"cost_out"` // 每 1K output tokens
+	Currency   string  `json:"currency"` // USD
 }
 
 // CapabilityOverrides provides field-level capability overlay.
 // nil = inherit from Model; explicit true/false = override.
 type CapabilityOverrides struct {
-	Chat      *bool `json:"chat,omitempty"`
-	Responses *bool `json:"responses,omitempty"`
-	Tools     *bool `json:"tools,omitempty"`
-	Vision    *bool `json:"vision,omitempty"`
-	JSON      *bool `json:"json,omitempty"`
-	Reasoning *bool `json:"reasoning,omitempty"`
+	JSONSchema *bool `json:"json_schema,omitempty"`
+	Chat       *bool `json:"chat,omitempty"`
+	Responses  *bool `json:"responses,omitempty"`
+	Tools      *bool `json:"tools,omitempty"`
+	Vision     *bool `json:"vision,omitempty"`
+	JSON       *bool `json:"json,omitempty"`
+	Reasoning  *bool `json:"reasoning,omitempty"`
 }
 
 // TargetSpec 定义 Model 在 Account 上的可执行绑定
@@ -174,6 +191,9 @@ type ResolvedEndpoint struct {
 // - Capabilities: from ModelSpec.Capabilities ⊕ TargetSpec.CapabilityOverrides
 // - Tags, ExtraBody: from TargetSpec
 type ResolvedTarget struct {
+	JSONSchema        bool             `json:"json_schema"`
+	FailureDomain     string           `json:"failure_domain"`
+	Pricing           PricingSpec      `json:"pricing"`
 	Name              string           `json:"name"`
 	Provider          string           `json:"provider"` // provider ID（不是 account ID）
 	Model             string           `json:"model"`    // upstream_model（为空则回落 model_id）
@@ -195,6 +215,7 @@ type ResolvedTarget struct {
 
 // RuntimeCatalog 是加载期预编译的不可变索引
 type RuntimeCatalog struct {
+	Routing    *CompiledRouting
 	Endpoints  map[string]ResolvedEndpoint // key = account ID
 	Targets    map[string]ResolvedTarget   // key = target ID（与旧 s.cfg.Targets 同键）
 	ByProvider map[string][]string         // provider ID → account IDs，按 priority 降序
@@ -211,6 +232,9 @@ type CapabilityConfig struct {
 }
 
 type RouteConfig struct {
+	Algorithm              string                    `json:"algorithm,omitempty"`
+	Profile                string                    `json:"profile,omitempty"`
+	ModelPool              string                    `json:"model_pool,omitempty"`
 	Type                   string                    `json:"type"`
 	Kind                   string                    `json:"kind"`
 	MatchPrefixes          []string                  `json:"match_prefixes"`
@@ -220,8 +244,14 @@ type RouteConfig struct {
 	Objective              string                    `json:"objective"`
 	StickyTTLSeconds       int                       `json:"sticky_ttl_seconds"`
 	MultiModel             string                    `json:"multi_model"`
+	Quorum                 int                       `json:"quorum,omitempty"`             // 并行合成/Best-of-N 的最少成功参考数；0=全部必需
+	MaxSubtasks            int                       `json:"max_subtasks,omitempty"`       // map-reduce 拆分上界；缺省 4
+	SampleMin              int                       `json:"sample_min,omitempty"`         // best_of_n_v2 首批样本；缺省 3
+	SampleMax              int                       `json:"sample_max,omitempty"`         // best_of_n_v2 总样本上界；缺省 5
+	HedgeThresholdMS       int                       `json:"hedge_threshold_ms,omitempty"` // hedged_race_v1 启动备用的时延阈值
 	MoARoute               string                    `json:"moa_route"`
 	MoAComplexityThreshold float64                   `json:"moa_complexity_threshold"`
+	MoAMarginThreshold     *float64                  `json:"moa_margin_threshold,omitempty"` // nil=不启用分差条件；显式 0 恒满足
 	References             []string                  `json:"references"`
 	Aggregator             string                    `json:"aggregator"`
 	Parallelism            int                       `json:"parallelism"`
@@ -299,6 +329,12 @@ type JudgeConfig struct {
 	TimeoutMS  int      `json:"timeout_ms"`
 	Weight     float64  `json:"weight"`
 	Prompt     string   `json:"prompt"`
+
+	// 条件化触发（two_stage_v1）：top1/top2 分差 ≤ margin_threshold 且
+	// complexity ≥ complexity_threshold 才发起探测；缺省阈值 0.02 / 0.62，
+	// 显式 0 表示该条件恒满足。
+	MarginThreshold     *float64 `json:"margin_threshold,omitempty"`
+	ComplexityThreshold *float64 `json:"complexity_threshold,omitempty"`
 }
 
 type MoVStage struct {
@@ -341,6 +377,7 @@ type RaceConfig struct {
 }
 
 type XRouterControls struct {
+	Namespace             string            `json:"-"`
 	Route                 string            `json:"route"`
 	Mode                  string            `json:"mode"`
 	Target                string            `json:"target"`
@@ -352,6 +389,7 @@ type XRouterControls struct {
 	MultiModel            string            `json:"multi_model"`
 	SessionID             string            `json:"session_id"`
 	DryRun                bool              `json:"dry_run"`
+	Preview               bool              `json:"-"` // 仅 Admin preview 入口在服务端设置；不从客户端输入解析
 	Explain               bool              `json:"explain"`
 	CachePrefixHint       string            `json:"cache_prefix_hint"`
 	DisablePrefixCache    bool              `json:"disable_prefix_cache"`
@@ -375,15 +413,19 @@ type UpstreamResult struct {
 	TargetName        string
 	Target            ResolvedTarget
 	Status            int
+	ResponseStatus    string // 已观测的原生 Responses 终态；空值不代表成功
 	Headers           map[string]string
 	Body              []byte
 	Duration          time.Duration
+	TTFT              time.Duration // 流式首条协议内容事件的耗时；非流式为 0 表示无样本
 	Wrote             bool
 	Err               error
 	UpstreamAttempted bool // 本地校验/准入/容量拒绝为 false
+	ResponsesShim     bool // 实际以受限 Chat shim 完成；仅 Responses 请求且成功后由外层包装一次
 }
 
 type RouteDecision struct {
+	Smart       *TwoStageResult
 	PublicModel string
 	RouteName   string
 	Route       RouteConfig
@@ -405,6 +447,15 @@ type ErrorBody struct {
 }
 
 func (c *Config) applyDefaults() {
+	if c.SchemaVersion == "" {
+		c.SchemaVersion = "xrouter/v1"
+	}
+	if c.Mode == "" {
+		c.Mode = "standalone"
+	}
+	if c.Server.SecretKeyEnv == "" {
+		c.Server.SecretKeyEnv = "XROUTER_SECRET_MASTER_KEY"
+	}
 	if c.Server.Listen == "" {
 		c.Server.Listen = ":8080"
 	}
@@ -472,6 +523,9 @@ func (c *Config) applyDefaults() {
 	for k, r := range c.Routes {
 		r.Type = normalizeRouteKind(firstNonEmpty(r.Kind, r.Type))
 		r.Kind = r.Type
+		if r.Type == "auto" && r.Algorithm == "" {
+			r.Algorithm = twoStageVersion
+		}
 		if r.Flow == "" && r.Type == "moa" {
 			r.Flow = "parallel_synthesize_v1"
 		}
@@ -502,7 +556,15 @@ func (c *Config) applyDefaults() {
 			r.SynthesisPrompt = "Synthesize the reference outputs into one final answer."
 		}
 		configuredJudgeWeight := r.Judge.Weight
-		r.Weights = defaultSmartWeights(r.Objective, r.Weights)
+		if r.Type == "auto" && r.Profile != "" {
+			// 命名 Profile 提供完整权重；不物化预设权重，避免和 Profile 语义冲突。
+			// 显式 weights 与 profile 并存在校验中拒绝。
+			if configuredJudgeWeight <= 0 {
+				r.Judge.Weight = 0.02
+			}
+		} else {
+			r.Weights = defaultSmartWeights(r.Objective, r.Weights)
+		}
 		if r.ScoreNormalization != nil && r.ScoreNormalization.Version == "" {
 			r.ScoreNormalization.Version = "candidate_max_v3"
 		}
@@ -512,10 +574,12 @@ func (c *Config) applyDefaults() {
 		if r.Judge.TimeoutMS <= 0 {
 			r.Judge.TimeoutMS = 1200
 		}
-		if configuredJudgeWeight > 0 {
-			r.Weights.Judge = configuredJudgeWeight
-		} else {
-			r.Judge.Weight = r.Weights.Judge
+		if r.Profile == "" || r.Type != "auto" {
+			if configuredJudgeWeight > 0 {
+				r.Weights.Judge = configuredJudgeWeight
+			} else {
+				r.Judge.Weight = r.Weights.Judge
+			}
 		}
 		r.Race = defaultRaceConfig(r.Race)
 		for i := range r.SerialListeners {
@@ -696,6 +760,8 @@ func (c Config) Resolve() RuntimeCatalog {
 			endpoint.APIKey = os.Getenv(account.Credential.Env)
 		} else if account.Credential.Value != "" {
 			endpoint.APIKey = account.Credential.Value
+		} else if account.Credential.Secret != "" {
+			endpoint.APIKey = c.secretValues[account.Credential.Secret]
 		}
 
 		catalog.Endpoints[accountID] = endpoint
@@ -783,6 +849,9 @@ func (c Config) Resolve() RuntimeCatalog {
 		}
 
 		resolved := ResolvedTarget{
+			JSONSchema:        boolPtrValue(model.Capabilities.JSONSchema, false),
+			FailureDomain:     firstNonEmpty(target.FailureDomain, account.FailureDomain, "account:"+target.Account),
+			Pricing:           target.Pricing,
 			Name:              targetID,
 			Provider:          account.Provider,
 			Model:             upstreamModel,
@@ -801,9 +870,13 @@ func (c Config) Resolve() RuntimeCatalog {
 			Tags:              target.Tags,
 			ExtraBody:         target.ExtraBody,
 		}
+		if target.CapabilityOverrides != nil && target.CapabilityOverrides.JSONSchema != nil {
+			resolved.JSONSchema = *target.CapabilityOverrides.JSONSchema
+		}
 
 		catalog.Targets[targetID] = resolved
 	}
 
+	catalog.Routing = compileRouting(c, catalog)
 	return catalog
 }

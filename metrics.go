@@ -25,6 +25,19 @@ type TargetRuntimeStats struct {
 	LatencyEWMA         time.Duration
 	ConsecutiveFailures int
 	CircuitOpenUntil    time.Time
+	window              [128]targetObservation
+	windowNext          int
+	windowSize          int
+	windowSuccesses     int
+	totalP95MS          float64
+	ttftP95MS           float64
+	ttftSamples         int
+}
+
+type targetObservation struct {
+	Success bool
+	Latency time.Duration
+	TTFT    time.Duration // 0 表示该样本没有流式首事件
 }
 
 const (
@@ -111,7 +124,7 @@ func (m *Metrics) prepareTargetStats(target string) {
 }
 
 func (m *Metrics) Record(route, target string, status int, d time.Duration) {
-	m.record(route, target, status, d, status, true)
+	m.record(route, target, status, d, 0, status, true)
 }
 
 // 执行计数与上游健康归因分开：取消或尚未发送的尝试不得使健康目标降权。
@@ -120,10 +133,10 @@ func (m *Metrics) RecordResult(ctx context.Context, route, target string, res Up
 	if res.Err != nil {
 		healthStatus = 0
 	}
-	m.record(route, target, res.Status, res.Duration, healthStatus, shouldRecordUpstreamHealth(ctx, res))
+	m.record(route, target, res.Status, res.Duration, res.TTFT, healthStatus, shouldRecordUpstreamHealth(ctx, res))
 }
 
-func (m *Metrics) record(route, target string, status int, d time.Duration, healthStatus int, observeHealth bool) {
+func (m *Metrics) record(route, target string, status int, d time.Duration, ttft time.Duration, healthStatus int, observeHealth bool) {
 	if route == "" {
 		route = "unknown"
 	}
@@ -139,11 +152,11 @@ func (m *Metrics) record(route, target string, status int, d time.Duration, heal
 	m.counts[key]++
 	m.latency[key] += d
 	if observeHealth {
-		m.recordTargetStatsLocked(target, healthStatus, d)
+		m.recordTargetStatsLocked(target, healthStatus, d, ttft)
 	}
 }
 
-func (m *Metrics) recordTargetStatsLocked(target string, status int, d time.Duration) {
+func (m *Metrics) recordTargetStatsLocked(target string, status int, d time.Duration, ttft time.Duration) {
 	if target == "" {
 		target = "unknown"
 	}
@@ -156,6 +169,38 @@ func (m *Metrics) recordTargetStatsLocked(target string, status int, d time.Dura
 		m.targetStats[target] = st
 	}
 	success := status >= 200 && status < 300
+	if st.windowSize == len(st.window) {
+		if st.window[st.windowNext].Success {
+			st.windowSuccesses--
+		}
+	} else {
+		st.windowSize++
+	}
+	st.window[st.windowNext] = targetObservation{Success: success, Latency: d, TTFT: ttft}
+	st.windowNext = (st.windowNext + 1) % len(st.window)
+	if success {
+		st.windowSuccesses++
+	}
+	// 更新时缓存 nearest-rank p95；规划快照不逐目标复制/排序采样窗口。
+	var durations [128]time.Duration
+	var ttfts [128]time.Duration
+	ttftCount := 0
+	for i := 0; i < st.windowSize; i++ {
+		durations[i] = st.window[i].Latency
+		if st.window[i].TTFT > 0 {
+			ttfts[ttftCount] = st.window[i].TTFT
+			ttftCount++
+		}
+	}
+	sort.Slice(durations[:st.windowSize], func(i, j int) bool { return durations[i] < durations[j] })
+	st.totalP95MS = float64(durations[(95*st.windowSize+99)/100-1]) / float64(time.Millisecond)
+	st.ttftSamples = ttftCount
+	if ttftCount > 0 {
+		sort.Slice(ttfts[:ttftCount], func(i, j int) bool { return ttfts[i] < ttfts[j] })
+		st.ttftP95MS = float64(ttfts[(95*ttftCount+99)/100-1]) / float64(time.Millisecond)
+	} else {
+		st.ttftP95MS = 0
+	}
 	retryableFailure := status <= 0 || retryableStatus(status)
 	alpha := 0.25
 	if st.Samples == 0 {
@@ -187,6 +232,21 @@ func (m *Metrics) recordTargetStatsLocked(target string, status int, d time.Dura
 			st.CircuitOpenUntil = time.Now().Add(circuitCooldown)
 		}
 	}
+}
+
+// RoutingSnapshot 返回真实窗口摘要；TTFT 没有观测时保持无样本，不用 EWMA 冒充。
+func (m *Metrics) RoutingSnapshot() map[string]DeploymentEvidence {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]DeploymentEvidence, len(m.targetStats))
+	for id, st := range m.targetStats {
+		e := DeploymentEvidence{Samples: st.windowSize, Successes: st.windowSuccesses, Failures: st.windowSize - st.windowSuccesses, TotalP95MS: st.totalP95MS, TTFTP95MS: st.ttftP95MS, TTFTSamples: st.ttftSamples}
+		if time.Now().Before(st.CircuitOpenUntil) {
+			e.Unavailable = "target.circuit_open"
+		}
+		out[id] = e
+	}
+	return out
 }
 
 func (m *Metrics) TargetStats(target string) TargetRuntimeStats {

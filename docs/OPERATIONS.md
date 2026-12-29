@@ -1,5 +1,24 @@
 # Operating XRouter
 
+Platform/Console、SecretStore、持久调用日志与环境变量见 [Platform operations](PLATFORM.md)。
+
+用量页面区分统计读取时间、补拉确认时间和源事件时间；已知 Token 不含估算/未知部分。
+归集遇到 producer 变化、游标越出保留范围或重复内容冲突时，先核对成套备份，不能手改游标跳过。
+Core 日志只回收不再参与恢复的连续段前缀；长请求或删除失败可使已确认日志仍占空间。
+日志达到上限将拒绝新派发，不覆盖未确认记录。完整备份回迁和保留期工具仍待 TASK-23 验收。
+Console 的 `/console/api/calls` 只读查询实际保留尝试；已回收历史不补猜，游标失效后刷新。
+独立模式可用 `make smoke-console` 验证无 Platform 的管理/推理/恢复链路。
+Console 持久发布的待定操作指针保存在当前标签页会话，只查询回执或显式结束，不自动重发。
+完整产品的当前交付边界见 [implementation status](IMPLEMENTATION_STATUS.md)。
+
+托管发布现已要求 `operation_id`，不能使用旧无操作 ID 的管理请求写入。遇到待核实发布，
+先查持久操作回执，再由管理员在 Platform 显式“核实并结束”；不要重复 apply 或直接修改 SQLite。
+Core `operations/` 回执/取消墓碑须与 `state.json`、`revisions/` 一起备份，缺少它们不能保证旧操作不被重放。
+SQLite v3 增加发布回执字段，保留旧记录；旧无回执记录的受控核对仍明确保留历史结果未知。
+SQLite v4 增加可靠管理审计：本地业务写入与审计同一事务；Core 凭据/探测动作先记录意图，
+不确定结果不自动重放。管理员可在 Platform 审计页按操作 ID 查询；备份须包含完整 SQLite，
+不要丢弃 admin_operations 的未知状态或把旧 legacy 审计批量改成成功。
+
 This runbook covers the local and production operating path for the checked-in Go gateway.
 
 ## Runtime Shape
@@ -106,6 +125,28 @@ docker run --rm -p 8080:8080 \
 ```
 
 The release workflow publishes `ghcr.io/blueskyxn/xrouter:<tag>` only for tag-driven releases. PR and branch CI build Docker images for validation but do not publish them.
+
+### Platform image
+
+Build the Platform image (separate artifact; SQLite data directory must be a mounted volume):
+
+```bash
+docker build -f platform/Dockerfile -t xrouter-platform:go platform/
+# or: make docker-platform
+```
+
+Run with the SQLite volume and required secrets (single instance only — the Platform is not horizontally scalable and its restart briefly affects proxied calls through the thin inference entry):
+
+```bash
+docker volume create platform-data
+docker run --rm -p 8090:8090 -v platform-data:/app/platform-data   -e PLATFORM_ADMIN_PASSWORD=$PLATFORM_ADMIN_PASSWORD \
+  -e XROUTER_PLATFORM_ADMIN_KEY=$XROUTER_PLATFORM_ADMIN_KEY \
+  -e XROUTER_PLATFORM_API_KEY=$XROUTER_PLATFORM_API_KEY \
+  -e XROUTER_PLATFORM_SIGNING_KEY=$XROUTER_PLATFORM_SIGNING_KEY \
+  xrouter-platform:go
+```
+
+Both binaries print their injected build identity with `-version`; release archives contain `xrouter` and `xrouter-platform` together with one shared `SHA256SUMS`. Docker images are built but **not executed** in this environment (no Docker daemon available locally at development time); run the mock smoke against images before relying on them.
 
 ## Smoke Checks
 
@@ -224,7 +265,7 @@ Revision files and the current/previous pointer are private files created with t
 
 The event recorder is an in-memory bounded ring (4096 records by default); it is not a durable event database. Metrics expose admission, scheduler and dropped-event counters. Attempt events include request/revision/account/work-class information but do not implement a complete persistent per-plan-node trace. The counters and account limits are local to one process.
 
-After the 2026-09-08 correctness patch, execution counters and health samples are distinct: local capacity/budget rejection, canceled work and non-retryable client 4xx do not demote upstream health. An error counter alone is therefore not proof that a target is unhealthy. Existing normalization stays `candidate_max_v3`; opt-in `fixed_scale_v1` and its rollback procedure are documented in [Configuration](CONFIGURATION.md#score-normalization-and-compatibility). No existing runtime configuration is migrated automatically. Context screening uses a conservative payload-byte estimate rather than exact provider tokenization; investigate its static exclusion reason before treating an upstream as unavailable.
+After the 2026-09-08 correctness patch, execution counters and health samples are distinct: local capacity/budget rejection, canceled work and non-retryable client 4xx do not demote upstream health. An error counter alone is therefore not proof that a target is unhealthy. Scoring scales now come from `two_stage_v1` routing profiles; the retired route-level `score_normalization` (legacy `candidate_max_v3`/opt-in `fixed_scale_v1`) is rejected at load time and documented in [Configuration](CONFIGURATION.md#auto-algorithm-routing-profiles-and-legacy-scoring-removal). No existing runtime configuration is migrated automatically. Context screening uses a conservative payload-byte estimate rather than exact provider tokenization; investigate its static exclusion reason before treating an upstream as unavailable.
 
 The 2026-09-11 boundary fixes also record MoV draft, critic, verification-primary, verifier and selection-Judge calls in request/latency counters and Target health observations. Scheduler call budgets and account health accounting are unchanged; these calls must not be charged twice. Disabling an optional account no longer invalidates a Direct/Auto route with usable remaining choices. Incomplete public request-body uploads now terminate at the request deadline with HTTP 408 before admission. No configuration/schema migration or scoring-formula change is required.
 

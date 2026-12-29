@@ -1,4 +1,10 @@
 {
+  "schema_version": "xrouter/v1",
+  "mode": "standalone",
+  "managed": {"signing_key_env": ""},
+  "services": {},
+  "console": {"enabled": false, "password_env": "XROUTER_CONSOLE_PASSWORD"},
+  "journal": {"enabled": false, "max_bytes": 67108864},
   "server": {
     "listen": ":8080",
     "request_timeout_ms": 120000,
@@ -186,8 +192,8 @@
     },
     "xrouter/auto": {
       "kind": "smart_router",
+      "algorithm": "two_stage_v1",
       "objective": "balanced",
-      "score_normalization": { "version": "candidate_max_v3" },
       "multi_model": "auto",
       "moa_route": "xrouter/mov/parallel-synth",
       "moa_complexity_threshold": 0.72,
@@ -253,6 +259,7 @@
     },
     "xrouter/code/*": {
       "kind": "smart_router",
+      "algorithm": "two_stage_v1",
       "match_prefixes": [
         "xrouter/code/"
       ],

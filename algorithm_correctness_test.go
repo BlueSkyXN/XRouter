@@ -21,7 +21,9 @@ func correctnessConfig(upstream string) Config {
 		m.Quality = quality
 		c.Models[id] = m
 	}
-	for id, price := range map[string]float64{"cheap": 1, "strong": 3} {
+	// two_stage_v1 的 cost_fit=exp(-expected_cost/cost_scale) 以设计手册 §5.2 的
+	// 每 1K token 价率量级标定（默认 cost_scale=0.02）；测试价率保持同一量级。
+	for id, price := range map[string]float64{"cheap": 0.1, "strong": 0.3} {
 		target := c.Targets[id]
 		target.Pricing = PricingSpec{CostIn: price, Currency: "USD"}
 		c.Targets[id] = target
@@ -268,20 +270,8 @@ func TestCorrectnessStableScoreIgnoresDominatedCandidate(t *testing.T) {
 	m = c.Models["strong"]
 	m.Quality, m.LatencyMS = 0.1, 100000
 	c.Models["dominated"] = m
-	c.Routes["ab"] = RouteConfig{Kind: "smart_router", Candidates: []string{"cheap", "strong"}}
-	c.Routes["abz"] = RouteConfig{Kind: "smart_router", Candidates: []string{"cheap", "strong", "dominated"}}
-	raw, _ := json.Marshal(c)
-	var document map[string]any
-	_ = json.Unmarshal(raw, &document)
-	routes := document["routes"].(map[string]any)
-	for _, id := range []string{"ab", "abz"} {
-		routes[id].(map[string]any)["score_normalization"] = map[string]any{"version": "fixed_scale_v1", "cost_scale": 3, "latency_scale_ms": 2000}
-	}
-	raw, _ = json.Marshal(document)
-	c, err := StrictDecodeConfig(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
+	c.Routes["ab"] = RouteConfig{Kind: "smart_router", Algorithm: twoStageVersion, Candidates: []string{"cheap", "strong"}}
+	c.Routes["abz"] = RouteConfig{Kind: "smart_router", Algorithm: twoStageVersion, Candidates: []string{"cheap", "strong", "dominated"}}
 	s := NewServer(c)
 	body := map[string]any{"messages": []any{map[string]any{"role": "user", "content": "hello"}}}
 	for _, observed := range []bool{false, true} {
@@ -335,6 +325,7 @@ func TestCorrectnessHealthAttribution(t *testing.T) {
 	}
 }
 
+// 旧评分归一化输入必须被拒绝；新版固定尺度来自 routing_profiles，而不是 route 级 score_normalization。
 func TestCorrectnessScoreNormalizationValidation(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -342,12 +333,11 @@ func TestCorrectnessScoreNormalizationValidation(t *testing.T) {
 		wantError bool
 	}{
 		{"legacy-default", nil, false},
-		{"legacy-explicit", &ScoreNormalizationConfig{Version: "candidate_max_v3"}, false},
-		{"fixed-valid", &ScoreNormalizationConfig{Version: "fixed_scale_v1", CostScale: 3, LatencyScaleMS: 2000}, false},
+		{"legacy-explicit", &ScoreNormalizationConfig{Version: "candidate_max_v3"}, true},
+		{"fixed-valid", &ScoreNormalizationConfig{Version: "fixed_scale_v1", CostScale: 3, LatencyScaleMS: 2000}, true},
 		{"unknown", &ScoreNormalizationConfig{Version: "unknown"}, true},
 		{"fixed-missing-scales", &ScoreNormalizationConfig{Version: "fixed_scale_v1"}, true},
 		{"fixed-negative", &ScoreNormalizationConfig{Version: "fixed_scale_v1", CostScale: -1, LatencyScaleMS: 2000}, true},
-		{"legacy-ignored-scales", &ScoreNormalizationConfig{Version: "candidate_max_v3", CostScale: 3}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := correctnessConfig("http://127.0.0.1:1")
@@ -360,6 +350,25 @@ func TestCorrectnessScoreNormalizationValidation(t *testing.T) {
 				t.Fatalf("error=%v wantError=%v", result.Err, tc.wantError)
 			}
 		})
+	}
+}
+
+func TestCorrectnessRoutingProfileAccepted(t *testing.T) {
+	c := correctnessConfig("http://127.0.0.1:1")
+	c.RoutingProfiles = map[string]RoutingProfile{"balanced-v1": {Version: twoStageVersion, CostScale: 0.02, LatencyScaleMS: 2000}}
+	route := c.Routes["auto"]
+	route.Profile = "balanced-v1"
+	c.Routes["auto"] = route
+	raw, _ := json.Marshal(c)
+	result := NewManifestCompiler().Compile(raw, "test")
+	if result.Err != nil {
+		t.Fatalf("named routing profile rejected: %v", result.Err)
+	}
+	// 无效命名 Profile 仍必须拒绝。
+	c.RoutingProfiles["bad-v1"] = RoutingProfile{Version: "wrong"}
+	raw, _ = json.Marshal(c)
+	if result := NewManifestCompiler().Compile(raw, "test"); result.Err == nil {
+		t.Fatal("invalid routing profile version accepted")
 	}
 }
 

@@ -41,7 +41,18 @@ v5 不具备后来的 required keyword 硬过滤，所以对 v5 比较只对照�
 |---|---|
 | `TestAlgorithmRequestFeatureParity` | Chat/Responses 图像、JSON、工具、中文复杂度在静态/在线路径一致。 |
 | `TestAlgorithmCanonicalGenerationCaps` | 协议 cap 和 json.Number 不丢失；不把解析等同费用计算。 |
-| `TestAlgorithmStaticScoreMatchesLiveFormula` | 4 个 objective，静态分数等于共享在线公式，Components 可加总。 |
+| `TestLegacyStaticScoreFormulaParity` | 旧公式保真基线：4 个 objective，legacy 静态分数等于共享 legacy 公式，Components 可加总；不再描述生产评分。 |
+| `TestTwoStageModelVotesCollapseAccountReplicas` | 账号副本折叠为一次 Model 投票；计划上界覆盖全部物理部署。 |
+| `TestTwoStageHardFiltersExcludeInfeasibleModels` | 工具/context/output 硬筛选排除不可行 Model 并给出原因。 |
+| `TestTwoStagePoolScopeNotEscaped` | model_pool 候选越界被编译拒绝；合法 Pool 只包含成员部署。 |
+| `TestTwoStageHighestPriorityTierHitsHTTP` | 最高可用 priority 层获得实际 HTTP 命中。 |
+| `TestTwoStageFullCapacityReselectsSameTier` / `TestTwoStageLocalLeaseRejectionReselects` | 满载与本地租约拒绝都在获准范围内重选，不死等、不假失败。 |
+| `TestTwoStageRetryableFailureFallsToNextModel` / `TestTwoStageNonRetryableFailureStops` | retryable 进入下一 Model；非 retryable 停止且租约账目吻合。 |
+| `TestTwoStageAllDeploymentsExhaustedSendsZeroHTTP` | 全部部署不可用时零上游派发。 |
+| `TestTwoStageReplayableOrdering` | 同输入/观测/seed 排序可重放；容量变化只改实际派发。 |
+| `TestTwoStageStreamFailoverBeforeCommit` / `TestTwoStageStreamWriterCommitted` | 提交前可换部署；提交后 writer 固定。 |
+| `TestTwoStageResponsesSinglePlanExecution` | Responses 只执行一份 Smart 计划；原生/shim 由实际部署决定。 |
+| `TestTwoStageCanceledContextSendsZeroHTTP` | 取消后零 HTTP、零租约泄漏。 |
 | `TestAlgorithmRequiredRuleAndFallbackExplanation` | 必选关键词与 fallback 不参与主评分的说明正确。 |
 | `TestAlgorithmStaticOrderMatchesColdExecution` | 相同输入/空观测下顺序一致，不改原请求。 |
 | `TestAlgorithmResponsesJudgeSeesInput` | 路由 Judge 能读取 Responses instructions/input。 |

@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
+	"sync"
+	"time"
 )
 
 func movPrimaryTargets(route RouteConfig) []string {
@@ -87,6 +90,8 @@ func (s *Server) executeMoVChat(ctx context.Context, r *http.Request, body map[s
 	switch flow {
 	case "parallel_synthesize_v1", "moa_parallel_synthesize_v1":
 		return s.movParallelSynthesize(ctx, r, body, decision)
+	case "parallel_synthesize_v2":
+		return s.movParallelSynthesizeV2(ctx, r, body, decision)
 	case "parallel_race_max_output_v1", "race_max_output_v1", "max_output_race_v1":
 		return s.movParallelRaceMaxOutput(ctx, r, body, decision)
 	case "boundary_guard_race_v1", "parallel_boundary_guard_race_v1", "degradation_guard_race_v1":
@@ -97,22 +102,42 @@ func (s *Server) executeMoVChat(ctx context.Context, r *http.Request, body map[s
 		return s.movSerialBoundaryEscalate(ctx, r, body, decision)
 	case "parallel_judge_select_v1":
 		return s.movParallelJudgeSelect(ctx, r, body, decision)
+	case "parallel_judge_select_v2":
+		return s.movParallelJudgeSelectV2(ctx, r, body, decision)
 	case "best_of_n_self_consistency_v1":
 		return s.movBestOfN(ctx, r, body, decision)
+	case "best_of_n_v2":
+		return s.movBestOfNV2(ctx, r, body, decision)
 	case "propose_critique_revise_v1":
 		return s.movProposeCritiqueRevise(ctx, r, body, decision)
+	case "propose_critique_revise_v2":
+		return s.movProposeCritiqueReviseV2(ctx, r, body, decision)
 	case "serial_chain_relay_v1":
 		return s.movSerialChainRelay(ctx, r, body, decision)
+	case "serial_chain_relay_v2":
+		return s.movSerialChainRelayV2(ctx, r, body, decision)
 	case "map_reduce_specialists_v1":
 		return s.movParallelSynthesize(ctx, r, body, decision)
+	case "map_reduce_specialists_v2":
+		return s.movMapReduceSpecialists(ctx, r, body, decision)
 	case "verify_then_escalate_v1":
 		return s.movVerifyThenEscalate(ctx, r, body, decision)
+	case "verify_then_escalate_v2":
+		return s.movVerifyThenEscalateV2(ctx, r, body, decision)
 	case "cascade_budget_v1":
 		return s.movCascadeBudget(ctx, r, body, decision)
+	case "cascade_budget_v2":
+		return s.movCascadeBudgetV2(ctx, r, body, decision)
 	case "dual_path_tool_acting_v1":
 		return s.movDualPathToolActing(ctx, r, body, decision)
+	case "dual_path_tool_acting_v2":
+		return s.movDualPathToolActingV2(ctx, r, body, decision)
 	case "shadow_evaluation_v1":
 		return s.movShadowEvaluation(ctx, r, body, decision)
+	case "hedged_race_v1":
+		return s.movHedgedRace(ctx, r, body, decision)
+	case "judge_after_race_v1":
+		return s.movJudgeAfterRace(ctx, r, body, decision)
 	default:
 		return UpstreamResult{}, fmt.Errorf("unsupported mov flow %q", flow)
 	}
@@ -121,19 +146,30 @@ func (s *Server) executeMoVChat(ctx context.Context, r *http.Request, body map[s
 func isSupportedMoVFlow(flow string) bool {
 	switch strings.ToLower(strings.TrimSpace(flow)) {
 	case "",
+		"parallel_synthesize_v2",
 		"parallel_synthesize_v1", "moa_parallel_synthesize_v1",
 		"parallel_race_max_output_v1", "race_max_output_v1", "max_output_race_v1",
 		"boundary_guard_race_v1", "parallel_boundary_guard_race_v1", "degradation_guard_race_v1",
 		"effort_ladder_race_v1", "reasoning_effort_ladder_race_v1",
 		"serial_boundary_escalate_v1", "boundary_guard_escalate_v1",
 		"parallel_judge_select_v1",
+		"parallel_judge_select_v2",
 		"best_of_n_self_consistency_v1",
+		"best_of_n_v2",
 		"propose_critique_revise_v1",
+		"propose_critique_revise_v2",
 		"serial_chain_relay_v1",
+		"serial_chain_relay_v2",
 		"map_reduce_specialists_v1",
+		"map_reduce_specialists_v2",
 		"verify_then_escalate_v1",
+		"verify_then_escalate_v2",
 		"cascade_budget_v1",
+		"cascade_budget_v2",
 		"dual_path_tool_acting_v1",
+		"dual_path_tool_acting_v2",
+		"hedged_race_v1",
+		"judge_after_race_v1",
 		"shadow_evaluation_v1":
 		return true
 	default:
@@ -161,6 +197,762 @@ func (s *Server) movParallelSynthesize(ctx context.Context, r *http.Request, bod
 	moaDecision.Route = route
 	moaDecision.Route.Type = "moa"
 	return s.executeMoAChat(ctx, r, body, moaDecision)
+}
+
+// movParallelSynthesizeV2 是 parallel_synthesize 的新版契约（F01）：
+// 默认要求全部必要 reference 成功；只有显式 quorum>0 才允许不足全员；
+// 失败/取消的 reference 不能当作空文本参考参与聚合；reducer 唯一。
+func (s *Server) movParallelSynthesizeV2(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
+	route := decision.Route
+	if len(route.References) == 0 {
+		route.References = route.Candidates
+	}
+	if route.Aggregator == "" {
+		if len(route.Fallbacks) > 0 {
+			route.Aggregator = route.Fallbacks[0]
+		}
+		if route.Aggregator == "" && len(route.Candidates) > 0 {
+			route.Aggregator = route.Candidates[0]
+		}
+	}
+	if route.Aggregator == "" || len(route.References) == 0 {
+		return UpstreamResult{}, fmt.Errorf("parallel_synthesize_v2 requires aggregator and references/candidates")
+	}
+	refs := s.collectReferences(ctx, r, body, route, decision.RouteName+"/synthesize-v2")
+	successes, failed := 0, 0
+	for _, ref := range refs {
+		if ref.Err == "" && strings.TrimSpace(ref.Text) != "" {
+			successes++
+		} else {
+			failed++
+		}
+	}
+	quorum := route.Quorum
+	if quorum <= 0 {
+		quorum = len(refs) // 默认全部必需
+	}
+	if quorum > len(refs) {
+		return UpstreamResult{}, fmt.Errorf("parallel_synthesize_v2 quorum %d exceeds %d references", quorum, len(refs))
+	}
+	if successes < quorum {
+		return UpstreamResult{}, fmt.Errorf("parallel_synthesize_v2 quorum unmet: %d of %d required references succeeded (%d failed)", successes, quorum, failed)
+	}
+	// 只把成功的参考交给 reducer；失败项以显式 ERROR 标注附加，不参与合成内容。
+	usable := make([]referenceOutput, 0, successes)
+	for _, ref := range refs {
+		if ref.Err == "" && strings.TrimSpace(ref.Text) != "" {
+			usable = append(usable, ref)
+		}
+	}
+	aggBody := buildAggregatorBody(body, route, usable)
+	d := decision
+	d.TargetNames = uniqueStrings(append([]string{route.Aggregator}, route.Fallbacks...))
+	return s.callWithFallback(ctx, aggBody, d, APIChat, r), nil
+}
+
+// movProposeCritiqueReviseV2 是 PCR 的新版契约（F05）：结构化多 critic 输出
+// issues，确定性合并；必要 critic 调用失败/非法结构视为失败（不当作"没有意见"）；
+// Revise 保持唯一最终 writer。
+func (s *Server) movProposeCritiqueReviseV2(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
+	route := decision.Route
+	draftTarget := firstAvailable(route.Target, route.Candidates, route.References, []string{route.Aggregator})
+	critics := uniqueStrings(append(append([]string{}, route.Candidates...), route.References...))
+	if draftTarget == "" || len(critics) == 0 {
+		return UpstreamResult{}, fmt.Errorf("propose_critique_revise_v2 requires a draft target and at least one critic")
+	}
+	draft := s.callTargetWithLease(ctx, draftTarget, APIChat, withSystem(body, "Produce a clear first draft."), r, WorkClassEssential)
+	s.metrics.RecordResult(ctx, decision.RouteName+"/draft", draftTarget, draft)
+	if draft.Err != nil || draft.Status < 200 || draft.Status >= 300 {
+		return draft, nil
+	}
+	draftText := textFromResult(draft)
+	// 结构化 critic：每个输出 {"issues":["..."]}；解析失败=该 critic 失败。
+	type critiqueOut struct {
+		Target string
+		Issues []string
+		Failed bool
+	}
+	results := make([]critiqueOut, len(critics))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, effectiveParallelism(route.Parallelism, len(critics)))
+	for i, critic := range critics {
+		i, critic := i, critic
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				results[i] = critiqueOut{Target: critic, Failed: true}
+				return
+			}
+			defer func() { <-sem }()
+			cb := withSystem(body, "Critique this draft. Return JSON only: {\"issues\":[\"...\"]}.\n\nDRAFT:\n"+draftText)
+			cb["response_format"] = map[string]any{"type": "json_object"}
+			res := s.callTargetWithLease(ctx, critic, APIChat, cb, r, WorkClassEnhancement)
+			s.metrics.RecordResult(ctx, decision.RouteName+"/critic", critic, res)
+			out := critiqueOut{Target: critic}
+			if res.Err != nil || res.Status < 200 || res.Status >= 300 {
+				out.Failed = true
+			} else {
+				var obj map[string]any
+				if err := json.Unmarshal(res.Body, &obj); err != nil {
+					out.Failed = true
+				} else {
+					var parsed struct {
+						Issues []string `json:"issues"`
+					}
+					if err := json.Unmarshal([]byte(extractChatText(obj)), &parsed); err != nil || parsed.Issues == nil {
+						out.Failed = true
+					} else {
+						out.Issues = parsed.Issues
+					}
+				}
+			}
+			results[i] = out
+		}()
+	}
+	wg.Wait()
+	// 必要 critic：任一失败即失败，不把调用失败当作"没有意见"。
+	merged := []string{}
+	for _, out := range results {
+		if out.Failed {
+			return UpstreamResult{}, fmt.Errorf("propose_critique_revise_v2 required critic %q failed", out.Target)
+		}
+		merged = append(merged, out.Issues...)
+	}
+	// 确定性合并：按字典序去重。
+	sort.Strings(merged)
+	deduped := merged[:0]
+	for i, issue := range merged {
+		if i == 0 || issue != merged[i-1] {
+			deduped = append(deduped, issue)
+		}
+	}
+	var issueBlock strings.Builder
+	for _, issue := range deduped {
+		issueBlock.WriteString("- ")
+		issueBlock.WriteString(issue)
+		issueBlock.WriteString("\n")
+	}
+	reviser := firstNonEmpty(route.Aggregator, draftTarget)
+	finalBody := withSystem(body, "Revise the answer addressing every critique. Return only the final answer.\n\nDRAFT:\n"+draftText+"\n\nCRITIQUES:\n"+issueBlock.String())
+	d := decision
+	d.TargetNames = []string{reviser}
+	return s.callWithFallback(ctx, finalBody, d, APIChat, r), nil
+}
+
+// movSerialChainRelayV2 是串行链的新版契约（F06）：独立 stage ID，不对 Target
+// 去重（同一 Target 可在多个 stage 重复调用并分别记账）；每步输入来源清晰；
+// 默认失败即停。
+func (s *Server) movSerialChainRelayV2(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
+	chain := append(append([]string{}, decision.Route.Candidates...), decision.Route.References...)
+	if decision.Route.Target != "" {
+		chain = append([]string{decision.Route.Target}, chain...)
+	}
+	if decision.Route.Aggregator != "" {
+		chain = append(chain, decision.Route.Aggregator)
+	}
+	// stage ID 唯一且保留重复 Target：stage_i 标识步骤，不去重 chain。
+	if len(chain) == 0 {
+		return UpstreamResult{}, fmt.Errorf("serial_chain_relay_v2 requires targets")
+	}
+	currentBody := cloneJSONMap(body)
+	var last UpstreamResult
+	for i, target := range chain {
+		stageID := fmt.Sprintf("%s/stage_%d", decision.RouteName, i)
+		if i > 0 {
+			if last.Err != nil || last.Status < 200 || last.Status >= 300 {
+				return last, nil
+			}
+			currentBody = withSystem(body, fmt.Sprintf("Continue from the previous stage output. Improve it and return the best current answer.\n\nPREVIOUS OUTPUT:\n%s", textFromResult(last)))
+		}
+		last = s.callTargetWithLease(ctx, target, APIChat, currentBody, r, WorkClassEssential)
+		s.metrics.RecordResult(ctx, stageID, target, last)
+	}
+	return last, nil
+}
+
+// movVerifyThenEscalateV2 是验证升级的新版契约（F07）：verifier 严格
+// pass/fail/abstain 三态；fail 或 abstain 默认升级；verifier 调用失败/非法
+// 输出不标记 pass；预算不足时明确失败而不是谎称验证通过。
+func (s *Server) movVerifyThenEscalateV2(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
+	route := decision.Route
+	primary := firstAvailable(route.Target, route.Candidates, route.References)
+	if primary == "" {
+		return UpstreamResult{}, fmt.Errorf("verify_then_escalate_v2 requires primary target")
+	}
+	primaryRes := s.callTargetWithLease(ctx, primary, APIChat, body, r, WorkClassEssential)
+	s.metrics.RecordResult(ctx, decision.RouteName+"/primary", primary, primaryRes)
+	if primaryRes.Err != nil || primaryRes.Status < 200 || primaryRes.Status >= 300 {
+		return primaryRes, nil
+	}
+	// verifier 角色：显式 judge.target，否则第一个非 primary 候选（不是第 1 个索引）。
+	verifier := route.Judge.Target
+	if verifier == "" {
+		for _, candidate := range uniqueStrings(append(append([]string{}, route.Candidates...), route.References...)) {
+			if candidate != primary {
+				verifier = candidate
+				break
+			}
+		}
+	}
+	if verifier == "" {
+		return UpstreamResult{}, fmt.Errorf("verify_then_escalate_v2 requires a verifier (judge.target or second candidate)")
+	}
+	primaryText := textFromResult(primaryRes)
+	verifyBody := withSystem(body, "Verify the following answer. Return JSON only: {\"verdict\":\"pass\"|\"fail\"|\"abstain\",\"reason\":\"...\"}.\n\nANSWER:\n"+primaryText)
+	verifyBody["response_format"] = map[string]any{"type": "json_object"}
+	verifyBody["temperature"] = 0
+	verifyRes := s.callTargetWithLease(ctx, verifier, APIChat, verifyBody, r, WorkClassEnhancement)
+	s.metrics.RecordResult(ctx, decision.RouteName+"/verifier", verifier, verifyRes)
+	verdict := "abstain"
+	if verifyRes.Err == nil && verifyRes.Status >= 200 && verifyRes.Status < 300 {
+		var obj map[string]any
+		if err := json.Unmarshal(verifyRes.Body, &obj); err == nil {
+			var parsed struct {
+				Verdict string `json:"verdict"`
+			}
+			if err := json.Unmarshal([]byte(extractChatText(obj)), &parsed); err == nil {
+				switch strings.ToLower(strings.TrimSpace(parsed.Verdict)) {
+				case "pass", "fail", "abstain":
+					verdict = strings.ToLower(strings.TrimSpace(parsed.Verdict))
+				}
+			}
+		}
+	}
+	if verdict == "pass" {
+		return primaryRes, nil
+	}
+	// fail/abstain/verifier 失败都升级；升级目标不能与 primary/verifier 相同。
+	escalation := route.Aggregator
+	if escalation == "" {
+		for _, candidate := range uniqueStrings(append(append([]string{}, route.Candidates...), route.References...)) {
+			if candidate != primary && candidate != verifier {
+				escalation = candidate
+				break
+			}
+		}
+	}
+	if escalation == "" {
+		// 无法升级就明确失败：fail/abstain 都不允许把未经验证的原答案当 200 返回。
+		return UpstreamResult{}, fmt.Errorf("verify_then_escalate_v2 verdict %q requires escalation but no escalation target is configured", verdict)
+	}
+	finalBody := withSystem(body, fmt.Sprintf("The initial answer received verdict %q. Produce a stronger final answer.\n\nINITIAL ANSWER:\n%s\n\nVERIFIER:\n%s", verdict, primaryText, textFromResult(verifyRes)))
+	d := decision
+	d.TargetNames = []string{escalation}
+	return s.callWithFallback(ctx, finalBody, d, APIChat, r), nil
+}
+
+// movCascadeBudgetV2 是级联的新版契约（F08）：默认 fresh retry（前一阶段答案
+// 不注入后一阶段输入）；每个阶段用 cascadeResultAcceptable 判断接受；累计预算
+// 不重置；全部阶段未接受时失败（不默认返回带标记的退化 200）。
+func (s *Server) movCascadeBudgetV2(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
+	route := decision.Route
+	chain := append(append([]string{}, route.Candidates...), route.Fallbacks...)
+	if route.Target != "" {
+		chain = append([]string{route.Target}, chain...)
+	}
+	chain = uniqueStrings(chain)
+	if len(chain) == 0 {
+		return UpstreamResult{}, fmt.Errorf("cascade_budget_v2 requires target/candidates")
+	}
+	freshBody := cloneJSONMap(body)
+	freshBody["stream"] = false
+	var last UpstreamResult
+	for _, target := range chain {
+		// fresh retry：每个阶段拿到原始请求，不带前序错误答案。
+		res := s.callTargetWithLease(ctx, target, APIChat, freshBody, r, WorkClassEssential)
+		s.metrics.RecordResult(ctx, decision.RouteName+"/cascade", target, res)
+		last = res
+		if cascadeResultAcceptable(res, freshBody, route.Race) {
+			return res, nil
+		}
+	}
+	return UpstreamResult{}, fmt.Errorf("cascade_budget_v2 exhausted all %d stages without an acceptable result (last status %d)", len(chain), last.Status)
+}
+
+// movBestOfNV2 是自适应 Best-of-N 的新版契约（F04）：首批 sample_min（默认 3），
+// 无严格多数再补 2 个；每个采样独立 attempt，不重复采旧样本；
+// 结构化 normalizer（JSON 规范化/文本空白归一）判定多数。
+func (s *Server) movBestOfNV2(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
+	route := decision.Route
+	target := firstNonEmpty(route.Target, route.Aggregator)
+	if target == "" && len(route.Candidates) > 0 {
+		target = route.Candidates[0]
+	}
+	if target == "" {
+		return UpstreamResult{}, fmt.Errorf("best_of_n_v2 requires target/candidate")
+	}
+	nMin, nMax := route.SampleMin, route.SampleMax
+	if nMin <= 0 {
+		nMin = 3
+	}
+	if nMax <= 0 {
+		nMax = 5
+	}
+	if nMin < 1 || nMax < nMin || nMax > 16 {
+		return UpstreamResult{}, fmt.Errorf("best_of_n_v2 requires 1 <= sample_min <= sample_max <= 16")
+	}
+	sample := func(batch int) []referenceOutput {
+		out := make([]referenceOutput, batch)
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, effectiveParallelism(route.Parallelism, batch))
+		for i := 0; i < batch; i++ {
+			i := i
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+				case <-ctx.Done():
+					out[i] = referenceOutput{Target: target, Err: "request canceled"}
+					return
+				}
+				defer func() { <-sem }()
+				// 独立采样：diversity 参数按采样序号分布，不复制同一请求。
+				sampleBody := buildReferenceBody(body, route, i)
+				res := s.callTargetWithLease(ctx, target, APIChat, sampleBody, r, WorkClassEssential)
+				s.metrics.RecordResult(ctx, decision.RouteName+"/sample", target, res)
+				ref := referenceOutput{Target: target}
+				if t, ok := s.targetByName(target); ok {
+					ref.Model = t.Model
+				}
+				if res.Err != nil {
+					ref.Err = "sample failed"
+				} else if res.Status < 200 || res.Status >= 300 {
+					ref.Err = fmt.Sprintf("sample status %d", res.Status)
+				} else {
+					var obj map[string]any
+					if err := json.Unmarshal(res.Body, &obj); err != nil {
+						ref.Err = err.Error()
+					} else {
+						ref.Text = extractChatText(obj)
+						if strings.TrimSpace(ref.Text) == "" {
+							ref.Err = "sample returned no text"
+						} else {
+							ref.Result = &res
+						}
+					}
+				}
+				out[i] = ref
+			}()
+		}
+		wg.Wait()
+		return out
+	}
+	tally := func(samples []referenceOutput) (key string, count, usable int) {
+		counts := map[string]int{}
+		for _, ref := range samples {
+			if ref.Err != "" || strings.TrimSpace(ref.Text) == "" {
+				continue
+			}
+			usable++
+			counts[consistencyKey(ref.Text)]++
+		}
+		best := ""
+		bestCount := 0
+		for k, c := range counts {
+			if c > bestCount || (c == bestCount && k < best) {
+				best, bestCount = k, c
+			}
+		}
+		return best, bestCount, usable
+	}
+	all := sample(nMin)
+	key, count, usable := tally(all)
+	for count*2 <= usable && len(all) < nMax {
+		add := nMax - len(all)
+		if add > 2 {
+			add = 2
+		}
+		all = append(all, sample(add)...)
+		key, count, usable = tally(all)
+	}
+	if usable == 0 {
+		return UpstreamResult{}, fmt.Errorf("all best_of_n_v2 samples failed")
+	}
+	if count*2 > usable {
+		// 严格多数：返回一个原始完成（保留真实 usage/finish_reason）。
+		for _, ref := range all {
+			if ref.Err == "" && consistencyKey(ref.Text) == key && ref.Result != nil {
+				return *ref.Result, nil
+			}
+		}
+	}
+	// 无多数：显式聚合，不把首个样本冒充共识。
+	agg := route.Aggregator
+	if agg == "" {
+		agg = target
+	}
+	aggRoute := route
+	aggRoute.Aggregator = agg
+	aggBody := buildAggregatorBody(body, aggRoute, all)
+	d := decision
+	d.TargetNames = uniqueStrings(append([]string{agg}, route.Fallbacks...))
+	return s.callWithFallback(ctx, aggBody, d, APIChat, r), nil
+}
+
+// movHedgedRace 是 hedged 竞速（F10）：只派发一个主尝试；只有主尝试在
+// hedge_threshold_ms 内未完成才启动备用（每个备用仍计入请求预算）。先完成者
+// 胜出，落选尝试取消并释放资源；提交后不换 writer。
+func (s *Server) movHedgedRace(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
+	route := decision.Route
+	threshold := route.HedgeThresholdMS
+	if threshold <= 0 {
+		threshold = 750
+	}
+	targets := uniqueStrings(route.Race.Targets)
+	if len(targets) == 0 {
+		targets = uniqueStrings(append(append([]string{}, route.Candidates...), route.Target))
+	}
+	if len(targets) == 0 {
+		return UpstreamResult{}, fmt.Errorf("hedged_race_v1 requires targets/candidates")
+	}
+	primary, backups := targets[0], targets[1:]
+	raceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type hedgeResult struct {
+		Target string
+		Att    raceAttempt
+	}
+	results := make(chan hedgeResult, 1+len(backups))
+	run := func(name string, index int) {
+		p := racePlan{Target: name, Replica: 1}
+		att := s.runOneRaceAttempt(raceCtx, r, body, route, decision.RouteName+"/hedged", index, p)
+		results <- hedgeResult{Target: name, Att: att}
+	}
+	go run(primary, 0)
+	hedgesStarted := false
+	timer := time.NewTimer(time.Duration(threshold) * time.Millisecond)
+	defer timer.Stop()
+	received, expected := 0, 1
+	for received < expected {
+		select {
+		case res := <-results:
+			received++
+			if res.Att.Succeeded && !raceLooksDegraded(res.Att.Metrics, route.Race) {
+				res.Att.Result.Body = addRaceMetadata(res.Att.Result.Body, decision.RouteName, res.Att, []raceAttempt{res.Att}, route.Race)
+				return res.Att.Result, nil
+			}
+			// 主尝试已失败：若还有备用未启动，立即启动而不是等阈值。
+			if !hedgesStarted && len(backups) > 0 {
+				hedgesStarted = true
+				expected += len(backups)
+				for i, backup := range backups {
+					go run(backup, i+1)
+				}
+			}
+		case <-timer.C:
+			if !hedgesStarted && len(backups) > 0 {
+				hedgesStarted = true
+				expected += len(backups)
+				for i, backup := range backups {
+					go run(backup, i+1)
+				}
+			}
+		case <-ctx.Done():
+			return UpstreamResult{}, ctx.Err()
+		}
+	}
+	// 全部尝试已收集但无一 pass：按 Guard 三态挑选（unknown 不假通过）。
+	return UpstreamResult{}, fmt.Errorf("hedged_race_v1 produced no acceptable result")
+}
+
+// movJudgeAfterRace 在 race 完成后用 Judge 对成功候选做一次 probe 裁决（F10）：
+// Judge 计 enhancement 租约与 probe 预算；裁决失败/低置信弃权回退 race 原排名。
+func (s *Server) movJudgeAfterRace(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
+	route := decision.Route
+	if strings.TrimSpace(route.Race.Selection) == "" {
+		route.Race.Selection = "max_output"
+	}
+	attempts := s.runRaceAttempts(ctx, r, body, route, decision.RouteName+"/judge-after")
+	res, err := selectRaceResult(attempts, route, decision.RouteName)
+	if err != nil {
+		return res, err
+	}
+	// 收集成功候选（≤3）交给 Judge 匿名复评。
+	var successes []raceAttempt
+	for _, a := range attempts {
+		if a.Succeeded && !raceLooksDegraded(a.Metrics, route.Race) {
+			successes = append(successes, a)
+		}
+	}
+	judgeTarget := firstNonEmpty(route.Judge.Target, route.Aggregator)
+	if len(successes) < 2 || judgeTarget == "" {
+		return res, nil // 单一成功候选没有可比项；Judge 不是必须
+	}
+	letters := []string{"A", "B", "C"}
+	var b strings.Builder
+	b.WriteString("Two or more answers were produced for the same request. Return JSON only: {\"pick\":\"A\"|\"B\"|\"C\",\"confidence\":0.0}.\n")
+	if original := strings.TrimSpace(requestText(body, APIChat)); original != "" {
+		b.WriteString("\nOriginal request:\n" + truncateRunes(original, 1500) + "\n")
+	}
+	for i, att := range successes {
+		if i >= len(letters) {
+			break
+		}
+		b.WriteString(fmt.Sprintf("\nAnswer %s:\n%s\n", letters[i], textFromResult(att.Result)))
+	}
+	judgeBody := map[string]any{"model": judgeTarget, "stream": false, "temperature": 0, "response_format": map[string]any{"type": "json_object"}, "messages": []any{map[string]any{"role": "user", "content": b.String()}}}
+	inheritProviderAPIKeys(judgeBody, body)
+	judgeRes := s.callTargetWithLease(ctx, judgeTarget, APIChat, judgeBody, r, WorkClassEnhancement)
+	s.metrics.RecordResult(ctx, decision.RouteName+"/judge-after", judgeTarget, judgeRes)
+	if judgeRes.Err != nil || judgeRes.Status < 200 || judgeRes.Status >= 300 {
+		return res, nil // 弃权：保留 race 排名
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(judgeRes.Body, &obj); err != nil {
+		return res, nil
+	}
+	var parsed struct {
+		Pick       string  `json:"pick"`
+		Confidence float64 `json:"confidence"`
+	}
+	if err := json.Unmarshal([]byte(extractChatText(obj)), &parsed); err != nil || parsed.Confidence < 0.5 {
+		return res, nil
+	}
+	for i := range successes {
+		if i < len(letters) && letters[i] == parsed.Pick {
+			winner := successes[i]
+			winner.Result.Body = addRaceMetadata(winner.Result.Body, decision.RouteName, winner, attempts, route.Race)
+			return winner.Result, nil
+		}
+	}
+	return res, nil
+}
+
+// movDualPathToolActingV2 是双路径工具执行的新版契约（F11）：Actor 是唯一
+// 工具所有者并完整透传工具调用；Observer 只做 posthoc 评估（无 tools 字段，
+// 由 shadow 机制剥离）；后台失败不改变主回答，且独立计入 background 预算。
+func (s *Server) movDualPathToolActingV2(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
+	actor := firstAvailable(decision.Route.Target, decision.Route.Candidates, []string{decision.Route.Aggregator})
+	if actor == "" {
+		return UpstreamResult{}, fmt.Errorf("dual_path_tool_acting_v2 requires an actor target")
+	}
+	d := decision
+	d.TargetNames = []string{actor}
+	// 工具调用只属于 Actor：主路径保留 tools 原样透传。
+	return s.callWithFallback(ctx, body, d, APIChat, r), nil
+}
+
+// movParallelJudgeSelectV2 是 judge select 的新版契约（F03）：成功候选匿名
+// 稳定编号后交给 Judge；低置信/解析失败/超时按预先固定的基础排名（候选顺序）
+// 选择成功项并记录降级原因，不由完成时序随机挑选。
+func (s *Server) movParallelJudgeSelectV2(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
+	route := decision.Route
+	candidates := uniqueStrings(append(append([]string{}, route.Candidates...), route.References...))
+	if len(candidates) < 2 {
+		return UpstreamResult{}, fmt.Errorf("parallel_judge_select_v2 requires at least two candidates")
+	}
+	route.References = candidates
+	refs := s.collectReferences(ctx, r, body, route, decision.RouteName+"/judge-select-v2")
+	// 固定基础排名：候选配置顺序中第一个成功者；不依赖完成时序。
+	base := firstUsableReference(refs)
+	successes := make([]referenceOutput, 0, len(refs))
+	for _, ref := range refs {
+		if ref.Err == "" && strings.TrimSpace(ref.Text) != "" {
+			successes = append(successes, ref)
+		}
+	}
+	if len(successes) == 0 {
+		return UpstreamResult{}, fmt.Errorf("all judge-select candidates failed")
+	}
+	judgeTarget := firstNonEmpty(route.Judge.Target, route.Aggregator)
+	if judgeTarget == "" {
+		// 无 Judge：按固定基础排名选择，记录原因。
+		return s.selectedReferenceResult(base, decision, "judge_degraded:no_target")
+	}
+	// 匿名稳定编号：Judge 只看到 Candidate A/B/C...，看不到 target 身份。
+	letters := []string{"A", "B", "C", "D", "E", "F", "G", "H"}
+	var b strings.Builder
+	b.WriteString("Select the best candidate. Return JSON only: {\"pick\":\"A\",\"confidence\":0.0,\"reason\":\"...\"}.\n")
+	if original := strings.TrimSpace(requestText(body, APIChat)); original != "" {
+		b.WriteString("\nOriginal user request:\n")
+		b.WriteString(truncateRunes(original, 2000))
+		b.WriteString("\n")
+	}
+	for i, ref := range successes {
+		if i >= len(letters) {
+			break
+		}
+		b.WriteString(fmt.Sprintf("\nCandidate %s:\n%s\n", letters[i], ref.Text))
+	}
+	judgeBody := map[string]any{"model": judgeTarget, "stream": false, "temperature": 0, "response_format": map[string]any{"type": "json_object"}, "messages": []any{map[string]any{"role": "user", "content": b.String()}}}
+	inheritProviderAPIKeys(judgeBody, body)
+	judgeRes := s.callTargetWithLease(ctx, judgeTarget, APIChat, judgeBody, r, WorkClassEnhancement)
+	s.metrics.RecordResult(ctx, decision.RouteName+"/judge", judgeTarget, judgeRes)
+	pick := ""
+	confidence := 0.0
+	if judgeRes.Err == nil && judgeRes.Status >= 200 && judgeRes.Status < 300 {
+		var obj map[string]any
+		if err := json.Unmarshal(judgeRes.Body, &obj); err == nil {
+			var parsed struct {
+				Pick       string  `json:"pick"`
+				Confidence float64 `json:"confidence"`
+			}
+			// two_stage_v1 Judge 同款严格整体解析：混杂文本不接受。
+			if err := json.Unmarshal([]byte(extractChatText(obj)), &parsed); err == nil && parsed.Pick != "" {
+				if parsed.Confidence < 0.5 {
+					return s.selectedReferenceResult(base, decision, "judge_degraded:low_confidence")
+				}
+				for i := range successes {
+					if i < len(letters) && letters[i] == parsed.Pick {
+						pick = parsed.Pick
+						confidence = parsed.Confidence
+						break
+					}
+				}
+				if pick == "" {
+					return s.selectedReferenceResult(base, decision, "judge_degraded:unknown_pick")
+				}
+			}
+		}
+	}
+	if pick == "" {
+		return s.selectedReferenceResult(base, decision, "judge_degraded:call_failed")
+	}
+	_ = confidence
+	for i := range successes {
+		if i < len(letters) && letters[i] == pick {
+			return s.selectedReferenceResult(successes[i], decision, "")
+		}
+	}
+	return s.selectedReferenceResult(base, decision, "judge_degraded:unknown_pick")
+}
+
+// selectedReferenceResult 返回被选参考的原始完成；degraded 非空时附加 xrouter 元数据。
+func (s *Server) selectedReferenceResult(ref referenceOutput, decision RouteDecision, degraded string) (UpstreamResult, error) {
+	if ref.Result != nil {
+		res := *ref.Result
+		if degraded != "" {
+			res.Body = addXRouterBodyMetadata(res.Body, decision.RouteName, res.TargetName, res.Target.Model)
+		}
+		return res, nil
+	}
+	return syntheticChatResult(ref.Target, ref.Model, ref.Text, decision.RouteName), nil
+}
+
+// movMapReduceSpecialists 是真正的 Map-Reduce（F02）：拆分器把请求拆成
+// 结构化子任务（每个 Map 收到不同的实际输入），specialist 并行处理子任务，
+// 唯一 Reducer 汇总。拆分非法/重复/越界/超深直接失败，不静默退化成同题多答。
+func (s *Server) movMapReduceSpecialists(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
+	route := decision.Route
+	maxSubtasks := route.MaxSubtasks
+	if maxSubtasks <= 0 {
+		maxSubtasks = 4
+	}
+	if maxSubtasks > 8 {
+		return UpstreamResult{}, fmt.Errorf("map_reduce_specialists_v2 max_subtasks %d exceeds the supported bound 8", maxSubtasks)
+	}
+	if len(route.References) < 2 {
+		return UpstreamResult{}, fmt.Errorf("map_reduce_specialists_v2 requires a splitter target and at least one specialist (references)")
+	}
+	splitter, specialists := route.References[0], route.References[1:]
+	// 1) 拆分器调用本身计预算。
+	splitBody := withSystem(body, fmt.Sprintf(
+		"Decompose the user request into 2 to %d independent subtasks. Return JSON only: {\"subtasks\":[{\"id\":\"s1\",\"task\":\"...\"}]}. Subtasks must be distinct and each self-contained.",
+		maxSubtasks))
+	splitBody["response_format"] = map[string]any{"type": "json_object"}
+	splitBody["temperature"] = 0
+	splitRes := s.callTargetWithLease(ctx, splitter, APIChat, splitBody, r, WorkClassEssential)
+	s.metrics.RecordResult(ctx, decision.RouteName+"/split", splitter, splitRes)
+	if splitRes.Err != nil || splitRes.Status < 200 || splitRes.Status >= 300 {
+		return splitRes, nil
+	}
+	// 严格解析拆分结果。
+	type subtask struct {
+		ID   string `json:"id"`
+		Task string `json:"task"`
+	}
+	var split struct {
+		Subtasks []subtask `json:"subtasks"`
+	}
+	var splitObj map[string]any
+	if err := json.Unmarshal(splitRes.Body, &splitObj); err != nil {
+		return UpstreamResult{}, fmt.Errorf("map_reduce splitter returned invalid JSON")
+	}
+	if err := json.Unmarshal([]byte(extractChatText(splitObj)), &split); err != nil || len(split.Subtasks) == 0 {
+		return UpstreamResult{}, fmt.Errorf("map_reduce splitter returned no parseable subtasks")
+	}
+	if len(split.Subtasks) < 2 || len(split.Subtasks) > maxSubtasks {
+		return UpstreamResult{}, fmt.Errorf("map_reduce splitter produced %d subtasks, allowed 2..%d", len(split.Subtasks), maxSubtasks)
+	}
+	seenTasks := map[string]bool{}
+	for _, st := range split.Subtasks {
+		if strings.TrimSpace(st.Task) == "" {
+			return UpstreamResult{}, fmt.Errorf("map_reduce subtask %q has an empty task", st.ID)
+		}
+		key := consistencyKey(st.Task)
+		if seenTasks[key] {
+			return UpstreamResult{}, fmt.Errorf("map_reduce subtask %q duplicates another subtask", st.ID)
+		}
+		seenTasks[key] = true
+	}
+	// 2) 每个 Map 收到不同的实际子任务输入；必要子任务失败整体失败。
+	type mapOutput struct {
+		ID   string
+		Text string
+	}
+	outputs := make([]mapOutput, len(split.Subtasks))
+	parallelism := effectiveParallelism(route.Parallelism, len(split.Subtasks))
+	sem := make(chan struct{}, parallelism)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	firstFailure := ""
+	for i, st := range split.Subtasks {
+		i, st := i, st
+		specialist := specialists[i%len(specialists)]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				mu.Lock()
+				if firstFailure == "" {
+					firstFailure = "request canceled"
+				}
+				mu.Unlock()
+				return
+			}
+			defer func() { <-sem }()
+			mapBody := withSystem(cloneJSONMap(body), fmt.Sprintf("Complete this subtask as part of a larger request. Subtask %s:\n%s", st.ID, st.Task))
+			res := s.callTargetWithLease(ctx, specialist, APIChat, mapBody, r, WorkClassEssential)
+			s.metrics.RecordResult(ctx, decision.RouteName+"/map", specialist, res)
+			text := ""
+			if res.Err == nil && res.Status >= 200 && res.Status < 300 {
+				text = textFromResult(res)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if strings.TrimSpace(text) == "" {
+				if firstFailure == "" {
+					firstFailure = fmt.Sprintf("map subtask %s failed", st.ID)
+				}
+				return
+			}
+			outputs[i] = mapOutput{ID: st.ID, Text: text}
+		}()
+	}
+	wg.Wait()
+	if firstFailure != "" {
+		return UpstreamResult{}, fmt.Errorf("map_reduce failed: %s", firstFailure)
+	}
+	// 3) 唯一 Reducer：全部子任务输出按 ID 稳定排序后汇总。
+	sort.Slice(outputs, func(i, j int) bool { return outputs[i].ID < outputs[j].ID })
+	var b strings.Builder
+	for _, out := range outputs {
+		b.WriteString(fmt.Sprintf("\n<subtask id=\"%s\">\n%s\n</subtask>\n", out.ID, out.Text))
+	}
+	reducer := route.Aggregator
+	if reducer == "" {
+		reducer = splitter
+	}
+	reduceBody := withSystem(body, "Combine the completed subtask outputs into one coherent final answer.\n"+b.String())
+	d := decision
+	d.TargetNames = uniqueStrings(append([]string{reducer}, route.Fallbacks...))
+	return s.callWithFallback(ctx, reduceBody, d, APIChat, r), nil
 }
 
 func (s *Server) movParallelJudgeSelect(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {

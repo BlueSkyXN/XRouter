@@ -1,5 +1,29 @@
 # OpenAI Compatibility
 
+## Managed Platform entry
+
+The Platform exposes Chat Completions, Responses and caller-scoped `/v1/models`.
+Its `model` is an authorized service ID, not an internal Target. It signs canonical
+body, application/service identity, path, expiry and runtime revision for Core.
+Resource overrides are rejected. It does not retry inference; SSE and cancellation
+are forwarded. The Platform JSON limit is 4 MiB. Its default 120-second total
+deadline (`-request-timeout`) starts at ingress, including body reads and streaming;
+upload does not reset the timeout. Slow bodies return 408, oversized bodies 413,
+and a deadline before Core response headers returns 504 without replay. After
+response commitment, cancellation closes the stream without appending a synthetic
+JSON error. Per-request socket deadlines are cleared for subsequent keep-alive requests.
+Core native/shim constraints remain applicable. No Embeddings, image generation,
+Anthropic native endpoint or content moderation is added.
+
+Platform rejects all client `X-XRouter-*` headers before dispatch. Managed Core
+accepts only its trusted signature header and rejects other execution headers,
+top-level `xrouter` / `_xrouter*` fields and the same fields inside `extra_body`.
+Ordinary message content is not recursively interpreted as control data. The
+accepted `X-Session-ID` is namespaced with the signed application ID via an
+unambiguous hashed tuple; client `user` and `X-Request-ID` never establish ownership.
+
+Service publication currently permits only the implemented `direct_v1` contract (a fixed Target without orchestration or side work). Legacy unbound Core routes do not imply that the new algorithm contracts are implemented. The protected Admin capability endpoint and compiler enforce this limit; new publication-operation IDs are administrative identities, not inference request IDs and not a permission to replay model calls.
+
 XRouter is not a full OpenAI API clone. It implements the compatibility surface needed for routing OpenAI-style model calls.
 
 ## Supported endpoints
@@ -33,6 +57,20 @@ The selected target controls the final upstream model ID.
 Direct and smart-routed streaming use upstream passthrough.
 
 Retryable upstream failures can fall back before any response is written. Once an upstream streaming response is written to the client, XRouter returns that response as-is and does not append a second XRouter error object.
+
+The persistent call record separates transport `phase` / numeric HTTP `status`
+from optional native `response_status` (`completed`, `failed`, `incomplete`).
+HTTP 200 followed by `response.failed` is still a completed HTTP attempt but has a
+failed generation outcome. This metadata never triggers retry or replacement of a
+committed stream. No observed terminal event means no `response_status`, not a
+fabricated success; historical records remain unclassified. Chat refusals and shim
+wrapper status are not mislabeled as native Responses terminal events. Missing
+stream usage stays unknown. Refusal/tool deltas and SSE errors are forwarded as
+received and are not saved as content in the journal. Terminal events larger than
+the bounded capture line (64 KiB) may leave outcome or usage unobserved; forwarding
+is unaffected. This is local protocol coverage, not real-provider conformance proof.
+
+Native terminal event shapes follow the [official OpenAI Responses streaming-event reference](https://developers.openai.com/api/reference/resources/responses/streaming-events).
 
 Explicit MoV/MoA flows reject streaming because intermediate outputs must be collected before finalization. A smart route with `multi_model: auto` instead keeps the compatible single-model path when the request streams or cannot be represented by the multi-model Chat shim. It does not change `stream` to false. Explicit `multi_model: always` and explicit MoV/MoA selection retain their protocol errors; they are not silently downgraded. Stateful/streaming Responses Auto candidates must support native Responses.
 

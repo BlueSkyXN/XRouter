@@ -29,6 +29,41 @@ func (s *Server) handleResponsesDirectLike(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	// Smart 请求只执行一份两阶段计划；实际部署的协议决定原生转发还是受限 shim。
+	if decision.Smart != nil {
+		result := s.callWithFallback(r.Context(), body, decision, APIResponses, r)
+		if result.Err != nil && result.Status == 0 {
+			writeError(w, http.StatusBadGateway, "upstream_error", result.Err.Error())
+			return
+		}
+		if result.ResponsesShim && result.Status >= 200 && result.Status < 300 {
+			wrapped, err := chatCompletionToResponse(result.Body, body, result.Target.Model, decision.RouteName, result.TargetName)
+			if err != nil {
+				// 包装失败不伪造成功，也不透明重放模型。
+				writeError(w, http.StatusBadGateway, "responses_wrap_error", err.Error())
+				return
+			}
+			result.Body = wrapped
+			result.Status = http.StatusOK
+			result.Headers = map[string]string{"Content-Type": "application/json", "x-xrouter-responses-shim": "true"}
+		}
+		if result.Status >= 200 && result.Status < 300 {
+			payload, shadowKind := body, APIResponses
+			if result.ResponsesShim && decision.Smart.Features.ShimBody != nil {
+				payload, shadowKind = decision.Smart.Features.ShimBody, APIChat
+			}
+			s.launchShadowCalls(r, payload, decision, shadowKind, result.TargetName)
+			result = s.runSerialListeners(r.Context(), r, body, decision, APIResponses, result)
+			if sid := sessionIDWithControls(r, body, decision.Controls); sid != "" && decision.Route.Type == "auto" {
+				s.sticky.Set(sid, result.TargetName, time.Duration(decision.Route.StickyTTLSeconds)*time.Second)
+			}
+			s.writeUpstreamResult(w, decision, result)
+			return
+		}
+		s.writeResponsesFailure(w, decision, result)
+		return
+	}
+
 	chatBody, shimErr := responsesToChatBody(body)
 	var result UpstreamResult
 	attempted := false

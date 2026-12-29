@@ -29,6 +29,8 @@ required_files=(
   "examples/responses.smart-router.json"
   "scripts/check-docs.sh"
   "scripts/smoke-local.sh"
+  "scripts/smoke-console.py"
+  "scripts/smoke-recovery.py"
 )
 
 missing=()

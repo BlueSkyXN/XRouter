@@ -68,6 +68,13 @@ func (pe *PlanExecutor) Execute(ctx context.Context, plan *TypedPlan, body map[s
 			incoming = incoming.WithContext(ctx)
 		}
 	}
+	// 预算上界检查：最坏派发数超过剩余预算时按变体裁剪；无法安全裁剪明确失败。
+	if remaining := pe.server.scheduler.RemainingCalls(scheduleID(ctx)); planWorstCalls(plan) > remaining {
+		if _, ok := trimPlanToBudget(plan, remaining); !ok {
+			result.Err = fmt.Errorf("plan worst-case %d calls exceed remaining request budget %d; no safe trim for %s plans", planWorstCalls(plan), remaining, plan.PlanType)
+			return result
+		}
+	}
 	switch plan.PlanType {
 	case "direct", "auto":
 		for i := range plan.Nodes {
@@ -75,9 +82,17 @@ func (pe *PlanExecutor) Execute(ctx context.Context, plan *TypedPlan, body map[s
 			if n.NodeID != "primary" && n.NodeType != "fallback" {
 				continue
 			}
-			res := pe.server.callTargetWithLease(ctx, n.TargetID, kind, body, incoming, WorkClassEssential)
-			pe.server.metrics.RecordResult(ctx, plan.RouteID, n.TargetID, res)
-			result.NodeResults = append(result.NodeResults, NodeResult{NodeID: n.NodeID, NodeType: n.NodeType, TargetID: n.TargetID, Status: res.Status, Duration: res.Duration, Body: res.Body, Err: res.Err, UpstreamResult: &res})
+			var res UpstreamResult
+			if len(n.CandidateTargets) > 0 {
+				// Auto 节点在其 Model/Pool 获准范围内重新选择部署；TargetID 只是预测展示。
+				// 每次真实派发的指标已在 executeAutoNode 内逐次记录。
+				res = pe.server.executeAutoNode(ctx, plan, n, kind, body, incoming)
+			} else {
+				res = pe.server.callTargetWithLease(ctx, n.TargetID, kind, body, incoming, WorkClassEssential)
+				// 指标与执行记录使用实际派发的 Target，而不是规划预测。
+				pe.server.metrics.RecordResult(ctx, plan.RouteID, res.TargetName, res)
+			}
+			result.NodeResults = append(result.NodeResults, NodeResult{NodeID: n.NodeID, NodeType: n.NodeType, TargetID: res.TargetName, Status: res.Status, Duration: res.Duration, Body: res.Body, Err: res.Err, UpstreamResult: &res})
 			result.FinalResult = &res
 			result.Err = res.Err
 			if (res.Err == nil && res.Status >= 200 && res.Status < 300) || (res.Status > 0 && !retryableStatus(res.Status)) || ctx.Err() != nil {

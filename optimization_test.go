@@ -54,7 +54,8 @@ func TestOptimizationRuneBoundaries(t *testing.T) {
 				if len(runes) > max {
 					runes = runes[:max]
 				}
-				sum := sha256.Sum256([]byte("parity-salt\x00" + string(runes)))
+				// 键材料包含请求结构签名（tools/tool_choice/roles）。
+				sum := sha256.Sum256([]byte("parity-salt\x00" + string(runes) + "\x00" + requestShape(body, APIResponses)))
 				if want := hex.EncodeToString(sum[:]); got != want {
 					t.Fatalf("prefix value %q min=%d max=%d", text, min, max)
 				}

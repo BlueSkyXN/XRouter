@@ -113,6 +113,12 @@ def main() -> None:
             if not path.name.endswith("_test.go"):
                 shutil.copy2(path, current / path.name)
         shutil.copy2(root / "go.mod", current / "go.mod")
+        # The retired scoring helpers now live in a test-only baseline file.
+        # Copy exactly that file so the probe compiles; never copy the full
+        # test suite or private local material into the comparison tree.
+        legacy_baseline = root / "legacy_routing_test.go"
+        if legacy_baseline.exists():
+            shutil.copy2(legacy_baseline, current / legacy_baseline.name)
         if args.legacy_tree:
             shutil.rmtree(base); base.mkdir()
             legacy = (root / args.legacy_tree).resolve()
@@ -144,7 +150,7 @@ def main() -> None:
               "baseline_tree": args.legacy_tree,
               "required_keyword_constraint_compared": not bool(args.legacy_tree),
               "expected_repairs": expected, "unexplained_changes": unexplained, "compared_records": len(before), "score_records": sum(k.startswith("score/") for k in before), "changed_records": len(changes), "changes": changes,
-              "scope": "deterministic features, scoring, keyword rules, race expansion, prefix key; not answer quality, end-to-end parity, or deployment performance",
+              "scope": "historical helper fidelity: deterministic features, legacy scoring formula, keyword rules, race expansion, prefix key; not new-vs-old production selector equivalence, answer quality, end-to-end parity, or deployment performance",
               "current_go_source_sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(root.glob("*.go")) if not p.name.endswith("_test.go")}}
     (output / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
     print(f"Compared {len(before)} records against {args.legacy_tree or baseline_sha[:7]}; unchanged: {len(before)-len(changes)}, expected repairs: {len(expected)}, unexplained: {len(unexplained)}")

@@ -9,7 +9,7 @@ XRouter 是一个自托管的 OpenAI-compatible LLM 路由控制层。它不是 
 - Codex 通常从仓库根目录 `/Users/sky/Github/XRouter` 启动；本文件是启动期主规则。
 - 子目录 `AGENTS.md` 是按需导航卡片；修改带本地卡片的目录前，必须先读取该文件。
 - 如果从子目录启动，Codex 可能自动加载路径链上的本地 `AGENTS.md`；仍以本文件的目录地图作为根启动 workflow 的 router。
-- 本仓库当前只需要一个 `.github/AGENTS.md` 子卡片，用于 CI、release、GHCR 发布等高风险路径。
+- 修改 Platform 或前端前分别读取 `platform/AGENTS.md`、`web/AGENTS.md`；发布路径继续读取 `.github/AGENTS.md`。
 
 ## Directory map
 
@@ -21,6 +21,8 @@ XRouter 是一个自托管的 OpenAI-compatible LLM 路由控制层。它不是 
 | `Makefile` | Local build, test, packaging, checksum commands | No | 修改构建、打包、版本注入或 dist 产物布局时 |
 | `Dockerfile` / `.dockerignore` | Container build and runtime image | No | 修改 container entrypoint、base image、copied files、ports 或 build args 时 |
 | `scripts/` | Repository validation helpers for docs/examples contracts and non-live smoke tests | No | 修改 CI、本地验证、docs/examples gate、smoke 行为或 release preflight 时 |
+| `platform/` | 独立 Go/SQLite 身份、授权、服务入口和用量归集模块 | Yes | 修改平台 API、数据库、权限、代理与归集前 |
+| `web/` | React/TypeScript Platform 与 Console 界面 | Yes | 修改页面、API 客户端、前端依赖或静态打包前 |
 | `.github/` | CI, release, binary packaging, GitHub Release and GHCR publishing | Yes | 修改任何 workflow、release permission、artifact、tag/manual dispatch、GHCR 相关文件前 |
 | `docs/` | Human-facing architecture, configuration, strategy, release, testing docs | No | 修改行为、配置、API、发布流程或背景定位后，同步相关文档 |
 | `docs/README.md` | Documentation map and maintained reading order | No | 新增、删除或重命名公开文档时同步 |
@@ -67,6 +69,12 @@ Use commands that exist in this repository. Do not invent npm, pnpm, cargo, rust
 | `docker build -t xrouter:go .` | Build container image | repo | Requires Docker daemon; may need network for base image |
 
 ## Global rules
+
+- 产品跨模块验证使用 `make check-product`；需要已缓存的 Go/npm 依赖，安装阶段需要网络。根 `go test ./...` 不包含 `platform/`。
+- `make smoke-platform` 启动临时本地 Core、Platform 和 mock provider，不调用真实上游。`make build-console` / `make build-platform-web` 构建含 UI 的本地制品，前端安装需要网络。
+- `make smoke-console` 构建含 Console 的 Core 并运行独立模式闭环，不启动 Platform/SQLite；已有 UI 二进制可直接运行 `python3 scripts/smoke-console.py`。不要将根 `go test ./...` 与会删除重建 `node_modules` 的 `npm ci` 并行，Go 包扫描可能撞上目录替换。
+- `make smoke-recovery` 重建两个 API 制品，针对脚本自己创建的临时进程执行 SIGKILL/SIGTERM、ACK 网络故障与日志容量演练（macOS/Linux）；不处理现有实例。已有最新二进制可直接运行 `python3 scripts/smoke-recovery.py`，同样由 `make check-product` 覆盖。
+- Platform 不复制 Core 的评分、账号调度和 fallback；不能把未完成的 M2/M3 算法标为已实现，状态入口是 `docs/IMPLEMENTATION_STATUS.md`。
 
 - 保持项目定位：XRouter 是自托管 LLM routing control layer，不是“OpenRouter clone / replacement”。
 - `model` 字段是策略入口。实现或文档中要区分 public model ID / route ID、internal target ID、upstream provider model。

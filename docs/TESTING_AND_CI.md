@@ -202,3 +202,42 @@ CI uses the maintained `stable` Go toolchain, while `go.mod` states the minimum 
 `scripts/check-docs.sh` includes nested design/example checks and `scripts/check-design-docs.py` checks preserved reference bytes and the capability map. The separate `scripts/compare-legacy-algorithms.py` runs matching probes against local Git revisions or the retained v5 source tree; it requires that history/tree to be present and is not silently assumed to run on a shallow CI checkout. See [comparison scope and results](design/10_TESTING_AND_MEASUREMENTS.md).
 
 编译后可额外运行 `python3 scripts/smoke-design.py`，使用独立 Python 模拟服务执行全部教学 HTTP 样例；该命令不调用真实模型。离线 HTML 的生成依赖单独列在 `scripts/requirements-docs.txt`，不作为 Go 构建依赖。
+# Platform / Console product gate
+
+`make check-product` validates both Go modules, both web builds, the temporary
+Core/Platform integration, standalone Console binary smoke (no Platform process
+or database), and process-recovery smoke. `make smoke-console` runs just Console with bundled UI; an already
+built current UI binary can use `python3 scripts/smoke-console.py`. These checks use
+local mocks, not paid providers. Dependencies must be available; first installation needs
+network access. The CI `product` job uses Go 1.27 and Node 22. Root `go test ./...`
+alone does not test the nested Platform module. Workflow configuration is not proof
+of a successful remote run.
+
+Do not run root `go test ./...` concurrently with `npm ci` replacing node_modules;
+package discovery may encounter temporarily removed directories. The normal aggregate
+gate is sequential; browser checks and script-created disposable fixtures are not a
+substitute for the remaining full role/algorithm/recovery acceptance matrix.
+
+`make smoke-recovery` builds the two API binaries and runs `scripts/smoke-recovery.py`
+on macOS/Linux. With already-current binaries, run the script directly. It only
+sends SIGKILL/SIGTERM to its own `subprocess.Popen` handles, never searches for or
+stops existing instances. The fixture includes a blocking localhost provider, a
+controlled Admin network relay, and a disposable SQLite WAL database. It verifies:
+
+- Core SIGKILL before response headers and during SSE, with durable started records
+  already ingested and acknowledged: interrupted/unknown after restart, no inference replay.
+- Platform SIGKILL during streaming: Core cancellation and recovery of users/Key,
+  attempts and cursors from the same WAL-backed database.
+- Platform exit after SQLite commit but before Core ACK, or after durable ACK with
+  the response withheld: subsequent reconciliation neither loses nor doubles usage.
+- Platform exit after Core manifest commit but before the publish response: recovery
+  uses the persistent operation receipt, with no second apply or model invocation.
+- A 32 KiB journal whose remaining space is reserved for an active attempt's terminal
+  record: new dispatch is rejected, the existing attempt can complete, ACK restores capacity.
+- Core/Platform SIGTERM drains a completing request; Platform's 10-second drain
+  deadline closes a held stream and propagates cancellation, without replay or invented usage.
+
+The fixture totals 10 mock attempts, 42 known tokens and 4 unknown-usage attempts
+(20 durable events). It does not simulate physical power loss or prove backup restore,
+cross-instance quotas, real-provider quality or production deployment. Its assertions
+use actual process exits and HTTP/storage readback, not a fabricated crash flag.

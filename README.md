@@ -2,6 +2,8 @@
 
 XRouter 是一个自托管、OpenAI-compatible 的 LLM 路由控制层，当前正式实现是单一 Go gateway。
 
+本仓库正在增量实现独立的 Go/SQLite Platform 与 React Console。已验证本地基础闭环，完整两阶段算法和企业产品功能尚未交付；参见 [实施状态](docs/IMPLEMENTATION_STATUS.md)。以下单 module/单制品说明指 Core，不包含新增的可选 Platform。
+
 它的目标不是做一个 OpenRouter 替代品，而是在你自己的基础设施里提供可审计、可配置、可发布的模型路由控制面。XRouter 把请求里的 `model` 字段视为策略入口，不只是上游模型名：同一个 OpenAI-style client 可以继续调用 `/v1/chat/completions` 或 `/v1/responses`，由 XRouter 在后端执行 direct alias、smart router、MoV / MoA、race / degradation guard、prefix-cache bookkeeping、explicit passthrough 等策略。
 
 本仓库是早期 dual-language / local package 的 Go-only 正式化版本。可部署单元明确收敛为：
@@ -61,9 +63,14 @@ Provider credentials 应优先通过环境变量注入，例如 `OPENAI_API_KEY`
 ├── Dockerfile
 ├── Makefile
 ├── AGENTS.md                     # 中文 Codex repo-local capability/router
+├── platform/                     # independent Go/SQLite governance module
+├── web/                          # React Platform / Console source
 ├── scripts/
 │   ├── check-docs.sh              # docs/examples/workflow contract checks
-│   └── smoke-local.sh             # non-live local HTTP smoke test
+│   ├── smoke-local.sh             # non-live local HTTP smoke test
+│   ├── smoke-console.py           # standalone Core + Console binary smoke
+│   ├── smoke-platform.py          # Core + Platform binary integration smoke
+│   └── smoke-recovery.py          # disposable process crash / ACK / drain checks
 ├── .github/
 │   ├── AGENTS.md                 # CI/release/GHCR guardrail
 │   └── workflows/
@@ -93,6 +100,9 @@ Provider credentials 应优先通过环境变量注入，例如 `OPENAI_API_KEY`
 `local/` 是早期云端/本地包和过程材料的归档目录，默认不发布；`dist/` 是构建产物目录，默认由 Makefile 生成。
 
 ## 文档入口
+
+- [Platform 与 Console](docs/PLATFORM.md)：当前闭环、配置和构建。
+- [开发实施状态](docs/IMPLEMENTATION_STATUS.md)：M0–M5 实际进度与未完成项。
 
 - `docs/README.md`：文档地图、阅读顺序和文档维护规则。
 - `docs/PERFORMANCE.md`：代码瘦身、性能前后对比和复测方法；不改变既有算法目标。

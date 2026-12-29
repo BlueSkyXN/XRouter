@@ -210,7 +210,9 @@ func TestReviewJudgeSelectionSurvivesExecution(t *testing.T) {
 	defer upstream.Close()
 	cfg := testConfigWithUpstream(upstream.URL, map[string]string{"a": "a", "b": "b", "judge": "judge"})
 	cfg.RequestOverrides.Enabled = true
-	cfg.Routes["auto"] = RouteConfig{Type: "auto", Candidates: []string{"a", "b"}, Weights: SmartWeights{Judge: 1}, Judge: JudgeConfig{Target: "judge"}}
+	always := 0.0
+	zero := 0.0
+	cfg.Routes["auto"] = RouteConfig{Type: "auto", Candidates: []string{"a", "b"}, Weights: SmartWeights{Judge: 1}, Judge: JudgeConfig{Target: "judge", MarginThreshold: &always, ComplexityThreshold: &zero}}
 	s := NewServer(cfg)
 	w := reviewPost(t, s.routes(), map[string]any{"model": "auto", "xrouter": map[string]any{"judge_enabled": true}})
 	if w.Code != 200 || w.Header().Get("x-xrouter-target") != "b" {
@@ -423,7 +425,7 @@ func TestReviewStaticPlanSupportsDirectTargetsAndNoJudge(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); reviewCompletion(w, "m", "ok") }))
 	defer upstream.Close()
 	cfg := testConfigWithUpstream(upstream.URL, map[string]string{"a": "m", "judge": "j"})
-	cfg.Routes["auto"] = RouteConfig{Type: "auto", Candidates: []string{"a"}, Judge: JudgeConfig{Enabled: true, Target: "judge"}}
+	cfg.Routes["auto"] = RouteConfig{Type: "auto", Candidates: []string{"a"}, Judge: JudgeConfig{Enabled: true, Target: "judge", MarginThreshold: judgeAlwaysFire()}}
 	cfg.Server.StateDir = filepath.Join(t.TempDir(), "must-not-be-created")
 	for _, model := range []string{"a", "auto"} {
 		res, name := StaticPlan(cfg, PlanRequest{ModelID: model, APIKind: APIChat, Mode: ModePreview})

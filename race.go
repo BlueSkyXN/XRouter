@@ -262,21 +262,27 @@ func selectRaceResult(attempts []raceAttempt, route RouteConfig, routeName strin
 	})
 	winner := sorted[0]
 	found := false
+	// Guard 三态优先序：pass > unknown > fail；同态保持 score 排序。
+	verdictRank := func(v string) int {
+		switch v {
+		case "pass":
+			return 0
+		case "unknown":
+			return 1
+		default:
+			return 2
+		}
+	}
+	bestRank := 3
 	for _, a := range sorted {
-		if a.Succeeded && !raceLooksDegraded(a.Metrics, route.Race) {
-			winner = a
-			found = true
-			break
+		if !a.Succeeded {
+			continue
+		}
+		if rank := verdictRank(raceGuardVerdict(a.Metrics, route.Race)); rank < bestRank {
+			winner, found, bestRank = a, true, rank
 		}
 	}
-	if !found {
-		for _, a := range sorted {
-			if a.Succeeded {
-				winner = a
-				break
-			}
-		}
-	}
+	_ = found
 	res := winner.Result
 	if res.Err == nil && res.Status >= 200 && res.Status < 300 && !validRaceChatCompletion(res.Body) {
 		return UpstreamResult{}, fmt.Errorf("race produced no valid Chat completion")
@@ -335,6 +341,26 @@ func raceLooksDegraded(m raceMetrics, cfg RaceConfig) bool {
 		return true
 	}
 	return false
+}
+
+// raceGuardVerdict 是三态 Guard（F09）：pass=可观测信号全部合格；fail=明确
+// 违反可观测边界；unknown=证据缺失（如缺 usage/无法解析）。unknown 不默认
+// 通过，也不会伪造失败原因。判定只依据可观测信号，不断言 hidden reasoning。
+func raceGuardVerdict(m raceMetrics, cfg RaceConfig) string {
+	if m.Status != "" && m.Incomplete && m.VisibleTokens == 0 && m.OutputTokens == 0 {
+		return "unknown" // 调用失败或证据缺失：不是 fail 也不是 pass
+	}
+	if m.Incomplete || m.BoundaryHit {
+		return "fail"
+	}
+	if cfg.MinVisibleTokens > 0 && m.VisibleTokens < cfg.MinVisibleTokens {
+		return "fail"
+	}
+	if m.TotalTokens == 0 && m.OutputTokens == 0 && m.VisibleTokens > 0 {
+		// 有可见文本但没有 usage 证据：不能声称完整输出。
+		return "unknown"
+	}
+	return "pass"
 }
 
 func raceScore(a raceAttempt, cfg RaceConfig) float64 {
@@ -582,6 +608,7 @@ func addRaceMetadata(raw []byte, route string, winner raceAttempt, attempts []ra
 		"route":         route,
 		"strategy":      "race",
 		"selection":     cfg.Selection,
+		"guard":         raceGuardVerdict(winner.Metrics, cfg),
 		"winner_target": winner.Target,
 		"winner_effort": winner.Effort,
 		"winner_score":  winner.Score,

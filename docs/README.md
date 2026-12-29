@@ -8,6 +8,9 @@ This directory is the maintained documentation surface for XRouter. It should de
 
 ## First Reads
 
+- [Platform and Console](PLATFORM.md): builds, credentials and local integration.
+- [Implementation status](IMPLEMENTATION_STATUS.md): actual M0–M5 delivery boundaries.
+
 Read these files in order when onboarding or reviewing a change:
 
 | File | Use it for |
