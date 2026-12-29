@@ -30,13 +30,14 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  CGO_ENABLED: "0"
   RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}
 
 jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -87,8 +88,12 @@ jobs:
           ./dist/xrouter-platform -version
       - name: WebUI binary build smoke
         run: |
-          make build-console VERSION="${RELEASE_TAG}" COMMIT="${GITHUB_SHA}" DATE=release-preflight
+          make build-console build-platform-web CGO_ENABLED=0 VERSION="${RELEASE_TAG}" COMMIT="$(git rev-parse HEAD)" DATE=release-preflight
           ./dist/xrouter -version
+          ./dist/xrouter-platform -version
+          python3 scripts/smoke-platform.py --expect-web
+          python3 scripts/smoke-console.py
+          python3 scripts/smoke-recovery.py
 
   binaries:
     name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
@@ -127,41 +132,21 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: Build and package
         env:
+          CGO_ENABLED: "0"
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
         run: |
           set -euo pipefail
           build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           build_commit="$(git rev-parse HEAD)"
-          pkg="xrouter_${RELEASE_TAG}_${GOOS}_${GOARCH}"
-          bin="xrouter"
-          plat_bin="xrouter-platform"
-          if [ "$GOOS" = "windows" ]; then
-            bin="xrouter.exe"
-            plat_bin="xrouter-platform.exe"
-          fi
-          (cd web && npm ci --ignore-scripts && npm run build)
-          mkdir -p "dist/${pkg}"
-          go build -tags webui -trimpath \
-            -ldflags="-s -w -X main.version=${RELEASE_TAG} -X main.commit=${build_commit} -X main.date=${build_date}" \
-            -o "dist/${pkg}/${bin}" .
-          (cd platform && CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -tags webui -trimpath \
-            -ldflags="-s -w -X main.version=${RELEASE_TAG} -X main.commit=${build_commit} -X main.date=${build_date}" \
-            -o "../dist/${pkg}/${plat_bin}" .)
-          cp README.md LICENSE config.example.json "dist/${pkg}/"
-          cp -R docs examples "dist/${pkg}/"
-          if [ "$GOOS" = "windows" ]; then
-            (cd dist && zip -qr "${pkg}.zip" "${pkg}")
-          else
-            tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
-          fi
+          make package-current VERSION="${RELEASE_TAG}" COMMIT="${build_commit}" DATE="${build_date}"
       - name: Upload package
         uses: actions/upload-artifact@v4
         with:
           name: xrouter-${{ matrix.goos }}-${{ matrix.goarch }}
           path: |
-            dist/*.tar.gz
-            dist/*.zip
+            dist/packages/*.tar.gz
+            dist/packages/*.zip
           if-no-files-found: error
 
   github-release:

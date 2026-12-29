@@ -56,6 +56,8 @@ The Go test suite covers:
 
 ## Scripted checks
 
+Run `make check-product` to include the separate Platform module and both React entry points. A clean build compiles the web assets before either Go embed step. The API-only `make build` and `make build-platform` do not require Node. In the product check, `scripts/smoke-platform.py --expect-web` requests the HTML, JavaScript and CSS from both binaries to detect a missing asset or a fallback HTML response.
+
 `scripts/check-docs.sh` is the repository contract check for documentation and examples. It verifies:
 
 - required docs, workflow, example, and script entrypoints exist

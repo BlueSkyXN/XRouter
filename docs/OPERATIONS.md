@@ -131,7 +131,7 @@ The release workflow publishes `ghcr.io/blueskyxn/xrouter:<tag>` only for tag-dr
 Build the Platform image (separate artifact; SQLite data directory must be a mounted volume):
 
 ```bash
-docker build -f platform/Dockerfile -t xrouter-platform:go platform/
+docker build -f platform/Dockerfile -t xrouter-platform:go .
 # or: make docker-platform
 ```
 
@@ -139,14 +139,17 @@ Run with the SQLite volume and required secrets (single instance only — the Pl
 
 ```bash
 docker volume create platform-data
-docker run --rm -p 8090:8090 -v platform-data:/app/platform-data   -e PLATFORM_ADMIN_PASSWORD=$PLATFORM_ADMIN_PASSWORD \
-  -e XROUTER_PLATFORM_ADMIN_KEY=$XROUTER_PLATFORM_ADMIN_KEY \
-  -e XROUTER_PLATFORM_API_KEY=$XROUTER_PLATFORM_API_KEY \
-  -e XROUTER_PLATFORM_SIGNING_KEY=$XROUTER_PLATFORM_SIGNING_KEY \
+docker run --rm -p 127.0.0.1:8090:8090 -v platform-data:/app/platform-data \
+  -e PLATFORM_ADMIN_PASSWORD -e PLATFORM_PUBLIC_URL \
+  -e XROUTER_URL -e XROUTER_ADMIN_URL \
+  -e XROUTER_PLATFORM_ADMIN_KEY -e XROUTER_PLATFORM_API_KEY \
+  -e XROUTER_PLATFORM_SIGNING_KEY \
   xrouter-platform:go
 ```
 
-Both binaries print their injected build identity with `-version`; release archives contain `xrouter` and `xrouter-platform` together with one shared `SHA256SUMS`. Docker images are built but **not executed** in this environment (no Docker daemon available locally at development time); run the mock smoke against images before relying on them.
+Both Dockerfiles use the repository root as the build context. Each builds its own web entry from the locked sources. Set `XROUTER_URL` and `XROUTER_ADMIN_URL` to Core origins reachable from inside the Platform container. The Platform image listens on port 8090 and the example binds the host port to loopback. Set `PLATFORM_PUBLIC_URL` to the browser-facing origin. Keep the Core admin port on a private network.
+
+Both binaries print their injected build identity with `-version`. Each release archive contains `xrouter` and `xrouter-platform`. The release includes one `SHA256SUMS` file covering all archives.
 
 ## Smoke Checks
 

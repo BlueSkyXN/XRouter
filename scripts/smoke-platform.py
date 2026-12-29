@@ -5,6 +5,7 @@ import http.cookiejar
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import sqlite3
@@ -97,6 +98,21 @@ def ready(base, process):
     raise AssertionError('temporary service did not become ready')
 
 
+def check_embedded_ui(base, prefix='/'):
+    """读回两套制品各自的入口与静态资源，防止缺文件时只收到 SPA 兜底页。"""
+    with urllib.request.urlopen(base + prefix, timeout=5) as res:
+        assert res.status == 200 and res.headers.get_content_type() == 'text/html'
+        page = res.read().decode()
+    assets = re.findall(r'(?:src|href)="([^"]+\.(?:js|css))"', page)
+    assert {Path(path).suffix for path in assets} == {'.js', '.css'}, 'missing UI assets'
+    for path in assets:
+        assert path.startswith(prefix + 'assets/'), 'wrong UI base path'
+        with urllib.request.urlopen(base + path, timeout=5) as res:
+            mime = res.headers.get_content_type()
+            expected = {'text/css'} if path.endswith('.css') else {'text/javascript', 'application/javascript'}
+            assert res.status == 200 and mime in expected and res.read(1), (path, mime)
+
+
 def main():
     mock = ThreadingHTTPServer(('127.0.0.1', 0), Provider)
     worker = threading.Thread(target=mock.serve_forever, daemon=True)
@@ -142,6 +158,9 @@ def main():
                 p = subprocess.Popen([str(ROOT / 'dist/xrouter-platform')], env=env, stdout=log, stderr=log)
                 processes.append(p)
                 ready(platform, p)
+                if '--expect-web' in sys.argv:
+                    check_embedded_ui(platform)
+                    check_embedded_ui(admin, '/console/')
                 opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
                 def api(path, method='GET', data=None, expected=200):
                     status, value = call(opener, platform, path, method, data)

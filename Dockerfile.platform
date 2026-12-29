@@ -1,4 +1,0 @@
-# Platform 镜像构建入口（保持根目录 make docker 构建习惯一致）：
-#   docker build -f Dockerfile.platform -t xrouter-platform:VERSION .
-# 挂载 SQLite：docker run -v platform-data:/app/platform-data xrouter-platform:VERSION
-# 单实例约束、管理网络隔离与签名/加密密钥配置见 docs/OPERATIONS.md。

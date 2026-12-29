@@ -155,7 +155,13 @@ jobs:
         with:
           go-version: stable
           check-latest: true
-          cache-dependency-path: go.mod
+          cache-dependency-path: platform/go.sum
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - name: Build release snapshot
         run: make release-snapshot VERSION=v0.0.0-ci COMMIT=${{ github.sha }} DATE=ci
       - name: Upload package snapshot
@@ -169,9 +175,13 @@ jobs:
           if-no-files-found: error
 
   container:
-    name: Docker / build
+    name: Docker / ${{ matrix.file }}
     needs: go
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        file: [Dockerfile, platform/Dockerfile]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -183,6 +193,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          file: ${{ matrix.file }}
           platforms: linux/amd64,linux/arm64
           push: false
           build-args: |

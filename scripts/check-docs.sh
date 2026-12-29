@@ -9,6 +9,10 @@ required_files=(
   "AGENTS.md"
   "Makefile"
   "Dockerfile"
+  "platform/Dockerfile"
+  "web/index.html"
+  "platform/go.mod"
+  "web/package-lock.json"
   "config.example.json"
   ".github/AGENTS.md"
   ".github/workflows/ci.yml"
@@ -30,6 +34,7 @@ required_files=(
   "scripts/check-docs.sh"
   "scripts/smoke-local.sh"
   "scripts/smoke-console.py"
+  "scripts/smoke-platform.py"
   "scripts/smoke-recovery.py"
 )
 
@@ -116,6 +121,8 @@ for needle in (
     "scripts/check-docs.sh",
     "scripts/smoke-local.sh",
     "actionlint",
+    "make check-product",
+    "platform/Dockerfile",
     "go test -race -count=1 ./...",
     "make release-snapshot VERSION=v0.0.0-ci",
 ):
@@ -127,11 +134,15 @@ for needle in (
     "scripts/check-docs.sh",
     "scripts/smoke-local.sh",
     "go test -race -count=1 ./...",
+    "scripts/smoke-platform.py --expect-web",
+    "scripts/smoke-console.py",
+    "scripts/smoke-recovery.py",
+    "make package-current",
 ):
     if needle not in release:
         errors.append(f".github/workflows/release.yml does not include {needle}")
 
-for path in ("Makefile", ".github/workflows/release.yml", "Dockerfile"):
+for path in ("Makefile", ".github/workflows/release.yml", "Dockerfile", "platform/Dockerfile"):
     text = pathlib.Path(path).read_text(encoding="utf-8")
     forbidden = ("cp -R local", "cp -r local", "COPY local", "local/")
     if any(item in text for item in forbidden):
@@ -146,4 +157,5 @@ PY
 
 python3 scripts/check-design-docs.py
 python3 scripts/test_check_design_docs.py
+python3 scripts/test_web_build.py
 echo "docs and repository contracts passed"

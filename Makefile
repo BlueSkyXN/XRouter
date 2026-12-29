@@ -1,5 +1,20 @@
 .PHONY: run test race check-docs smoke ci build fmt vet clean docker docker-platform package package-current release-snapshot checksum
 
+DIST_DIR ?= dist
+# Make 在读取规则时立即展开目标和前置条件。先定义，避免在干净目录跳过前端构建。
+WEBUI_STAMP := $(DIST_DIR)/.webui-built
+WEBUI_SRC := Makefile web/index.html web/tsconfig.json web/vite.config.ts \
+             web/package.json web/package-lock.json $(shell find web/src -print)
+WEBUI_ROOTS := web/console/dist platform/ui
+WEBUI_MISSING := $(foreach dir,$(WEBUI_ROOTS),\
+                 $(foreach asset,index.html assets/*.js assets/*.css,\
+                 $(if $(wildcard $(dir)/$(asset)),,missing)))
+
+# 两个嵌入目录均不受 Git 跟踪，目录被单独清掉时不能沿用旧标记。
+ifneq ($(strip $(WEBUI_MISSING)),)
+.PHONY: $(WEBUI_STAMP)
+endif
+
 .PHONY: test-platform build-platform build-web build-console build-platform-web check-product smoke-platform smoke-console smoke-recovery
 
 test-platform:
@@ -10,14 +25,15 @@ build-platform:
 	mkdir -p $(DIST_DIR)
 	cd platform && CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o ../$(DIST_DIR)/xrouter-platform$(BIN_EXT) .
 
-build-web:
-	cd web && npm ci --ignore-scripts && npm run build
+build-web: $(WEBUI_STAMP)
 
 # $(WEBUI_STAMP) 是内部去重锚点：package-current / release-snapshot 一次
 # 构建 Web 产物后，多平台循环复用同一份；源码或 package 变化时自动重建。
 $(WEBUI_STAMP): $(WEBUI_SRC)
+	mkdir -p $(DIST_DIR)
 	cd web && npm ci --ignore-scripts && npm run build
-	@touch $@
+	@test -s web/console/dist/index.html && test -s platform/ui/index.html
+	@touch "$@"
 
 build-console: $(WEBUI_STAMP)
 	mkdir -p $(DIST_DIR)
@@ -36,15 +52,15 @@ smoke-console: build-console
 smoke-recovery: build build-platform
 	python3 scripts/smoke-recovery.py
 
-check-product: check-docs vet test race test-platform build-console build-platform-web
-	python3 scripts/smoke-platform.py
+check-product: check-docs vet test race test-platform
+	$(MAKE) build-console build-platform-web
+	python3 scripts/smoke-platform.py --expect-web
 	python3 scripts/smoke-console.py
 	python3 scripts/smoke-recovery.py
 
 GO ?= go
 BINARY ?= xrouter
 CONFIG ?= config.example.json
-DIST_DIR ?= dist
 PACKAGE_DIR ?= $(DIST_DIR)/packages
 CGO_ENABLED ?= 0
 GOOS ?= $(shell $(GO) env GOOS)
@@ -59,8 +75,6 @@ ifeq ($(GOOS),windows)
 BIN_EXT := .exe
 endif
 PACKAGE_NAME := xrouter_$(VERSION)_$(GOOS)_$(GOARCH)
-WEBUI_STAMP := $(DIST_DIR)/.webui-built
-WEBUI_SRC := web/package.json web/package-lock.json $(shell find web/src -type f 2>/dev/null)
 
 run:
 	$(GO) run . -config $(CONFIG)
