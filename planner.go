@@ -732,7 +732,7 @@ func (p *PurePlanner) compileMoVPlan(plan *TypedPlan, route RouteConfig, models 
 		// Observer 是 posthoc 后台旁路（独立 background 预算），不进 essential 上界。
 		add("primary", "invoke", firstAvailable(route.Target, route.Candidates, []string{route.Aggregator}), "essential", nil)
 	case "hedged_race_v1":
-		// 上界 = 主尝试 + 全部备用（阈值到或主失败后都会派发）。
+		// 上界为主尝试加全部备用，备用只在阈值到达后才有资格启动。
 		targets := uniqueStrings(route.Race.Targets)
 		if len(targets) == 0 {
 			targets = uniqueStrings(append(append([]string{}, route.Candidates...), route.Target))
