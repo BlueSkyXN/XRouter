@@ -23,6 +23,9 @@ func (s *Server) handleMoAChat(w http.ResponseWriter, r *http.Request, body map[
 		return
 	}
 	res, err := s.executeMoAChat(r.Context(), r, body, decision)
+	if writeRequestDeadline(w, r) {
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "moa_error", err.Error())
 		return
@@ -54,6 +57,9 @@ func (s *Server) handleMoAResponses(w http.ResponseWriter, r *http.Request, body
 		return
 	}
 	chatRes, err := s.executeMoAChat(r.Context(), r, chatBody, decision)
+	if writeRequestDeadline(w, r) {
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "moa_error", err.Error())
 		return

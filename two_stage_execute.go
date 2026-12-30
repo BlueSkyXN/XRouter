@@ -227,17 +227,7 @@ func (s *Server) handleTwoStageStream(w http.ResponseWriter, r *http.Request, bo
 	var last UpstreamResult
 	shadowsLaunched := false
 	failedDomain := ""
-	fail := func() {
-		if last.Body != nil && last.Status > 0 {
-			s.writeUpstreamResult(w, decision, last)
-			return
-		}
-		if last.Err != nil {
-			writeError(w, http.StatusBadGateway, "upstream_error", last.Err.Error())
-			return
-		}
-		writeError(w, http.StatusBadGateway, "upstream_error", "all upstreams failed")
-	}
+attempts:
 	for i := range plan.Nodes {
 		n := &plan.Nodes[i]
 		if n.NodeID != "primary" && n.NodeType != "fallback" {
@@ -246,7 +236,7 @@ func (s *Server) handleTwoStageStream(w http.ResponseWriter, r *http.Request, bo
 		tried := map[string]bool{}
 		for {
 			if r.Context().Err() != nil {
-				return
+				break attempts
 			}
 			// 流式不做协议降级：只尝试真正支持当前协议的目标。
 			targetName := s.pickAutoTarget(plan, n, kind, body, r, tried, func(t ResolvedTarget, e ResolvedEndpoint) bool {
@@ -259,7 +249,7 @@ func (s *Server) handleTwoStageStream(w http.ResponseWriter, r *http.Request, bo
 			if err != nil {
 				tried[targetName] = true
 				if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
-					return
+					break attempts
 				}
 				continue
 			}
@@ -280,12 +270,11 @@ func (s *Server) handleTwoStageStream(w http.ResponseWriter, r *http.Request, bo
 				return
 			}
 			if res.Status > 0 && !retryableStatus(res.Status) {
-				fail()
-				return
+				break attempts
 			}
 			tried[targetName] = true
 			failedDomain = s.targetFailureDomain(targetName)
 		}
 	}
-	fail()
+	s.writeStreamFailure(w, r, decision, last)
 }
