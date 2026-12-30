@@ -611,15 +611,10 @@ func (s *Server) movBestOfNV2(ctx context.Context, r *http.Request, body map[str
 	return s.callWithFallback(ctx, aggBody, d, APIChat, withFlowNode(r, "majority_escalation", "reducer")), nil
 }
 
-// movHedgedRace 是 hedged 竞速（F10）：只派发一个主尝试；只有主尝试在
-// hedge_threshold_ms 内未完成才启动备用（每个备用仍计入请求预算）。先完成者
-// 胜出，落选尝试取消并释放资源；提交后不换 writer。
+// hedge_threshold_ms 是备用的最早启动时间。主尝试提前结束也不能跳过阈值，
+// 达到阈值后还要等到有空闲并行槽位才派发下一项。
 func (s *Server) movHedgedRace(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
 	route := decision.Route
-	threshold := route.HedgeThresholdMS
-	if threshold <= 0 {
-		threshold = 750
-	}
 	targets := uniqueStrings(route.Race.Targets)
 	if len(targets) == 0 {
 		targets = uniqueStrings(append(append([]string{}, route.Candidates...), route.Target))
@@ -627,54 +622,62 @@ func (s *Server) movHedgedRace(ctx context.Context, r *http.Request, body map[st
 	if len(targets) == 0 {
 		return UpstreamResult{}, fmt.Errorf("hedged_race_v1 requires targets/candidates")
 	}
-	primary, backups := targets[0], targets[1:]
+	limit, parallel := s.scheduler.raceLimits(scheduleID(ctx), len(targets), route.Parallelism)
+	if limit == 0 {
+		return UpstreamResult{}, ErrRequestBudget
+	}
 	raceCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	type hedgeResult struct {
-		Target string
-		Att    raceAttempt
+	results := make(chan raceAttempt, parallel)
+	next, active, allowed := 0, 0, 1
+	defer func() {
+		cancel()
+		// 返回前收齐已启动尝试的终态，避免取消后仍有租约或日志悬挂。
+		for active > 0 {
+			<-results
+			active--
+		}
+	}()
+	var hedge <-chan time.Time
+	if limit > 1 {
+		timer := time.NewTimer(hedgeDelay(route))
+		defer timer.Stop()
+		hedge = timer.C
 	}
-	results := make(chan hedgeResult, 1+len(backups))
-	run := func(name string, index int) {
-		p := racePlan{Target: name, Replica: 1}
-		att := s.runOneRaceAttempt(raceCtx, r, body, route, decision.RouteName+"/hedged", index, p)
-		results <- hedgeResult{Target: name, Att: att}
-	}
-	go run(primary, 0)
-	hedgesStarted := false
-	timer := time.NewTimer(time.Duration(threshold) * time.Millisecond)
-	defer timer.Stop()
-	received, expected := 0, 1
-	for received < expected {
+	for {
+		for next < allowed && active < parallel && ctx.Err() == nil {
+			index := next
+			next++
+			active++
+			go func() {
+				p := racePlan{Target: targets[index], Replica: 1}
+				results <- s.runOneRaceAttempt(raceCtx, r, body, route, decision.RouteName+"/hedged", index, p)
+			}()
+		}
+		if err := ctx.Err(); err != nil {
+			return UpstreamResult{}, err
+		}
+		if active == 0 && hedge == nil {
+			return UpstreamResult{}, fmt.Errorf("hedged_race_v1 produced no acceptable result")
+		}
 		select {
-		case res := <-results:
-			received++
-			if res.Att.Succeeded && !raceLooksDegraded(res.Att.Metrics, route.Race) {
-				res.Att.Result.Body = addRaceMetadata(res.Att.Result.Body, decision.RouteName, res.Att, []raceAttempt{res.Att}, route.Race)
-				return res.Att.Result, nil
+		case att := <-results:
+			active--
+			if att.Succeeded && !raceLooksDegraded(att.Metrics, route.Race) {
+				att.Result.Body = addRaceMetadata(att.Result.Body, decision.RouteName, att, []raceAttempt{att}, route.Race)
+				return att.Result, nil
 			}
-			// 主尝试已失败：若还有备用未启动，立即启动而不是等阈值。
-			if !hedgesStarted && len(backups) > 0 {
-				hedgesStarted = true
-				expected += len(backups)
-				for i, backup := range backups {
-					go run(backup, i+1)
+			if att.Result.Status >= 300 && !retryableStatus(att.Result.Status) {
+				allowed, hedge = next, nil
+				if active == 0 {
+					return att.Result, nil
 				}
 			}
-		case <-timer.C:
-			if !hedgesStarted && len(backups) > 0 {
-				hedgesStarted = true
-				expected += len(backups)
-				for i, backup := range backups {
-					go run(backup, i+1)
-				}
-			}
+		case <-hedge:
+			allowed, hedge = limit, nil
 		case <-ctx.Done():
 			return UpstreamResult{}, ctx.Err()
 		}
 	}
-	// 全部尝试已收集但无一 pass：按 Guard 三态挑选（unknown 不假通过）。
-	return UpstreamResult{}, fmt.Errorf("hedged_race_v1 produced no acceptable result")
 }
 
 // movJudgeAfterRace 在 race 完成后用 Judge 对成功候选做一次 probe 裁决（F10）：

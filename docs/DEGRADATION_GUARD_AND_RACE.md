@@ -206,7 +206,7 @@ flowchart TD
 
 ## 8. 策略五：hedged_race_v1
 
-先发主尝试，`hedge_threshold_ms` 默认 750 毫秒。流式备选最早在阈值到达时启动，主尝试先通过首事件检查则停止计时。即使主尝试提前返回可重试错误，也要等到阈值才发起流式备选。非流式主尝试失败时沿用立即启动备选的行为。
+先发主尝试，`hedge_threshold_ms` 默认 750 毫秒。流式和非流式备用都要等到阈值且有空闲并行槽位才能启动，即使主尝试提前返回可重试错误。路由 `parallelism`、服务并发和剩余调用预算同时生效。主尝试提前通过检查便直接返回，取消请求后停止派发。
 
 ```mermaid
 sequenceDiagram
@@ -219,7 +219,7 @@ sequenceDiagram
     alt primary acceptable before hedge_delay
         P-->>X: answer
         X-->>U: answer
-    else timeout or degraded signal
+    else threshold reached and capacity available
         X->>H: hedge attempt
         P-->>X: primary answer
         H-->>X: hedge answer

@@ -9,9 +9,32 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
+
+func hedgeDelay(route RouteConfig) time.Duration {
+	if route.HedgeThresholdMS <= 0 {
+		return 750 * time.Millisecond
+	}
+	return time.Duration(min(int64(route.HedgeThresholdMS), math.MaxInt64/int64(time.Millisecond))) * time.Millisecond
+}
+
+// 与流式共用派发上界。不能把超出并发额度的备用先排进调度器，否则胜者释放
+// 租约和协调者收到结果之间，排队的备用仍可能获得派发机会。
+func (us *UpstreamScheduler) raceLimits(id string, targets, parallel int) (int, int) {
+	parallel = effectiveParallelism(parallel, targets)
+	if id == "" {
+		return targets, parallel
+	}
+	us.mu.RLock()
+	defer us.mu.RUnlock()
+	if b := us.requests[id]; b != nil {
+		return min(targets, b.maxCalls-b.calls), min(parallel, b.maxParallel)
+	}
+	return 0, 0
+}
 
 type raceAttempt struct {
 	Index     int
