@@ -6,10 +6,14 @@ import (
 	"time"
 )
 
-// 只保留有界的当前 SSE 行和 usage，不缓存回答，不改变转发字节。
+// 逐行收集当前 SSE 事件，空行才提交观测。转发仍直接读取上游原始字节。
 type streamUsageCapture struct {
 	line           []byte
+	data           []byte
 	overflow       bool
+	skipEvent      bool
+	namedError     bool
+	afterCR        bool
 	usage          json.RawMessage
 	responseStatus string
 	start          time.Time // 请求起点；首个 data: 事件与它的差即 TTFT
@@ -24,8 +28,17 @@ func newStreamUsageCapture(start time.Time) *streamUsageCapture {
 
 func (c *streamUsageCapture) Write(p []byte) (int, error) {
 	for _, b := range p {
-		if b == '\n' {
-			if !c.overflow {
+		if c.afterCR {
+			c.afterCR = false
+			if b == '\n' {
+				continue
+			}
+		}
+		if b == '\n' || b == '\r' {
+			c.afterCR = b == '\r'
+			if c.overflow {
+				c.skipEvent = true
+			} else {
 				c.parseLine()
 			}
 			c.line = c.line[:0]
@@ -33,7 +46,7 @@ func (c *streamUsageCapture) Write(p []byte) (int, error) {
 			continue
 		}
 		if !c.overflow {
-			if len(c.line) < 64<<10 {
+			if len(c.line) < maxFirstStreamEvent {
 				c.line = append(c.line, b)
 			} else {
 				c.overflow = true
@@ -44,14 +57,42 @@ func (c *streamUsageCapture) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 func (c *streamUsageCapture) parseLine() {
-	line := bytes.TrimSpace(c.line)
-	if !bytes.HasPrefix(line, []byte("data:")) {
+	if len(c.line) == 0 {
+		if !c.skipEvent && len(c.data) > 0 {
+			c.parseEvent(c.data)
+		}
+		c.data = c.data[:0]
+		c.skipEvent, c.namedError = false, false
 		return
 	}
-	if c.firstEvent.IsZero() {
-		c.firstEvent = time.Now()
+	if c.skipEvent {
+		return
 	}
-	line = bytes.TrimSpace(line[5:])
+	field, value, _ := bytes.Cut(c.line, []byte(":"))
+	value = bytes.TrimPrefix(value, []byte(" "))
+	switch string(field) {
+	case "event":
+		c.namedError = string(value) == "error"
+	case "data":
+		if c.firstEvent.IsZero() {
+			c.firstEvent = time.Now()
+		}
+		if len(c.data)+len(value)+1 > maxFirstStreamEvent {
+			c.skipEvent = true
+			return
+		}
+		c.data = append(c.data, value...)
+		c.data = append(c.data, '\n')
+	}
+}
+
+func (c *streamUsageCapture) parseEvent(data []byte) {
+	if c.namedError {
+		c.streamError = true
+	}
+	if bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
+		return
+	}
 	var event struct {
 		Type     string          `json:"type"`
 		Error    json.RawMessage `json:"error"`
@@ -61,14 +102,14 @@ func (c *streamUsageCapture) parseLine() {
 			Status string          `json:"status"`
 		} `json:"response"`
 	}
-	if json.Unmarshal(line, &event) != nil {
+	if json.Unmarshal(data, &event) != nil {
 		return
 	}
 	if event.Type == "error" || (len(event.Error) != 0 && !bytes.Equal(event.Error, []byte("null"))) {
 		c.streamError = true
 	}
 	if c.observer != nil {
-		c.observer.observe(line, event.Type)
+		c.observer.observe(data, event.Type)
 	}
 	if status := terminalResponseStatus(event.Response.Status); status != "" && event.Type == "response."+status {
 		c.responseStatus = status

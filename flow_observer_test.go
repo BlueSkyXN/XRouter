@@ -146,6 +146,42 @@ func TestStreamShadowManagedBudgetAndFailure(t *testing.T) {
 	}
 }
 
+func TestStreamActorMultilineFailureStopsObserver(t *testing.T) {
+	for _, tc := range []struct {
+		kind         APIKind
+		wire, status string
+	}{
+		{APIChat, streamChatStart + "data: {\r\n: keepalive\r\ndata: \"error\":{\"message\":\"late\"},\r\ndata: \"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3}}\r\n\r\n", ""},
+		{APIResponses, streamResponseStart + "event: response.failed\ndata: {\"type\":\"response.failed\",\ndata: \"response\":{\"status\":\"failed\",\ndata: \"usage\":{\"input_tokens\":2,\"output_tokens\":3}}}\n\n", "failed"},
+	} {
+		t.Run(string(tc.kind), func(t *testing.T) {
+			route := RouteConfig{Type: "mov", Flow: "dual_path_tool_acting_v2", Target: "actor", ShadowTargets: []string{"observer"}}
+			s, calls := managedStreamFixture(t, route, map[string]APIKind{"actor": tc.kind, "observer": tc.kind}, ServiceSpec{MaxCalls: 2}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				io.WriteString(w, tc.wire)
+			}))
+			path := "/v1/chat/completions"
+			body := map[string]any{"model": "flow", "stream": true, "messages": []any{}}
+			if tc.kind == APIResponses {
+				path = "/v1/responses"
+				delete(body, "messages")
+				body["input"] = "question"
+			}
+			w := httptest.NewRecorder()
+			s.routes().ServeHTTP(w, signedManagedRequest(t, s, path, body, nil))
+			reviewWait(t, func() bool { return s.scheduler.Stats()["active_requests"] == 0 })
+			page, err := s.journal.Read(0, 20)
+			if w.Code != 200 || w.Body.String() != tc.wire || calls.Load() != 1 || err != nil || len(page.Records) != 2 {
+				t.Fatalf("status=%d calls=%d records=%d err=%v wire=%q", w.Code, calls.Load(), len(page.Records), err, w.Body.String())
+			}
+			final := page.Records[1]
+			if final.Phase != "completed" || final.ResponseStatus != tc.status || final.TotalTokens == nil || *final.TotalTokens != 5 {
+				t.Fatalf("lost generation outcome or usage: %+v", final)
+			}
+		})
+	}
+}
+
 func TestActorResponsesSingleOwnerAcrossTurns(t *testing.T) {
 	for _, native := range []bool{false, true} {
 		t.Run(fmt.Sprintf("native=%t", native), func(t *testing.T) {

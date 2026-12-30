@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -99,6 +101,9 @@ func (s *Server) handleMoVResponses(w http.ResponseWriter, r *http.Request, body
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "responses_wrap_error", err.Error())
 		return
+	}
+	if chatRes.judgeDegradation != "" {
+		wrapped = attachXRouterMetadata(wrapped, map[string]any{"degrade_reason": chatRes.judgeDegradation})
 	}
 	wrappedResult := UpstreamResult{TargetName: chatRes.TargetName, Target: chatRes.Target, Status: http.StatusOK, Headers: map[string]string{"Content-Type": "application/json"}, Body: wrapped, Duration: chatRes.Duration}
 	wrappedResult.Headers["x-xrouter-responses-shim"] = "true"
@@ -503,7 +508,7 @@ func (s *Server) movCascadeBudgetV2(ctx context.Context, r *http.Request, body m
 
 // movBestOfNV2 是自适应 Best-of-N 的新版契约（F04）：首批 sample_min（默认 3），
 // 无严格多数再补 2 个；每个采样独立 attempt，不重复采旧样本；
-// 结构化 normalizer（JSON 规范化/文本空白归一）判定多数。
+// 按精确十进制数、JSON 结构或空白归一的文本判定多数。
 func (s *Server) movBestOfNV2(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
 	route := decision.Route
 	target := firstNonEmpty(route.Target, route.Aggregator)
@@ -523,6 +528,15 @@ func (s *Server) movBestOfNV2(ctx context.Context, r *http.Request, body map[str
 	if nMin < 1 || nMax < nMin || nMax > 16 {
 		return UpstreamResult{}, fmt.Errorf("best_of_n_v2 requires 1 <= sample_min <= sample_max <= 16")
 	}
+	// 先应用现有采样默认值的优先级。只在派生样本中调整多样性，汇总仍用原请求。
+	sampleBase := cloneTopLevelJSONMap(body)
+	if t, ok := s.targetByName(target); ok {
+		for _, key := range []string{"temperature", "top_p"} {
+			if _, set := sampleBase[key]; !set && t.ExtraBody[key] != nil {
+				sampleBase[key] = t.ExtraBody[key]
+			}
+		}
+	}
 	sample := func(offset, batch int) []referenceOutput {
 		out := make([]referenceOutput, batch)
 		var wg sync.WaitGroup
@@ -539,8 +553,8 @@ func (s *Server) movBestOfNV2(ctx context.Context, r *http.Request, body map[str
 					return
 				}
 				defer func() { <-sem }()
-				// 独立采样：diversity 参数按采样序号分布，不复制同一请求。
-				sampleBody := buildReferenceBody(body, route, i)
+				sampleBody := buildReferenceBody(sampleBase, route, offset+i)
+				applySamplingDiversity(sampleBody, offset+i)
 				req := withFlowNode(r, fmt.Sprintf("sample_%d", offset+i), "sample")
 				res := s.callTargetWithLease(ctx, target, APIChat, sampleBody, req, WorkClassEssential)
 				s.metrics.RecordResult(ctx, decision.RouteName+"/sample", target, res)
@@ -623,15 +637,10 @@ func (s *Server) movBestOfNV2(ctx context.Context, r *http.Request, body map[str
 	return s.callWithFallback(ctx, aggBody, d, APIChat, withFlowNode(r, "majority_escalation", "reducer")), nil
 }
 
-// movHedgedRace 是 hedged 竞速（F10）：只派发一个主尝试；只有主尝试在
-// hedge_threshold_ms 内未完成才启动备用（每个备用仍计入请求预算）。先完成者
-// 胜出，落选尝试取消并释放资源；提交后不换 writer。
+// hedge_threshold_ms 是备用的最早启动时间。主尝试提前结束也不能跳过阈值，
+// 达到阈值后还要等到有空闲并行槽位才派发下一项。
 func (s *Server) movHedgedRace(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
 	route := decision.Route
-	threshold := route.HedgeThresholdMS
-	if threshold <= 0 {
-		threshold = 750
-	}
 	targets := uniqueStrings(route.Race.Targets)
 	if len(targets) == 0 {
 		targets = uniqueStrings(append(append([]string{}, route.Candidates...), route.Target))
@@ -639,58 +648,66 @@ func (s *Server) movHedgedRace(ctx context.Context, r *http.Request, body map[st
 	if len(targets) == 0 {
 		return UpstreamResult{}, fmt.Errorf("hedged_race_v1 requires targets/candidates")
 	}
-	primary, backups := targets[0], targets[1:]
+	limit, parallel := s.scheduler.raceLimits(scheduleID(ctx), len(targets), route.Parallelism)
+	if limit == 0 {
+		return UpstreamResult{}, ErrRequestBudget
+	}
 	raceCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	type hedgeResult struct {
-		Target string
-		Att    raceAttempt
+	results := make(chan raceAttempt, parallel)
+	next, active, allowed := 0, 0, 1
+	defer func() {
+		cancel()
+		// 返回前收齐已启动尝试的终态，避免取消后仍有租约或日志悬挂。
+		for active > 0 {
+			<-results
+			active--
+		}
+	}()
+	var hedge <-chan time.Time
+	if limit > 1 {
+		timer := time.NewTimer(hedgeDelay(route))
+		defer timer.Stop()
+		hedge = timer.C
 	}
-	results := make(chan hedgeResult, 1+len(backups))
-	run := func(name string, index int) {
-		p := racePlan{Target: name, Replica: 1}
-		att := s.runOneRaceAttempt(raceCtx, r, body, route, decision.RouteName+"/hedged", index, p)
-		results <- hedgeResult{Target: name, Att: att}
-	}
-	go run(primary, 0)
-	hedgesStarted := false
-	timer := time.NewTimer(time.Duration(threshold) * time.Millisecond)
-	defer timer.Stop()
-	received, expected := 0, 1
-	for received < expected {
+	for {
+		for next < allowed && active < parallel && ctx.Err() == nil {
+			index := next
+			next++
+			active++
+			go func() {
+				p := racePlan{Target: targets[index], Replica: 1}
+				results <- s.runOneRaceAttempt(raceCtx, r, body, route, decision.RouteName+"/hedged", index, p)
+			}()
+		}
+		if err := ctx.Err(); err != nil {
+			return UpstreamResult{}, err
+		}
+		if active == 0 && hedge == nil {
+			return UpstreamResult{}, fmt.Errorf("hedged_race_v1 produced no acceptable result")
+		}
 		select {
-		case res := <-results:
-			received++
-			if res.Att.Succeeded && !raceLooksDegraded(res.Att.Metrics, route.Race) {
-				res.Att.Result.Body = addRaceMetadata(res.Att.Result.Body, decision.RouteName, res.Att, []raceAttempt{res.Att}, route.Race)
-				return res.Att.Result, nil
+		case att := <-results:
+			active--
+			if att.Succeeded && !raceLooksDegraded(att.Metrics, route.Race) {
+				att.Result.Body = addRaceMetadata(att.Result.Body, decision.RouteName, att, []raceAttempt{att}, route.Race)
+				return att.Result, nil
 			}
-			// 主尝试已失败：若还有备用未启动，立即启动而不是等阈值。
-			if !hedgesStarted && len(backups) > 0 {
-				hedgesStarted = true
-				expected += len(backups)
-				for i, backup := range backups {
-					go run(backup, i+1)
+			if att.Result.Status >= 300 && !retryableStatus(att.Result.Status) {
+				allowed, hedge = next, nil
+				if active == 0 {
+					return att.Result, nil
 				}
 			}
-		case <-timer.C:
-			if !hedgesStarted && len(backups) > 0 {
-				hedgesStarted = true
-				expected += len(backups)
-				for i, backup := range backups {
-					go run(backup, i+1)
-				}
-			}
+		case <-hedge:
+			allowed, hedge = limit, nil
 		case <-ctx.Done():
 			return UpstreamResult{}, ctx.Err()
 		}
 	}
-	// 全部尝试已收集但无一 pass：按 Guard 三态挑选（unknown 不假通过）。
-	return UpstreamResult{}, fmt.Errorf("hedged_race_v1 produced no acceptable result")
 }
 
 // movJudgeAfterRace 在 race 完成后用 Judge 对成功候选做一次 probe 裁决（F10）：
-// Judge 计 enhancement 租约与 probe 预算；裁决失败/低置信弃权回退 race 原排名。
+// Judge 计 enhancement 租约与总调用预算，裁决失败或置信度不足时回退 Race 原排名。
 func (s *Server) movJudgeAfterRace(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
 	route := decision.Route
 	if strings.TrimSpace(route.Race.Selection) == "" {
@@ -728,28 +745,13 @@ func (s *Server) movJudgeAfterRace(ctx context.Context, r *http.Request, body ma
 	inheritProviderAPIKeys(judgeBody, body)
 	judgeRes := s.callTargetWithLease(ctx, judgeTarget, APIChat, judgeBody, withFlowNode(r, "judge", "judge"), WorkClassEnhancement)
 	s.metrics.RecordResult(ctx, decision.RouteName+"/judge-after", judgeTarget, judgeRes)
-	if judgeRes.Err != nil || judgeRes.Status < 200 || judgeRes.Status >= 300 {
-		return res, nil // 弃权：保留 race 排名
+	index, reason := judgeSelection(judgeRes, letters[:min(len(letters), len(successes))])
+	if reason != "" {
+		return s.judgeFallback(r, res, reason), nil
 	}
-	var obj map[string]any
-	if err := json.Unmarshal(judgeRes.Body, &obj); err != nil {
-		return res, nil
-	}
-	var parsed struct {
-		Pick       string  `json:"pick"`
-		Confidence float64 `json:"confidence"`
-	}
-	if err := json.Unmarshal([]byte(extractChatText(obj)), &parsed); err != nil || parsed.Confidence < 0.5 {
-		return res, nil
-	}
-	for i := range successes {
-		if i < len(letters) && letters[i] == parsed.Pick {
-			winner := successes[i]
-			winner.Result.Body = addRaceMetadata(winner.Result.Body, decision.RouteName, winner, attempts, route.Race)
-			return winner.Result, nil
-		}
-	}
-	return res, nil
+	winner := successes[index]
+	winner.Result.Body = addRaceMetadata(winner.Result.Body, decision.RouteName, winner, attempts, route.Race)
+	return winner.Result, nil
 }
 
 // movDualPathToolActingV2 是双路径工具执行的新版契约（F11）：Actor 是唯一
@@ -778,10 +780,9 @@ func (s *Server) movParallelJudgeSelectV2(ctx context.Context, r *http.Request, 
 	route.References = candidates
 	refs := s.collectReferences(ctx, r, body, route, decision.RouteName+"/judge-select-v2")
 	// 固定基础排名：候选配置顺序中第一个成功者；不依赖完成时序。
-	base := firstUsableReference(refs)
 	successes := make([]referenceOutput, 0, len(refs))
 	for _, ref := range refs {
-		if ref.Err == "" && strings.TrimSpace(ref.Text) != "" {
+		if ref.Err == "" && ref.Result != nil && strings.TrimSpace(ref.Text) != "" {
 			successes = append(successes, ref)
 		}
 	}
@@ -791,7 +792,7 @@ func (s *Server) movParallelJudgeSelectV2(ctx context.Context, r *http.Request, 
 	judgeTarget := firstNonEmpty(route.Judge.Target, route.Aggregator)
 	if judgeTarget == "" {
 		// 无 Judge：按固定基础排名选择，记录原因。
-		return s.selectedReferenceResult(base, decision, "judge_degraded:no_target")
+		return s.judgeFallback(r, *successes[0].Result, "judge_degraded:no_target"), nil
 	}
 	// 匿名稳定编号：Judge 只看到 Candidate A/B/C...，看不到 target 身份。
 	letters := []string{"A", "B", "C", "D", "E", "F", "G", "H"}
@@ -812,55 +813,46 @@ func (s *Server) movParallelJudgeSelectV2(ctx context.Context, r *http.Request, 
 	inheritProviderAPIKeys(judgeBody, body)
 	judgeRes := s.callTargetWithLease(ctx, judgeTarget, APIChat, judgeBody, withFlowNode(r, "judge", "judge"), WorkClassEnhancement)
 	s.metrics.RecordResult(ctx, decision.RouteName+"/judge", judgeTarget, judgeRes)
-	pick := ""
-	confidence := 0.0
-	if judgeRes.Err == nil && judgeRes.Status >= 200 && judgeRes.Status < 300 {
-		var obj map[string]any
-		if err := json.Unmarshal(judgeRes.Body, &obj); err == nil {
-			var parsed struct {
-				Pick       string  `json:"pick"`
-				Confidence float64 `json:"confidence"`
-			}
-			// two_stage_v1 Judge 同款严格整体解析：混杂文本不接受。
-			if err := json.Unmarshal([]byte(extractChatText(obj)), &parsed); err == nil && parsed.Pick != "" {
-				if parsed.Confidence < 0.5 {
-					return s.selectedReferenceResult(base, decision, "judge_degraded:low_confidence")
-				}
-				for i := range successes {
-					if i < len(letters) && letters[i] == parsed.Pick {
-						pick = parsed.Pick
-						confidence = parsed.Confidence
-						break
-					}
-				}
-				if pick == "" {
-					return s.selectedReferenceResult(base, decision, "judge_degraded:unknown_pick")
-				}
-			}
-		}
+	index, reason := judgeSelection(judgeRes, letters[:min(len(letters), len(successes))])
+	if reason != "" {
+		return s.judgeFallback(r, *successes[0].Result, reason), nil
 	}
-	if pick == "" {
-		return s.selectedReferenceResult(base, decision, "judge_degraded:call_failed")
-	}
-	_ = confidence
-	for i := range successes {
-		if i < len(letters) && letters[i] == pick {
-			return s.selectedReferenceResult(successes[i], decision, "")
-		}
-	}
-	return s.selectedReferenceResult(base, decision, "judge_degraded:unknown_pick")
+	return *successes[index].Result, nil
 }
 
-// selectedReferenceResult 返回被选参考的原始完成；degraded 非空时附加 xrouter 元数据。
-func (s *Server) selectedReferenceResult(ref referenceOutput, decision RouteDecision, degraded string) (UpstreamResult, error) {
-	if ref.Result != nil {
-		res := *ref.Result
-		if degraded != "" {
-			res.Body = addXRouterBodyMetadata(res.Body, decision.RouteName, res.TargetName, res.Target.Model)
-		}
-		return res, nil
+// 只在实际展示给 Judge 的成功候选中选取。整体解码失败时不从说明文字猜答案。
+func judgeSelection(judge UpstreamResult, letters []string) (int, string) {
+	if judge.Err != nil || judge.Status < 200 || judge.Status >= 300 {
+		return -1, "judge_degraded:call_failed"
 	}
-	return syntheticChatResult(ref.Target, ref.Model, ref.Text, decision.RouteName), nil
+	var obj map[string]any
+	var parsed struct {
+		Pick       string   `json:"pick"`
+		Confidence *float64 `json:"confidence"`
+	}
+	if json.Unmarshal(judge.Body, &obj) != nil || json.Unmarshal([]byte(extractChatText(obj)), &parsed) != nil ||
+		parsed.Pick == "" || parsed.Confidence == nil || *parsed.Confidence < 0 || *parsed.Confidence > 1 {
+		return -1, "judge_degraded:invalid_response"
+	}
+	if *parsed.Confidence < 0.5 {
+		return -1, "judge_degraded:low_confidence"
+	}
+	for i, letter := range letters {
+		if letter == parsed.Pick {
+			return i, ""
+		}
+	}
+	return -1, "judge_degraded:unknown_pick"
+}
+
+func (s *Server) judgeFallback(r *http.Request, selected UpstreamResult, reason string) UpstreamResult {
+	selected.judgeDegradation = reason
+	selected.Body = attachXRouterMetadata(selected.Body, map[string]any{"degrade_reason": reason})
+	event := NewEvaluationEvent(requestIDFromContext(r), "judge_select", selected.TargetName)
+	event.PlanID, event.Reason = requestTrace(r).planID, reason
+	event.Metadata = map[string]any{"result_id": selected.attemptID}
+	s.emitEvent(event)
+	return selected
 }
 
 // movMapReduceSpecialists 是真正的 Map-Reduce（F02）：拆分器把请求拆成
@@ -913,7 +905,7 @@ func (s *Server) movMapReduceSpecialists(ctx context.Context, r *http.Request, b
 		if strings.TrimSpace(st.Task) == "" {
 			return UpstreamResult{}, fmt.Errorf("map_reduce subtask %q has an empty task", st.ID)
 		}
-		key := consistencyKey(st.Task)
+		key := answerKey(st.Task, false)
 		if seenTasks[key] {
 			return UpstreamResult{}, fmt.Errorf("map_reduce subtask %q duplicates another subtask", st.ID)
 		}
@@ -1042,7 +1034,7 @@ func (s *Server) movBestOfN(ctx context.Context, r *http.Request, body map[strin
 			continue
 		}
 		usable++
-		key := consistencyKey(ref.Text)
+		key := answerKey(ref.Text, false)
 		counts[key]++
 		if counts[key] > bestCount {
 			best = i
@@ -1378,15 +1370,64 @@ func nthAvailable(n int, lists ...[]string) string {
 	return ""
 }
 
-// Exact JSON structural equality or whitespace-normalized text, not semantic
-// equivalence. Numeric strings and differently worded answers remain distinct.
-func consistencyKey(text string) string {
+func consistencyKey(text string) string { return answerKey(text, true) }
+
+// v1 一致性和 Map-Reduce 任务去重继续保留数字的原始表示。只有 v2 投票归一数值。
+func answerKey(text string, numeric bool) string {
 	var value any
 	dec := json.NewDecoder(strings.NewReader(strings.TrimSpace(text)))
 	dec.UseNumber()
 	if json.Valid([]byte(text)) && dec.Decode(&value) == nil {
+		if numeric {
+			value = normalizeAnswerNumbers(value)
+		}
 		raw, _ := json.Marshal(value)
 		return "json:" + string(raw)
 	}
 	return "text:" + strings.Join(strings.Fields(text), " ")
+}
+
+func normalizeAnswerNumbers(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		for k, item := range v {
+			v[k] = normalizeAnswerNumbers(item)
+		}
+	case []any:
+		for i, item := range v {
+			v[i] = normalizeAnswerNumbers(item)
+		}
+	case json.Number:
+		return normalizedDecimal(v)
+	}
+	return value
+}
+
+// 保留有效数字和十进制指数，不经过 float64，也不按指数展开大整数。
+// 指数无法安全表示时保留原数，避免把不同答案误归为一组。
+func normalizedDecimal(n json.Number) json.Number {
+	mantissa := n.String()
+	var exponent int64
+	if i := strings.IndexAny(mantissa, "eE"); i >= 0 {
+		power, err := strconv.ParseInt(mantissa[i+1:], 10, 64)
+		if err != nil {
+			return n
+		}
+		mantissa, exponent = mantissa[:i], power
+	}
+	sign := ""
+	if strings.HasPrefix(mantissa, "-") {
+		sign, mantissa = "-", mantissa[1:]
+	}
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	digits := strings.TrimLeft(whole+fraction, "0")
+	if digits == "" {
+		return "0"
+	}
+	coefficient := strings.TrimRight(digits, "0")
+	shift := int64(len(digits) - len(coefficient) - len(fraction))
+	if (shift > 0 && exponent > math.MaxInt64-shift) || (shift < 0 && exponent < math.MinInt64-shift) {
+		return n
+	}
+	return json.Number(sign + coefficient + "e" + strconv.FormatInt(exponent+shift, 10))
 }

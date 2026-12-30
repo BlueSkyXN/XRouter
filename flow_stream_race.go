@@ -34,7 +34,7 @@ func validateStreamRace(route RouteConfig, body map[string]any, kind APIKind) er
 
 func (s *Server) streamRace(w http.ResponseWriter, r *http.Request, body map[string]any, kind APIKind, plan *TypedPlan) UpstreamResult {
 	ctx := r.Context()
-	limit := min(len(plan.Nodes), s.scheduler.RemainingCalls(scheduleID(ctx)))
+	limit, parallel := s.scheduler.raceLimits(scheduleID(ctx), len(plan.Nodes), plan.MaxParallel)
 	if limit <= 0 {
 		return UpstreamResult{Err: ErrRequestBudget}
 	}
@@ -69,11 +69,7 @@ func (s *Server) streamRace(w http.ResponseWriter, r *http.Request, body map[str
 	var hedge <-chan time.Time
 	if plan.FlowID == "hedged_race_v1" && limit > 1 {
 		allowed = 1
-		delay := plan.Route.HedgeThresholdMS
-		if delay <= 0 {
-			delay = 750
-		}
-		timer := time.NewTimer(time.Duration(delay) * time.Millisecond)
+		timer := time.NewTimer(hedgeDelay(*plan.Route))
 		defer timer.Stop()
 		hedge = timer.C
 	}
@@ -84,7 +80,7 @@ func (s *Server) streamRace(w http.ResponseWriter, r *http.Request, body map[str
 	bestRank, bestIndex := 0, limit
 selectWriter:
 	for ctx.Err() == nil {
-		for next < allowed && len(active) < plan.MaxParallel && ctx.Err() == nil {
+		for next < allowed && len(active) < parallel && ctx.Err() == nil {
 			start(next)
 			next++
 		}

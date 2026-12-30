@@ -124,6 +124,14 @@ The judge router is not the final answering model. It receives a compact route-s
 
 The smart router treats judge scores as one weighted signal, not as an absolute command. If `judge.candidates` is configured, only that subset is sent to the judge and only that subset can receive judge-score boosts; other compatible candidates remain in the weighted router.
 
+## Per-request cost control
+
+With `max_request_cost_milli` set, Core checks each attempt before dispatch. Auto uses the currency of its routing profile. For Direct and MoV, the first paid reservation fixes the request currency. A missing target currency defaults to USD, and an omitted `unit_tokens` means 1,000 tokens. Core refuses unknown prices and incompatible currencies under a cap. It performs no exchange-rate conversion.
+
+The reservation uses the prepared payload size and output limit, including Target defaults. Client fields take precedence over same-name defaults. For Chat, Core uses the larger limit when both limit names are present and accounts for all `n` choices. Without a request or model limit, cost estimation uses 1,024 output tokens per choice. Account TPM enforcement requires a declared limit. Neither check changes generation parameters.
+
+A valid total can settle token usage. Cost settlement requires both input and output counts from the same protocol, consistent with any reported total. Missing or partial usage keeps the reservation. These estimates control later dispatches within the request and cannot guarantee the provider's final bill.
+
 ## MoV / MoA flows
 
 XRouter currently exposes named flow implementations through `flow`. The generic route-level `stages` array is reserved for a future stage DSL and is rejected by config validation in this release, so production configs should use the explicit flow fields below instead of expecting arbitrary stage execution.
@@ -158,11 +166,15 @@ flowchart TD
   E --> F[Selected best answer]
 ```
 
-Use for: answer quality tournaments, style variants, safety-sensitive answer selection.
+`parallel_judge_select_v2` assigns stable letters to successful candidates in configured order. A selection needs a listed letter and a confidence in the range 0.5 to 1. Otherwise Core returns the first successful candidate in that order. Both Chat and the Responses shim expose the reason in `xrouter.degrade_reason`. The `judge_select` evaluation event records the same reason and selected result ID. Codes include `judge_degraded:low_confidence`, `judge_degraded:invalid_response`, `judge_degraded:unknown_pick`, `judge_degraded:call_failed` and `judge_degraded:no_target`. A fallback after `judge_after_race_v1` retains the Race winner and uses the same reason codes.
 
 ### 3. Best-of-N self-consistency
 
-Runs a fixed set of samples with sampling diversity. Canonical JSON or whitespace-normalized text forms exact groups; a strict majority of usable samples returns an original completion. No majority triggers synthesis without resampling. Adaptive n_min/n_max and semantic/numeric normalizers remain target features.
+`best_of_n_v2` starts with `sample_min` samples (default 3). If no answer has a strict majority among usable samples, it adds up to two new samples per batch until `sample_max` (default 5, maximum 16). A majority returns one original completion. Remaining disagreement triggers aggregation once, using the original generation settings.
+
+Each sample has a distinct attempt and a stable index across batches. Sampling uses the existing diversity settings. Temperatures below 0.7 or absent start at 0.7 and rise by 0.05 per index up to 1.0. Higher configured temperatures and explicit seeds stay unchanged. The default `top_p` is 0.95. Fixed seeds and repeated settings can produce identical answers.
+
+Voting normalizes text whitespace and JSON key order. V2 also groups equivalent JSON numbers such as `1`, `1.00` and `1e0` without rounding large integers or treating quoted strings as numbers. The legacy `best_of_n_self_consistency_v1` retains its fixed sample count and original numeric representation.
 
 Use for: math, short reasoning, deterministic verification.
 

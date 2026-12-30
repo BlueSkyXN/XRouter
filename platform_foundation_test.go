@@ -166,12 +166,34 @@ func TestCallJournalRecoveryAckAndBounds(t *testing.T) {
 func TestStreamUsageCaptureBounded(t *testing.T) {
 	c := &streamUsageCapture{}
 	c.Write([]byte("data: " + strings.Repeat("x", 100000) + "\n"))
+	c.Write([]byte("data: {\"usage\":{\"total_tokens\":99}}\n\n"))
+	if c.body() != nil {
+		t.Fatal("treated the suffix of an oversized event as a standalone usage report")
+	}
+	c.Write([]byte(strings.Repeat("data:       \n", 12000) + "data: {\"usage\":{\"total_tokens\":99}}\n\n"))
+	if c.body() != nil {
+		t.Fatal("multiline data escaped the event bound")
+	}
 	c.Write([]byte("data: {\"usage\":{\"total_tokens\":9}}\n\n"))
 	if n := knownTotalTokens(c.body()); n == nil || *n != 9 {
 		t.Fatalf("usage=%s", c.body())
 	}
 	if cap(c.line) > 128<<10 {
 		t.Fatal("unbounded stream buffer")
+	}
+}
+
+func TestStreamUsageCaptureWaitsForWholeEvent(t *testing.T) {
+	c := &streamUsageCapture{observer: &actorExcerpt{}}
+	for _, b := range []byte("data: {\"choices\":[\r\ndata: {\"delta\":{\"content\":\"one\"}}]}\r\n\r\ndata: {\"usage\":\r\ndata:{\"total_tokens\":3}}\r\n") {
+		c.Write([]byte{b})
+	}
+	if c.body() != nil || c.observer.text.String() != "one" || c.streamError {
+		t.Fatal("wrong event boundary or actor observation")
+	}
+	c.Write([]byte("\r\n"))
+	if total := knownTotalTokens(c.body()); total == nil || *total != 3 || c.streamError {
+		t.Fatalf("usage=%s", c.body())
 	}
 }
 
