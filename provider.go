@@ -266,7 +266,7 @@ func (s *Server) finishTargetLease(ctx context.Context, lease *Lease, res Upstre
 }
 
 func shouldRecordUpstreamHealth(ctx context.Context, res UpstreamResult) bool {
-	if !res.UpstreamAttempted || errors.Is(res.Err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+	if !res.UpstreamAttempted || errors.Is(res.Err, ErrIntermediateSpace) || errors.Is(res.Err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 		return false
 	}
 	// 普通客户端/配置 4xx 不作为上游可靠性样本。
@@ -294,10 +294,8 @@ func (s *Server) callLeasedTarget(ctx context.Context, lease *Lease, target Reso
 		}
 		return UpstreamResult{TargetName: targetName, Target: target, Err: err}
 	}
-	limit, budgetBound := s.attemptReadLimit(lease)
-	res := s.callTargetBytesUnleased(ctx, lease, kind, body, incoming, limit, budgetBound)
+	res := s.callTargetBytesUnleased(ctx, lease, kind, body, incoming)
 	res.attemptID = lease.AttemptID
-	s.scheduler.ReserveAttemptBytes(lease, int64(len(res.Body)))
 	s.finishTargetLease(ctx, lease, res)
 	if s.journal != nil {
 		if err := s.journal.Finish(lease.AttemptID, res); err != nil {
@@ -308,19 +306,32 @@ func (s *Server) callLeasedTarget(ctx context.Context, lease *Lease, target Reso
 	return res
 }
 
-// attemptReadLimit 把请求级剩余中间空间合并为本次读取的硬上界：响应超出请求
-// 剩余预算时按失败尝试处理，而不是先完整读入内存再事后记账。恰好等于剩余
-// 预算的响应可以通过并把预算用尽。返回值第二个元素标记上界是否来自请求预算。
-func (s *Server) attemptReadLimit(lease *Lease) (int64, bool) {
-	limit := s.cfg.Server.MaxUpstreamBodyBytes
-	remaining := s.scheduler.RemainingIntermediateBytes(lease)
-	if remaining >= limit {
-		return limit, false
+// 限制单次读取并保留一个探测 EOF 的字节。等待上游时不持锁，读到数据后
+// 必须在交给缓冲区前原子扣减，防止并发分支重复使用同一份剩余额度。
+type attemptBodyReader struct {
+	src       io.Reader
+	scheduler *UpstreamScheduler
+	lease     *Lease
+}
+
+func (r attemptBodyReader) Read(p []byte) (int, error) {
+	remaining := r.scheduler.RemainingIntermediateBytes(r.lease)
+	if remaining < int64(len(p)) {
+		p = p[:remaining+1]
 	}
-	if remaining <= 0 {
-		return 1, true // 预算已满时的防御下限：任何非空响应都超限
+	n, err := r.src.Read(p)
+	if !r.scheduler.ReserveAttemptBytes(r.lease, int64(n)) {
+		return 0, ErrIntermediateSpace
 	}
-	return remaining, true
+	return n, err
+}
+
+func (s *Server) readAttemptBody(src io.Reader, lease *Lease) ([]byte, error) {
+	data, err := readLimitedResponseBody(attemptBodyReader{src, s.scheduler, lease}, s.cfg.Server.MaxUpstreamBodyBytes)
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 // Compatibility entry point for unit callers; still protected by the scheduler.
@@ -328,7 +339,7 @@ func (s *Server) callTargetBytes(ctx context.Context, target string, kind APIKin
 	return s.callTargetWithLease(ctx, target, kind, body, r, WorkClassEssential)
 }
 
-func (s *Server) callTargetBytesUnleased(ctx context.Context, lease *Lease, kind APIKind, body map[string]any, incoming *http.Request, maxBytes int64, budgetBound bool) UpstreamResult {
+func (s *Server) callTargetBytesUnleased(ctx context.Context, lease *Lease, kind APIKind, body map[string]any, incoming *http.Request) UpstreamResult {
 	targetName := lease.TargetID
 	start := time.Now()
 
@@ -362,13 +373,8 @@ func (s *Server) callTargetBytesUnleased(ctx context.Context, lease *Lease, kind
 		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err, UpstreamAttempted: true}
 	}
 	defer resp.Body.Close()
-	data, readErr := readLimitedResponseBody(resp.Body, maxBytes)
+	data, readErr := s.readAttemptBody(resp.Body, lease)
 	if readErr != nil {
-		// 请求预算导致的截断按 ErrIntermediateSpace 标记：不可重试，防止
-		// 同预算下继续扇出必然超限的尝试。
-		if budgetBound && errors.Is(readErr, errResponseBodyLimit) {
-			readErr = fmt.Errorf("%w: %v", ErrIntermediateSpace, readErr)
-		}
 		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Headers: flattenHeaders(resp.Header), Duration: time.Since(start), Err: readErr, UpstreamAttempted: true}
 	}
 	responseStatus := ""
@@ -404,6 +410,9 @@ func (s *Server) emitLeaseAttempt(r *http.Request, lease *Lease, kind APIKind, r
 	if res.Err != nil || res.Status < 200 || res.Status >= 300 {
 		evt.Phase = "failed"
 		evt.Error = &TypedError{Code: "upstream_error", Message: "upstream attempt failed", Type: "upstream", Retry: res.Err != nil || retryableStatus(res.Status)}
+		if errors.Is(res.Err, ErrIntermediateSpace) {
+			evt.Error = &TypedError{Code: "intermediate_space_exhausted", Message: ErrIntermediateSpace.Error(), Type: "budget"}
+		}
 	}
 	s.emitEvent(evt)
 }
@@ -433,7 +442,6 @@ func (s *Server) streamLeasedWithGate(ctx context.Context, w http.ResponseWriter
 	}
 	res := s.streamTargetUnleased(ctx, w, lease, kind, body, incoming, gate)
 	res.attemptID = lease.AttemptID
-	s.scheduler.ReserveAttemptBytes(lease, int64(len(res.Body)))
 	s.finishTargetLease(ctx, lease, res)
 	if s.journal != nil {
 		if err := s.journal.Finish(lease.AttemptID, res); err != nil {
@@ -477,14 +485,7 @@ func (s *Server) streamTargetUnleased(ctx context.Context, w http.ResponseWriter
 	}
 	defer resp.Body.Close()
 	if retryableStatus(resp.StatusCode) || (gate != nil && (resp.StatusCode < 200 || resp.StatusCode >= 300)) {
-		limit, budgetBound := s.cfg.Server.MaxUpstreamBodyBytes, false
-		if gate != nil {
-			limit, budgetBound = s.attemptReadLimit(lease)
-		}
-		data, readErr := readLimitedResponseBody(resp.Body, limit)
-		if budgetBound && errors.Is(readErr, errResponseBodyLimit) {
-			readErr = ErrIntermediateSpace
-		}
+		data, readErr := s.readAttemptBody(resp.Body, lease)
 		return UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), Body: data, Duration: time.Since(start), Err: readErr, UpstreamAttempted: true}
 	}
 	capture := linkedExtensions().Provider.Capture(start)
@@ -493,6 +494,12 @@ func (s *Server) streamTargetUnleased(ctx context.Context, w http.ResponseWriter
 	}
 	reader := io.TeeReader(resp.Body, capture)
 	result := UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), UpstreamAttempted: true}
+	finishCapture := func() UpstreamResult {
+		res := capture.result(result, kind)
+		// 已提交的流只对保留的用量片段记账，不能因空间耗尽中断转发或丢失用量。
+		s.scheduler.ReserveAttemptBytes(lease, int64(len(res.Body)))
+		return res
+	}
 	if gate != nil {
 		mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 		if mediaType != "text/event-stream" {
@@ -504,7 +511,7 @@ func (s *Server) streamTargetUnleased(ctx context.Context, w http.ResponseWriter
 			result.Err = gate()
 		}
 		if result.Err != nil {
-			return capture.result(result, kind)
+			return finishCapture()
 		}
 	}
 	copyResponseHeaders(w, resp.Header)
@@ -517,7 +524,7 @@ func (s *Server) streamTargetUnleased(ctx context.Context, w http.ResponseWriter
 	}
 	result.Wrote = true
 	_, result.Err = io.Copy(writer, reader)
-	return capture.result(result, kind)
+	return finishCapture()
 }
 
 // 成本预留与真实派发必须使用同一份处理规则。合并目标默认参数之后再剥离

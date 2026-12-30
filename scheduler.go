@@ -310,14 +310,20 @@ func (us *UpstreamScheduler) RemainingCalls(id string) int {
 	return 0
 }
 
-// ReserveAttemptBytes 把一次尝试的响应体计入请求累计中间结果空间。
-func (us *UpstreamScheduler) ReserveAttemptBytes(lease *Lease, n int64) {
-	if lease == nil || lease.budget == nil || n <= 0 {
-		return
+// 并发读取共用一个累计上限。超限块不得交给调用方，已读取的空间也不再退回。
+func (us *UpstreamScheduler) ReserveAttemptBytes(lease *Lease, n int64) bool {
+	if lease == nil || lease.budget == nil || lease.budget.maxIntermediateBytes <= 0 || n <= 0 {
+		return true
 	}
 	us.mu.Lock()
 	defer us.mu.Unlock()
-	lease.budget.reservedBytes += n
+	b := lease.budget
+	if n > b.maxIntermediateBytes-b.reservedBytes {
+		b.reservedBytes = b.maxIntermediateBytes
+		return false
+	}
+	b.reservedBytes += n
+	return true
 }
 
 // RemainingIntermediateBytes 返回本请求剩余中间结果空间；未配置上限时返回
