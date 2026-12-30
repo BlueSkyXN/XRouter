@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
@@ -372,7 +373,7 @@ func (s *Server) planTwoStageAnalyzed(route RouteConfig, body map[string]any, ki
 	sort.Slice(result.Models, func(i, j int) bool { return betterModelChoice(result.Models[i], result.Models[j]) })
 	// 条件化 Router Judge：先按固定尺度排序，只有分差小且复杂度达标才探测；
 	// probe 计入探测预算和总调用数。plan（DryRun）零调用。
-	if trace := s.maybeRouterJudge(route, body, controls, r, result, modelIDs); trace != nil {
+	if trace := s.maybeRouterJudge(route, body, kind, controls, r, result, modelIDs); trace != nil {
 		result.Judge = trace
 		if trace.Fired {
 			judge := trace.Adjusted
@@ -422,8 +423,45 @@ func (r *TwoStageResult) judgeModels(targets []string) []string {
 	return models
 }
 
+// 基础排名第一的模型和可获 Judge 加分的模型都有可能答题。对每个模型取可用部署的最低费用，再按这些费用的最大值保留一份答题额度。
+func (s *Server) judgeAnswerCost(ctx context.Context, body map[string]any, kind APIKind, result *TwoStageResult, judged []string) (int64, bool) {
+	var reserve int64
+	for i, model := range result.Models {
+		if i > 0 && len(judged) != 0 && !stringInSlice(model.ModelID, judged) {
+			continue
+		}
+		lowest := int64(math.MaxInt64)
+		for _, id := range model.Targets {
+			if ctx.Err() != nil {
+				return 0, false
+			}
+			target, ok := s.targetByName(id)
+			if !ok {
+				continue
+			}
+			endpoint, ok := s.endpointForTarget(target)
+			if !ok {
+				continue
+			}
+			protocol, payload := kind, body
+			if kind == APIResponses && !targetSupportsKind(target, endpoint, APIResponses) {
+				protocol, payload = APIChat, result.Features.ShimBody
+			}
+			cost, err := s.reservationForAttempt(ctx, target, endpoint, protocol, payload, WorkClassEssential)
+			if err == nil {
+				lowest = min(lowest, cost.costMilli)
+			}
+		}
+		if lowest == math.MaxInt64 {
+			return 0, false
+		}
+		reserve = max(reserve, lowest)
+	}
+	return reserve, true
+}
+
 // maybeRouterJudge 决定是否触发条件化 Router Judge；返回触发轨迹与原因。
-func (s *Server) maybeRouterJudge(route RouteConfig, body map[string]any, controls XRouterControls, r *http.Request, result *TwoStageResult, modelIDs []string) *JudgeTrace {
+func (s *Server) maybeRouterJudge(route RouteConfig, body map[string]any, kind APIKind, controls XRouterControls, r *http.Request, result *TwoStageResult, modelIDs []string) *JudgeTrace {
 	trace := &JudgeTrace{Reason: "disabled"}
 	if !route.Judge.Enabled {
 		trace.Reason = "disabled"
@@ -460,12 +498,26 @@ func (s *Server) maybeRouterJudge(route RouteConfig, body map[string]any, contro
 	}
 	// 在线请求必须至少保留一次答题调用。Preview 只探测，无需为答题预留。
 	if !controls.Preview && r != nil {
-		if id := scheduleID(r.Context()); id != "" && s.scheduler.RemainingCalls(id) <= 1 {
+		id := scheduleID(r.Context())
+		if id != "" && s.scheduler.RemainingCalls(id) <= 1 {
 			trace.Reason = "answer_call_reserved"
 			return trace
 		}
+		if id != "" && s.scheduler.HasCostCap(id) {
+			cost, ok := s.judgeAnswerCost(r.Context(), body, kind, result, route.Judge.Candidates)
+			if !ok || !s.scheduler.ReserveCost(id, cost) {
+				trace.Reason = "insufficient_answer_budget"
+				return trace
+			}
+			// 探测结束即解除临时预留。实际答题部署由自己的租约重新预留、结算。
+			defer s.scheduler.SettleCost(id, cost, 0)
+		}
 	}
 	adjusted := s.judgeRouterScores(r, body, route, modelIDs)
+	if adjusted == nil {
+		trace.Reason = "judge_unavailable"
+		return trace
+	}
 	trace.Fired = true
 	trace.Adjusted = adjusted
 	trace.Reason = "fired"
