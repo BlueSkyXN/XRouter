@@ -58,6 +58,7 @@ async page => {
       if (path === 'keys/test-id') return ok();
       if (path === 'targets/t/test') return json({ ok: true, target_id: 't', duration_ms: 9, upstream_status: 200, request_id: 'req-1', upstream_attempted: true, usage: null });
       if (path === 'drafts') return json({ id: 'draft-one', version: 1, base_revision: 'rev-ui' });
+      if (path === 'drafts/draft-one/validate' || path === 'validate') return json({ valid: true });
       if (path === 'publish') return fail(409, '草稿版本冲突');
     } else {
       if (path === 'me') return json({ role, username: role === 'member' ? '成员' : '管理员', id: role === 'member' ? 'm' : 'admin' });
@@ -128,8 +129,16 @@ async page => {
   await page.getByRole('dialog').getByRole('button', { name: /确.*定/ }).click();
   await page.getByText('连接测试通过', { exact: true }).waitFor();
   expect(writes.at(-1).input.confirm, '连接测试未明确确认');
-  await goto('/runtime'); await click('读取当前配置'); await click('保存草稿');
+  await goto('/runtime'); await click('读取当前配置'); await click('校验配置');
+  await page.getByText('校验通过', { exact: true }).waitFor();
+  expect(writes.at(-1).path === 'validate' && writes.at(-1).input.schema_version === 'xrouter/v1', '直接校验应发送当前配置');
+  await click('保存草稿');
   await page.getByText('已保存草稿', { exact: true }).waitFor();
+  await click('校验配置');
+  await page.getByText('校验通过', { exact: true }).waitFor();
+  const validation = writes.at(-1);
+  expect(validation.path === 'drafts/draft-one/validate' && validation.input.draft_version === 1 &&
+    validation.input.expected_revision === 'rev-ui' && !validation.input.manifest, '校验未使用固定草稿');
   await click('发布到 Core'); await page.getByRole('dialog').getByRole('button', { name: /确.*定/ }).click();
   await page.getByText(/草稿版本冲突/).waitFor();
   expect(writes.at(-1).input.draft_version === 1 && writes.at(-1).input.expected_revision === 'rev-ui' && !writes.at(-1).input.manifest, '发布未使用固定草稿');

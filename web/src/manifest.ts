@@ -44,6 +44,7 @@ export function changes(before: unknown, after: unknown, parts: string[] = []): 
     const a: Row = before ?? {}, b: Row = after ?? {};
     const keys = [...new Set([...Object.keys(a), ...Object.keys(b)])].sort();
     if (keys.length) return keys.flatMap(key => changes(Object.hasOwn(a, key) ? a[key] : undefined, Object.hasOwn(b, key) ? b[key] : undefined, [...parts, key]));
+    if (before !== undefined && after !== undefined) return [];
   }
   if (Array.isArray(before) && Array.isArray(after)) {
     return Array.from({ length: Math.max(before.length, after.length) }, (_, i) => changes(before[i], after[i], [...parts, String(i)])).flat();

@@ -165,6 +165,12 @@ export function Runtime() {
     setRefresh(v => v + 1); setResult(saved);
     await loadDraft(saved.id, saved.version);
   }
+  async function validate() {
+    const saved = !consoleMode && !dirty && draft;
+    setResult(saved
+      ? await api<Row>('/drafts/' + encodeURIComponent(saved.id) + '/validate', 'POST', { draft_version: saved.version, expected_revision: base })
+      : await api<Row>('/validate', 'POST', config));
+  }
   async function publish() {
     let input: Row;
     if (consoleMode) {
@@ -198,7 +204,7 @@ export function Runtime() {
     <Typography.Paragraph><Link to="/plan">试算已生效的路由</Link> · <Link to="/secrets">查看凭据版本</Link></Typography.Paragraph>
     <ErrorBox error={error || runtime.error || capabilities.error} />
     <Alert type="info" message={`当前模型服务可发布算法：${(capabilities.data.service_algorithms ?? []).join('、') || '尚未读取'}`}
-      description={consoleMode ? '编辑表单和高级 JSON 会更新同一份配置。请先校验，再检查版本差异。' : '保存草稿或直接发布时，平台会从模型服务目录固定启用的服务。先保存草稿再校验，可核对将要发布的服务与预算。'} />
+      description={consoleMode ? '编辑表单和高级 JSON 会更新同一份配置。请先校验，再检查版本差异。' : '草稿按保存时的服务和预算校验、发布。未保存的编辑按当前服务目录校验。要纳入目录变更，请重新保存草稿。'} />
     {consoleMode && runtime.data.mode === 'managed' && <Alert type="info" message="Platform 托管模式：Console 只读，修改由 Platform 发布。" />}
     {consoleMode && runtime.data.persistent_state === false && <Alert type="warning" message="未启用持久状态：运行修改在重启后不恢复，也没有持久操作回执。"/>}
     {consoleMode && pending && <Card title="上次操作结果待核实" className="section"><Typography.Paragraph>操作 {pending.kind} · {pending.id}</Typography.Paragraph>
@@ -228,7 +234,7 @@ export function Runtime() {
       onChange={value => { setText(value); setDirty(true); setResult(undefined); setError(''); }}/>
     {issue && <Alert type="warning" message={issue}/>}
     <Space wrap className="toolbar">
-      <Button disabled={!config || busy || !!pending} onClick={() => perform(async () => setResult(await api<Row>('/validate', 'POST', config)))}>校验配置</Button>
+      <Button disabled={!config || busy || !!pending} onClick={() => perform(validate)}>校验配置</Button>
       {!consoleMode && <Button disabled={!config || !!issue || !base || busy} onClick={() => perform(saveDraft)}>保存草稿</Button>}
       <Button type="primary" disabled={locked || !config || !!issue || !base || conflict || result?.valid === false || Boolean(draft && dirty)}
         onClick={() => modal.confirm({ title: '发布到 Core？', content: '新请求使用新版本；旧请求继续使用已固定视图。', onOk: () => perform(publish) })}>发布到 Core</Button>

@@ -36,6 +36,17 @@ test('差异忽略对象键顺序，保留数组次序并遮盖凭据字段', ()
   assert.ok(!JSON.stringify(added).includes('private-sample'));
 });
 
+test('重读草稿的空对象不产生差异，仍能识别新增、移除和空值替换', () => {
+  const baseline = { schema_version: 'xrouter/v1', services: {}, pools: {}, accounts: { mock: { headers: {} } } };
+  const config = parseObject(JSON.stringify(baseline));
+  assert.deepEqual(changes(baseline, config), []);
+  assert.equal(canSubmit(config, baseline, true), '');
+  assert.equal(changes({}, { services: {} })[0].action, '新增');
+  assert.equal(changes({ services: {} }, {})[0].action, '移除');
+  assert.equal(changes({ services: null }, { services: {} })[0].action, '修改');
+  assert.match(canSubmit({ ...config, services: { added: {} } }, baseline, true), /模型服务目录/);
+});
+
 test('保护启动字段、占位符和 Platform 服务归属', () => {
   const base = { schema_version: 'xrouter/v1', server: { mode: 1 }, services: {}, accounts: {} };
   assert.equal(canSubmit(base, base, true), '');

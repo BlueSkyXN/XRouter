@@ -89,6 +89,25 @@ func TestServiceBudgetsReachValidateAndFrozenDraft(t *testing.T) {
 	if _, exists := newer["deadline_ms"]; exists || newer["max_calls"] != float64(3) {
 		t.Fatal("validation did not follow current service budget")
 	}
+	path := "drafts/" + draft["id"].(string) + "/validate"
+	ref := map[string]any{"draft_version": draft["version"], "expected_revision": "rev_a"}
+	call("POST", path, ref, 200)
+	check((<-received)["services"].(map[string]any)["entry"], true)
+	call("POST", path, map[string]any{"draft_version": 1}, 400)
+	call("POST", path, map[string]any{"draft_version": 1, "expected_revision": "rev_a", "manifest": raw}, 400)
+	call("POST", path, map[string]any{"draft_version": 1, "expected_revision": "rev_b"}, 409)
+	updated := call("POST", "drafts", map[string]any{
+		"id": draft["id"], "expected_version": draft["version"], "manifest": raw, "base_revision": "rev_a",
+	}, 200)
+	call("POST", path, ref, 409)
+	if len(received) != 0 {
+		t.Fatal("invalid or outdated draft reached Core")
+	}
+	ref["draft_version"] = updated["version"]
+	call("POST", path, ref, 200)
+	if (<-received)["services"].(map[string]any)["entry"].(map[string]any)["max_calls"] != float64(3) {
+		t.Fatal("new draft did not freeze the updated service budget")
+	}
 }
 
 func TestServiceBudgetUpgradeFromV9(t *testing.T) {

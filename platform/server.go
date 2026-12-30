@@ -195,6 +195,7 @@ func (s *Server) Routes() http.Handler {
 	m.HandleFunc("GET /api/drafts", s.withSession(s.drafts))
 	m.HandleFunc("GET /api/drafts/{id}", s.withSession(s.drafts))
 	m.HandleFunc("POST /api/drafts", s.withSession(s.drafts))
+	m.HandleFunc("POST /api/drafts/{id}/validate", s.withSession(s.validateManifest))
 	m.HandleFunc("DELETE /api/keys/{id}", s.withSession(s.deleteKey))
 	m.HandleFunc("GET /api/upstreams/{resource}", s.withSession(s.upstreamResources))
 	m.HandleFunc("POST /api/accounts/{id}/discover-models", s.withSession(s.discoverModels))

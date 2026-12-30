@@ -158,20 +158,21 @@ func (s *Server) drafts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"id": in.ID, "version": version, "base_revision": in.Base})
 }
 
-func (s *Server) loadDraft(id string, version int) (map[string]any, string, error) {
+// 校验和发布使用同一份已保存的服务定义，不重新拼接当前目录。
+func (s *Server) loadDraft(id string, version int, expectedBase string) (map[string]any, error) {
 	var raw, base string
 	var current int
 	if err := s.db.QueryRow("SELECT manifest,base_revision,version FROM drafts WHERE id=?", id).Scan(&raw, &base, &current); err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	if current != version {
-		return nil, "", fmt.Errorf("草稿版本冲突")
+	if current != version || base != expectedBase {
+		return nil, fmt.Errorf("草稿或运行基线冲突")
 	}
 	var manifest map[string]any
 	decoder := json.NewDecoder(bytes.NewBufferString(raw))
 	decoder.UseNumber()
 	if err := decoder.Decode(&manifest); err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	return manifest, base, nil
+	return manifest, nil
 }

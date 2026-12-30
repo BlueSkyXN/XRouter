@@ -88,14 +88,14 @@ Console 使用独立密码和 HttpOnly cookie，不向浏览器提供 Admin bear
 2. 创建上游凭据版本，把返回 ID 写入 Account 的 `credential_ref.secret`。
 3. 在服务目录绑定 Route，选择允许的 Target，设置调用上限及可选的单请求预算。资源表单和高级 JSON 编辑同一份配置。
 4. 团队授权服务，再授权应用；创建应用 Key，Key 的服务范围只能进一步缩小。
-5. 读取完整配置和当前 revision，校验并保存草稿。保存时固定启用的模型服务；发布指定草稿 ID/版本，强制 CAS 并回读，不重新合并之后编辑的服务。
+5. 读取完整配置和当前 revision，保存草稿，再校验并发布同一版本。保存时固定启用的模型服务和预算。发布时用预期运行版本做并发检查，之后回读实际生效的版本。
 6. 应用用平台 Key 和公开服务 ID 调用 Chat/Responses；查看每次实际尝试与已知/未知用量。
 7. 已发布账号可显式发现 `/models`；结果不自动保存。Target 的连接测试必须确认可能产生用量，只发送一次固定短请求，不自动重试。
 8. 轮换时先创建新凭据版本，再保存/发布引用；回滚恢复旧运行版本及凭据，Key 和历史消耗不变。Key 禁用可恢复，回收永久删除验证摘要并保留历史消耗。
 
 服务可以绑定符合 Core 发布条件的 `direct_v1`、`auto_v1` 和 `mov_v2`。先查 `GET /api/capabilities` 中对应路由的检查结果，再校验准备发布的完整配置。旧版独立路由能执行时，也要另行确认它是否可以发布为服务。Core 在启动、校验和应用配置时检查所有角色实际可用的目标范围。
 
-服务预算由服务目录维护。创建和修改服务时可设置以下整数。修改时只提交变化的字段；降低调用上限时要同时降低超过新上限的并行、探测和后台上限。请求校验与保存新草稿都读取当前目录，已保存的草稿版本保留原值。调整预算后要重新保存、核对并发布新草稿，才会对后续推理生效。
+服务预算由服务目录维护。创建和修改服务时可设置以下整数。修改时只提交变化的字段；降低调用上限时要同时降低超过新上限的并行、探测和后台上限。校验未保存的编辑、保存草稿或直接发布完整配置时读取当前目录。校验或发布指定的草稿版本时使用保存时的服务和预算。调整目录后，要重新保存、核对并发布新草稿才能让调整生效。
 
 | 字段 | 取值 |
 |---|---|
@@ -143,7 +143,8 @@ Platform 显式拒绝客户端 `X-XRouter-*` 调度头和正文/extra_body 的 `
 | `GET /api/usage` | 会话权限内的自然月/月份范围汇总、稳定游标分页、应用/团队/项目/服务/请求精确过滤；详见下节 |
 | `PATCH /api/users/{id}` | 平台管理员设置 enabled/role；不能停用或降级当前管理员 |
 | `PATCH /api/apps/{id}` | 应用管理员设置 enabled/quota/max_inflight/name/owner_id；负责人须符合团队范围 |
-| `POST /api/validate` | 管理员校验完整 manifest，不保存、不发布、不调用回答模型 |
+| `POST /api/validate` | 管理员校验完整 manifest，按当前目录填入服务，不保存、不发布、不调用回答模型 |
+| `POST /api/drafts/{id}/validate` | 管理员提交 `{draft_version,expected_revision}` 校验已保存的草稿。版本或草稿基线不匹配时返回 409。只校验配置，运行版本的并发检查在发布时执行 |
 | `GET /api/drafts`、`GET /api/drafts/{id}` | 管理员读取草稿列表/当前草稿版本 |
 | `POST /api/drafts` | `{id?,expected_version,base_revision,manifest}`；新草稿版本为 0，更新需 CAS；每次保存留不可变版本 |
 | `POST /api/publish` | `{draft_id,draft_version,expected_revision}` 或 `{manifest,expected_revision}`，不能混用 |

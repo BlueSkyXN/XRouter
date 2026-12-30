@@ -120,7 +120,23 @@ func (s *Server) validateManifest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var manifest map[string]any
-	if decode(w, r, &manifest) != nil || manifest == nil {
+	id := r.PathValue("id")
+	if id != "" {
+		var in struct {
+			Version int    `json:"draft_version"`
+			Base    string `json:"expected_revision"`
+		}
+		if decode(w, r, &in) != nil || in.Version <= 0 || in.Base == "" {
+			fail(w, 400, "需要草稿版本和预期运行版本")
+			return
+		}
+		var err error
+		manifest, err = s.loadDraft(id, in.Version, in.Base)
+		if err != nil {
+			fail(w, 409, "草稿或运行基线冲突，请重新读取草稿")
+			return
+		}
+	} else if decode(w, r, &manifest) != nil || manifest == nil {
 		fail(w, 400, "需要完整 manifest")
 		return
 	}
@@ -128,9 +144,11 @@ func (s *Server) validateManifest(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err.Error())
 		return
 	}
-	if err := s.serviceManifest(manifest); err != nil {
-		fail(w, 500, "无法读取服务定义")
-		return
+	if id == "" {
+		if err := s.serviceManifest(manifest); err != nil {
+			fail(w, 500, "无法读取服务定义")
+			return
+		}
 	}
 	out, status, err := s.core(r.Context(), "POST", "/admin/v1/validate", manifest)
 	if err != nil {
@@ -163,8 +181,8 @@ func (s *Server) publish(w http.ResponseWriter, r *http.Request) {
 			fail(w, 400, "草稿发布不能同时指定另一份 manifest")
 			return
 		}
-		manifest, base, err := s.loadDraft(in.DraftID, in.DraftVersion)
-		if err != nil || base != in.Expected {
+		manifest, err := s.loadDraft(in.DraftID, in.DraftVersion, in.Expected)
+		if err != nil {
 			fail(w, 409, "草稿或运行基线冲突，请重新读取草稿")
 			return
 		}

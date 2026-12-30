@@ -239,6 +239,7 @@ func TestAllAdministrativeSurfacesDenyNonAdminRoles(t *testing.T) {
 			body any
 		}{
 			{"/api/validate", map[string]any{"schema_version": "xrouter/v1"}},
+			{"/api/drafts/id/validate", map[string]any{"draft_version": 1, "expected_revision": "rev_a"}},
 			{"/api/publish", map[string]any{"manifest": map[string]any{"schema_version": "xrouter/v1"}, "expected_revision": "rev_test"}},
 			{"/api/rollback", map[string]any{"expected_revision": "rev_test"}},
 			{"/api/releases/id/resolve", map[string]any{"confirm": true, "expected_revision": "rev_test"}},
