@@ -86,6 +86,19 @@ func TestAffinityPrefixEvidenceAndShape(t *testing.T) {
 	if !ok || !ok2 || keyPlain == keyTools {
 		t.Fatalf("tool shape ignored in prefix key: %q vs %q", keyPlain, keyTools)
 	}
+	withRole := chatBody(nil)
+	withRole["messages"].([]any)[0].(map[string]any)["role"] = "user"
+	if key, ok := store.PrefixKey(withRole, APIChat, route, XRouterControls{}); !ok || key == keyPlain {
+		t.Fatal("message roles must distinguish identical text")
+	}
+	withChoice := chatBody([]any{map[string]any{"type": "function"}})
+	withChoice["tool_choice"] = "none"
+	if key, ok := store.PrefixKey(withChoice, APIChat, route, XRouterControls{}); !ok || key == keyTools {
+		t.Fatal("tool_choice must distinguish identical tool definitions")
+	}
+	if key, ok := store.PrefixKey(chatBody(nil), APIChat, route, XRouterControls{}); !ok || key != keyPlain {
+		t.Fatal("same request shape must retain prefix affinity")
+	}
 	// 不同应用命名空间不共享。
 	keyNS, _ := store.PrefixKey(chatBody(nil), APIChat, route, XRouterControls{Namespace: "app-b"})
 	if keyNS == keyPlain {

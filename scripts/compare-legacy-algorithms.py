@@ -130,9 +130,15 @@ def main() -> None:
         before = run_probe(base, output / "baseline.json", target_type, bool(args.legacy_tree))
         after = run_probe(current, output / "current.json", "ResolvedTarget", bool(args.legacy_tree))
     changes = {key: {"baseline": before.get(key), "current": after.get(key)} for key in sorted(before.keys() | after.keys()) if before.get(key) != after.get(key)}
-    # Explicitly explain the existing nested-Responses-text repair. Do not
-    # whitelist unrelated changes or silently treat every changed score as OK.
+    # Only classify exact, independently derived changes to the fixed probes.
     expected = {}
+    # requestText prepends one space to each Chat message. The new cache
+    # scope also distinguishes the role sequence and the tool settings.
+    old_material = b"fixed-test-salt\0 " + "稳定前缀".encode()
+    new_material = old_material + b'\0{"roles":["system"],"tool_choice":null,"tools":null}'
+    if (before.get("prefix_key") == [hashlib.sha256(old_material).hexdigest(), True]
+            and after.get("prefix_key") == [hashlib.sha256(new_material).hexdigest(), True]):
+        expected["prefix_key"] = "prefix affinity now includes message roles, tool_choice and tools"
     prior_feature, fixed_feature = before.get("features/6", {}), after.get("features/6", {})
     valid_text_repair = (prior_feature == {"Text":"", "NeedsTools":False, "NeedsJSON":True, "NeedsVision":True, "Complexity":0.22999999999999998}
                         and fixed_feature == {"Text":"证明", "NeedsTools":False, "NeedsJSON":True, "NeedsVision":True, "Complexity":0.29025})
