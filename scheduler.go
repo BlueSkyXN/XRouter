@@ -151,6 +151,14 @@ type requestBudget struct {
 	maxBackground, background                    int
 	maxIntermediateBytes, reservedBytes          int64
 	maxCostMilli, committedCostMilli             int64
+	costCurrency                                 string
+}
+
+// 一次派发的限额在同一把锁下核准，本地拒绝不消耗调用次数或账号速率。
+type attemptReservation struct {
+	tokens    int
+	costMilli int64
+	currency  string
 }
 
 // RequestBudgetConfig 是请求级预算的版本化缺省交集：0 表示沿用全局默认。
@@ -266,7 +274,11 @@ func (us *UpstreamScheduler) ReserveCost(id string, milli int64) bool {
 	if b == nil {
 		return true
 	}
-	if b.maxCostMilli > 0 && b.committedCostMilli+milli > b.maxCostMilli {
+	return b.reserveCost(milli)
+}
+
+func (b *requestBudget) reserveCost(milli int64) bool {
+	if milli < 0 || milli > math.MaxInt64-b.committedCostMilli || (b.maxCostMilli > 0 && milli > b.maxCostMilli-b.committedCostMilli) {
 		return false
 	}
 	b.committedCostMilli += milli
@@ -281,7 +293,11 @@ func (us *UpstreamScheduler) SettleCost(id string, reservedMilli, actualMilli in
 	if b == nil {
 		return
 	}
-	b.committedCostMilli += actualMilli - reservedMilli
+	if reservedMilli < 0 || reservedMilli > b.committedCostMilli || actualMilli < 0 {
+		return
+	}
+	remaining := b.committedCostMilli - reservedMilli
+	b.committedCostMilli = remaining + min(actualMilli, math.MaxInt64-remaining)
 }
 
 // RemainingCalls 报告预算剩余可派发次数（变体裁减的依据）。
@@ -349,15 +365,16 @@ func (us *UpstreamScheduler) AcquireLease(ctx context.Context, id, attempt, targ
 	return us.AcquireLeaseWithTokens(ctx, id, attempt, target, account, provider, class, 0)
 }
 func (us *UpstreamScheduler) AcquireLeaseWithTokens(ctx context.Context, id, attempt, target, account, provider string, class WorkClass, tokens int) (*Lease, error) {
-	return us.acquireLease(ctx, id, attempt, target, account, provider, class, tokens, true)
+	return us.acquireLease(ctx, id, attempt, target, account, provider, class, attemptReservation{tokens: tokens}, true)
 }
 
 // TryAcquireLeaseWithTokens 原子复核容量，但不排队等待某个已满部署。
 func (us *UpstreamScheduler) TryAcquireLeaseWithTokens(ctx context.Context, id, attempt, target, account, provider string, class WorkClass, tokens int) (*Lease, error) {
-	return us.acquireLease(ctx, id, attempt, target, account, provider, class, tokens, false)
+	return us.acquireLease(ctx, id, attempt, target, account, provider, class, attemptReservation{tokens: tokens}, false)
 }
 
-func (us *UpstreamScheduler) acquireLease(ctx context.Context, id, attempt, target, account, provider string, class WorkClass, tokens int, wait bool) (*Lease, error) {
+func (us *UpstreamScheduler) acquireLease(ctx context.Context, id, attempt, target, account, provider string, class WorkClass, reservation attemptReservation, wait bool) (*Lease, error) {
+	tokens := reservation.tokens
 	us.mu.Lock()
 	defer us.mu.Unlock()
 	reject := func(err error) (*Lease, error) { us.rejected++; return nil, err }
@@ -396,7 +413,21 @@ func (us *UpstreamScheduler) acquireLease(ctx context.Context, id, attempt, targ
 		}
 		ready := below(us.global, us.cfg.GlobalConcurrency) && below(us.providers[provider], us.cfg.ProviderConcurrency[provider]) && below(us.accounts[account], us.cfg.AccountConcurrency[account]) && below(us.targets[target], us.cfg.TargetConcurrency[target]) && (b == nil || below(b.inflight, b.maxParallel))
 		if ready {
+			if b != nil && reservation.costMilli > 0 {
+				// 首笔有价预留固定本请求的币种。无上限时仍允许异币调用，但不把金额相加。
+				if b.costCurrency != "" && reservation.currency != b.costCurrency {
+					if b.maxCostMilli > 0 {
+						return reject(errors.New("upstream currency does not match request cost budget"))
+					}
+					reservation.costMilli = 0
+				} else if !b.reserveCost(reservation.costMilli) {
+					return reject(ErrRequestBudget)
+				} else {
+					b.costCurrency = reservation.currency
+				}
+			}
 			lease := &Lease{ID: attempt, RequestID: id, AttemptID: attempt, TargetID: target, AccountID: account, ProviderID: provider, WorkClass: class, AcquiredAt: now, budget: b, reservedTokens: tokens, rateWindow: rw.start}
+			lease.reservedCostMilli = reservation.costMilli
 			us.global++
 			us.providers[provider]++
 			us.accounts[account]++
@@ -441,7 +472,8 @@ func (us *UpstreamScheduler) SettleTokens(lease *Lease, actual int) {
 		return
 	}
 	if rw := us.rates[lease.AccountID]; rw != nil && rw.start.Equal(lease.rateWindow) {
-		rw.tokens += actual - lease.reservedTokens
+		others := rw.tokens - lease.reservedTokens
+		rw.tokens = others + min(actual, math.MaxInt-others)
 		lease.reservedTokens = actual
 	}
 }

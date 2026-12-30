@@ -305,6 +305,12 @@ func knownTotalTokens(b []byte) *int64 {
 }
 
 func openAIUsageTotal(b []byte) *int64 {
+	total, _, _ := openAIReportedUsage(b)
+	return total
+}
+
+// 总量可以单独用于归集和 TPM，按价率结算还需要同一协议的完整输入、输出明细。
+func openAIReportedUsage(b []byte) (total, input, output *int64) {
 	var v struct {
 		Usage struct {
 			Total      *int64 `json:"total_tokens"`
@@ -314,23 +320,21 @@ func openAIUsageTotal(b []byte) *int64 {
 			Completion *int64 `json:"completion_tokens"`
 		} `json:"usage"`
 	}
-	if json.Unmarshal(b, &v) != nil {
-		return nil
+	if json.Unmarshal(b, &v) != nil || (v.Usage.Total != nil && *v.Usage.Total < 0) {
+		return nil, nil, nil
 	}
-	if v.Usage.Total != nil && *v.Usage.Total >= 0 {
-		return v.Usage.Total
+	total, input, output = v.Usage.Total, v.Usage.Input, v.Usage.Output
+	if input == nil && output == nil {
+		input, output = v.Usage.Prompt, v.Usage.Completion
 	}
-	if v.Usage.Total != nil {
-		return nil
+	if input == nil || output == nil || *input < 0 || *output < 0 || *input > int64(^uint64(0)>>1)-*output {
+		return total, nil, nil
 	}
-	if v.Usage.Input == nil && v.Usage.Output == nil {
-		v.Usage.Input, v.Usage.Output = v.Usage.Prompt, v.Usage.Completion
+	n := *input + *output
+	if total != nil && *total != n {
+		return total, nil, nil
 	}
-	if v.Usage.Input != nil && v.Usage.Output != nil && *v.Usage.Input >= 0 && *v.Usage.Output >= 0 && *v.Usage.Input <= int64(^uint64(0)>>1)-*v.Usage.Output {
-		n := *v.Usage.Input + *v.Usage.Output
-		return &n
-	}
-	return nil
+	return &n, input, output
 }
 
 func (j *CallJournal) Read(after uint64, limit int) (JournalPage, error) {

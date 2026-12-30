@@ -124,6 +124,14 @@ The judge router is not the final answering model. It receives a compact route-s
 
 The smart router treats judge scores as one weighted signal, not as an absolute command. If `judge.candidates` is configured, only that subset is sent to the judge and only that subset can receive judge-score boosts; other compatible candidates remain in the weighted router.
 
+## Per-request cost control
+
+With `max_request_cost_milli` set, Core checks each attempt before dispatch. Auto uses the currency of its routing profile. For Direct and MoV, the first paid reservation fixes the request currency. A missing target currency defaults to USD, and an omitted `unit_tokens` means 1,000 tokens. Core refuses unknown prices and incompatible currencies under a cap. It performs no exchange-rate conversion.
+
+The reservation uses the prepared payload size and output limit, including Target defaults. Client fields take precedence over same-name defaults. For Chat, Core uses the larger limit when both limit names are present and accounts for all `n` choices. Without a request or model limit, cost estimation uses 1,024 output tokens per choice. Account TPM enforcement requires a declared limit. Neither check changes generation parameters.
+
+A valid total can settle token usage. Cost settlement requires both input and output counts from the same protocol, consistent with any reported total. Missing or partial usage keeps the reservation. These estimates control later dispatches within the request and cannot guarantee the provider's final bill.
+
 ## MoV / MoA flows
 
 XRouter currently exposes named flow implementations through `flow`. The generic route-level `stages` array is reserved for a future stage DSL and is rejected by config validation in this release, so production configs should use the explicit flow fields below instead of expecting arbitrary stage execution.

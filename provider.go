@@ -178,66 +178,39 @@ func (s *Server) acquireTargetLeaseMode(ctx context.Context, targetName string, 
 	if err != nil {
 		return fail(err)
 	}
-	tokens := 0
-	if a, ok := s.cfg.Accounts[target.AccountID]; ok && a.TPM > 0 {
-		output := 0
-		keys := []string{"max_completion_tokens", "max_tokens"}
-		if kind == APIResponses {
-			keys = []string{"max_output_tokens"}
-		}
-		for _, key := range keys {
-			value, exists := prepared[key]
-			if !exists {
-				continue
-			}
-			n := numberFromAny(value)
-			if n <= 0 || math.IsNaN(n) || math.IsInf(n, 0) || n != math.Trunc(n) || n > float64(a.TPM) {
-				return fail(fmt.Errorf("invalid or over-budget %s for TPM accounting", key))
-			}
-			output = int(n)
-			break
-		}
-		if output <= 0 {
-			output = s.cfg.Models[target.ModelID].MaxOutputTokens
-		}
-		if output <= 0 {
-			return fail(fmt.Errorf("TPM accounting requires an output-token bound on the request or model"))
-		}
-		// UTF-8 bytes conservatively bound ordinary tokenizer input length. Upstream
-		// tokenization/hidden accounting is provider-specific; returned usage reconciles it.
-		if output > a.TPM || len(payload) > a.TPM-output {
+	tpm := s.cfg.Accounts[target.AccountID].TPM
+	capped := s.scheduler.HasCostCap(scheduleID(ctx))
+	output, err := attemptOutputBound(target, kind, prepared, tpm > 0)
+	if err != nil && (capped || tpm > 0) {
+		return fail(err)
+	}
+	var reservation attemptReservation
+	if tpm > 0 {
+		// UTF-8 bytes conservatively bound ordinary tokenizer input length.
+		if output > tpm || len(payload) > tpm-output {
 			return fail(ErrRateLimit)
 		}
-		tokens = len(payload) + output
+		reservation.tokens = len(payload) + output
 	}
-	acquire := s.scheduler.AcquireLeaseWithTokens
-	if !wait {
-		acquire = s.scheduler.TryAcquireLeaseWithTokens
-	}
-	lease, err := acquire(ctx, scheduleID(ctx), randomID("att_"), targetName, target.AccountID, target.Provider, class, tokens)
-	if err == nil {
-		lease.heldProbe = probeHeld
-		// 成本预留与 TPM 用同一保守上界（载荷字节 + 输出上界）。配置了金额上限时，
-		// 价率未知或币种不一致按保守拒绝，不当作免费。
-		outputBound := s.attemptOutputBound(target, kind, body)
-		if milli, known := estimateAttemptCostMilli(target, int64(len(payload)), int64(outputBound)); known {
-			if !s.scheduler.ReserveCost(scheduleID(ctx), milli) {
-				// 本地拒绝路径必须同时归还租约与探针，否则半开账号被永久占用。
-				s.scheduler.ReleaseLease(lease)
-				lease, err = nil, ErrRequestBudget
-			} else {
-				lease.reservedCostMilli = milli
-			}
-		} else if s.scheduler.HasCostCap(scheduleID(ctx)) {
-			s.scheduler.ReleaseLease(lease)
-			lease = nil
-			err = fmt.Errorf("upstream pricing is unknown or in a mismatched currency; refusing dispatch under a request cost cap")
+	milli, known := estimateAttemptCostMilli(target, int64(len(payload)), int64(output))
+	currency := firstNonEmpty(target.Pricing.Currency, "USD")
+	if s.access != nil {
+		route := s.cfg.Routes[s.cfg.Services[s.access.ServiceID].Route]
+		if normalizeRouteKind(firstNonEmpty(route.Kind, route.Type)) == "auto" && currency != s.cfg.Runtime.Routing.profile(route).Currency {
+			known = false
 		}
 	}
-	if err != nil && probeHeld {
-		s.releaseAccountProbe(probeAccount)
+	if known && err == nil {
+		reservation.costMilli, reservation.currency = milli, currency
+	} else if capped {
+		return fail(errors.New("upstream pricing is unknown or in a mismatched currency under a request cost cap"))
 	}
-	return lease, target, err
+	lease, err := s.scheduler.acquireLease(ctx, scheduleID(ctx), randomID("att_"), targetName, target.AccountID, target.Provider, class, reservation, wait)
+	if err != nil {
+		return fail(err)
+	}
+	lease.heldProbe = probeHeld
+	return lease, target, nil
 }
 
 // releaseAccountProbe 释放本请求占用的半开探针；未派发的探针必须归还，
@@ -258,54 +231,15 @@ func (s *Server) releaseAccountProbe(accountID string) {
 func (s *Server) finishTargetLease(ctx context.Context, lease *Lease, res UpstreamResult) {
 	defer s.scheduler.ReleaseLease(lease)
 	if res.Err == nil {
-		// Chat 返回 prompt_tokens/completion_tokens；原生 Responses 与流式
-		// usage 块返回 input_tokens/output_tokens。指针解析区分“字段存在但为 0”
-		// 和“字段缺失”：只有确实携带 usage 才把预留替换为实际金额，缺 usage
-		// 保留预留（保守），否则无用量计量的响应会错误退回全部成本预留。
-		var v struct {
-			Usage *struct {
-				Total        *int `json:"total_tokens"`
-				Prompt       *int `json:"prompt_tokens"`
-				Completion   *int `json:"completion_tokens"`
-				InputTokens  *int `json:"input_tokens"`
-				OutputTokens *int `json:"output_tokens"`
-			} `json:"usage"`
+		total, input, output := openAIReportedUsage(res.Body)
+		if total != nil && *total <= math.MaxInt {
+			s.scheduler.SettleTokens(lease, int(*total))
 		}
-		if json.Unmarshal(res.Body, &v) == nil && v.Usage != nil {
-			prompt, completion := v.Usage.Prompt, v.Usage.Completion
-			if prompt == nil {
-				prompt = v.Usage.InputTokens
-			}
-			if completion == nil {
-				completion = v.Usage.OutputTokens
-			}
-			total := v.Usage.Total
-			if (total == nil || *total <= 0) && (prompt != nil || completion != nil) {
-				t := 0
-				if prompt != nil {
-					t += *prompt
-				}
-				if completion != nil {
-					t += *completion
-				}
-				total = &t
-			}
-			if total != nil && *total > 0 {
-				s.scheduler.SettleTokens(lease, *total)
-			}
-			if lease.reservedCostMilli > 0 && (prompt != nil || completion != nil) {
-				if target, ok := s.targetByName(lease.TargetID); ok {
-					var inTokens, outTokens int64
-					if prompt != nil {
-						inTokens = int64(*prompt)
-					}
-					if completion != nil {
-						outTokens = int64(*completion)
-					}
-					if actual, known := settleAttemptCostMilli(target, inTokens, outTokens); known {
-						s.scheduler.SettleCost(lease.RequestID, lease.reservedCostMilli, actual)
-						lease.reservedCostMilli = 0
-					}
+		if lease.reservedCostMilli > 0 && input != nil && output != nil {
+			if target, ok := s.targetByName(lease.TargetID); ok {
+				if actual, known := settleAttemptCostMilli(target, *input, *output); known {
+					s.scheduler.SettleCost(lease.RequestID, lease.reservedCostMilli, actual)
+					lease.reservedCostMilli = 0
 				}
 			}
 		}
@@ -789,24 +723,42 @@ func openAIProtocolSupported(target ResolvedTarget, endpoint ResolvedEndpoint, k
 	return targetAllowsKind(target, kind) && endpointSupportsKind(endpoint, kind)
 }
 
-// attemptOutputBound 返回用于成本/TPM 保守上界的输出 token 数；无法确定时为 0。
-func (s *Server) attemptOutputBound(target ResolvedTarget, kind APIKind, body map[string]any) int {
-	keys := []string{"max_completion_tokens", "max_tokens"}
+// 在目标默认参数合并后读上限。Chat 的两个别名同时出现时按较大者预留，
+// 每个候选都可能生成到上限。这里不改写发送给上游的参数。
+func attemptOutputBound(target ResolvedTarget, kind APIKind, prepared map[string]any, requireBound bool) (int, error) {
+	keys := []string{"max_completion_tokens", "max_tokens", "n"}
 	if kind == APIResponses {
 		keys = []string{"max_output_tokens"}
 	}
+	output, choices := 0, 1
 	for _, key := range keys {
-		if n := numberFromAny(body[key]); n > 0 && n == math.Trunc(n) && !math.IsNaN(n) && !math.IsInf(n, 0) {
-			return int(n)
+		value, exists := prepared[key]
+		if !exists {
+			continue
+		}
+		n := numberFromAny(value)
+		if n <= 0 || n != math.Trunc(n) || n >= float64(math.MaxInt) {
+			return 0, fmt.Errorf("invalid %s for token accounting", key)
+		}
+		if key == "n" {
+			choices = int(n)
+		} else {
+			output = max(output, int(n))
 		}
 	}
-	if m := s.cfg.Models[target.ModelID]; m.MaxOutputTokens > 0 {
-		return m.MaxOutputTokens
+	if output == 0 {
+		output = target.MaxOutputTokens
 	}
-	if target.MaxOutputTokens > 0 {
-		return target.MaxOutputTokens
+	if output <= 0 {
+		if requireBound {
+			return 0, errors.New("TPM accounting requires an output-token bound on the request or model")
+		}
+		output = 1024 // 沿用费用估计缺省值，不作为真实用量。
 	}
-	return 1024 // 与 routing profile 默认输出估计一致；仅作费用/租约预留，不是账单
+	if output > math.MaxInt/choices {
+		return 0, errors.New("output-token reservation exceeds accounting range")
+	}
+	return output * choices, nil
 }
 
 // estimateAttemptCostMilli 用保守输入/输出上界估计一次尝试的成本（毫单位）。
@@ -822,7 +774,7 @@ func settleAttemptCostMilli(target ResolvedTarget, promptTokens, completionToken
 func attemptCostMilli(target ResolvedTarget, inputTokens, outputTokens int64) (int64, bool) {
 	price := target.Pricing
 	known := boolPtrValue(price.Known, price.CostIn > 0 || price.CostOut > 0)
-	if !known || price.CostIn < 0 || price.CostOut < 0 {
+	if !known || inputTokens < 0 || outputTokens < 0 || price.CostIn < 0 || price.CostOut < 0 || price.UnitTokens < 0 {
 		return 0, false
 	}
 	unit := int64(price.UnitTokens)
@@ -830,8 +782,9 @@ func attemptCostMilli(target ResolvedTarget, inputTokens, outputTokens int64) (i
 		unit = 1000 // 每 1K token 价率是唯一缺省；不静默改为 1M
 	}
 	cost := (float64(inputTokens)*price.CostIn + float64(outputTokens)*price.CostOut) / float64(unit)
-	if math.IsNaN(cost) || math.IsInf(cost, 0) {
+	milli := math.Ceil(cost * 1000)
+	if math.IsNaN(milli) || milli >= float64(math.MaxInt64) {
 		return 0, false
 	}
-	return int64(math.Ceil(cost * 1000)), true
+	return int64(milli), true
 }
