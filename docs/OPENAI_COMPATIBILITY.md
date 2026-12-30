@@ -66,9 +66,7 @@ committed stream. No observed terminal event means no `response_status`, not a
 fabricated success; historical records remain unclassified. Chat refusals and shim
 wrapper status are not mislabeled as native Responses terminal events. Missing
 stream usage stays unknown. Refusal/tool deltas and SSE errors are forwarded as
-received and are not saved as content in the journal. Terminal events larger than
-the bounded capture line (64 KiB) may leave outcome or usage unobserved; forwarding
-is unaffected. This is local protocol coverage, not real-provider conformance proof.
+received and are not saved as content in the journal. Core joins all `data:` lines in an SSE event before reading usage, terminal status, errors and actor deltas. An observed error or failed or incomplete generation suppresses posthoc observation. A line or combined event payload over 64 KiB is skipped for telemetry until the next event boundary. Forwarding continues byte for byte.
 
 Native terminal event shapes follow the [official OpenAI Responses streaming-event reference](https://developers.openai.com/api/reference/resources/responses/streaming-events).
 
