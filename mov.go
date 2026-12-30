@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -494,7 +496,7 @@ func (s *Server) movCascadeBudgetV2(ctx context.Context, r *http.Request, body m
 
 // movBestOfNV2 是自适应 Best-of-N 的新版契约（F04）：首批 sample_min（默认 3），
 // 无严格多数再补 2 个；每个采样独立 attempt，不重复采旧样本；
-// 结构化 normalizer（JSON 规范化/文本空白归一）判定多数。
+// 按精确十进制数、JSON 结构或空白归一的文本判定多数。
 func (s *Server) movBestOfNV2(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
 	route := decision.Route
 	target := firstNonEmpty(route.Target, route.Aggregator)
@@ -514,6 +516,15 @@ func (s *Server) movBestOfNV2(ctx context.Context, r *http.Request, body map[str
 	if nMin < 1 || nMax < nMin || nMax > 16 {
 		return UpstreamResult{}, fmt.Errorf("best_of_n_v2 requires 1 <= sample_min <= sample_max <= 16")
 	}
+	// 先应用现有采样默认值的优先级。只在派生样本中调整多样性，汇总仍用原请求。
+	sampleBase := cloneTopLevelJSONMap(body)
+	if t, ok := s.targetByName(target); ok {
+		for _, key := range []string{"temperature", "top_p"} {
+			if _, set := sampleBase[key]; !set && t.ExtraBody[key] != nil {
+				sampleBase[key] = t.ExtraBody[key]
+			}
+		}
+	}
 	sample := func(offset, batch int) []referenceOutput {
 		out := make([]referenceOutput, batch)
 		var wg sync.WaitGroup
@@ -530,8 +541,8 @@ func (s *Server) movBestOfNV2(ctx context.Context, r *http.Request, body map[str
 					return
 				}
 				defer func() { <-sem }()
-				// 独立采样：diversity 参数按采样序号分布，不复制同一请求。
-				sampleBody := buildReferenceBody(body, route, i)
+				sampleBody := buildReferenceBody(sampleBase, route, offset+i)
+				applySamplingDiversity(sampleBody, offset+i)
 				req := withFlowNode(r, fmt.Sprintf("sample_%d", offset+i), "sample")
 				res := s.callTargetWithLease(ctx, target, APIChat, sampleBody, req, WorkClassEssential)
 				s.metrics.RecordResult(ctx, decision.RouteName+"/sample", target, res)
@@ -882,7 +893,7 @@ func (s *Server) movMapReduceSpecialists(ctx context.Context, r *http.Request, b
 		if strings.TrimSpace(st.Task) == "" {
 			return UpstreamResult{}, fmt.Errorf("map_reduce subtask %q has an empty task", st.ID)
 		}
-		key := consistencyKey(st.Task)
+		key := answerKey(st.Task, false)
 		if seenTasks[key] {
 			return UpstreamResult{}, fmt.Errorf("map_reduce subtask %q duplicates another subtask", st.ID)
 		}
@@ -1011,7 +1022,7 @@ func (s *Server) movBestOfN(ctx context.Context, r *http.Request, body map[strin
 			continue
 		}
 		usable++
-		key := consistencyKey(ref.Text)
+		key := answerKey(ref.Text, false)
 		counts[key]++
 		if counts[key] > bestCount {
 			best = i
@@ -1347,15 +1358,64 @@ func nthAvailable(n int, lists ...[]string) string {
 	return ""
 }
 
-// Exact JSON structural equality or whitespace-normalized text, not semantic
-// equivalence. Numeric strings and differently worded answers remain distinct.
-func consistencyKey(text string) string {
+func consistencyKey(text string) string { return answerKey(text, true) }
+
+// v1 一致性和 Map-Reduce 任务去重继续保留数字的原始表示。只有 v2 投票归一数值。
+func answerKey(text string, numeric bool) string {
 	var value any
 	dec := json.NewDecoder(strings.NewReader(strings.TrimSpace(text)))
 	dec.UseNumber()
 	if json.Valid([]byte(text)) && dec.Decode(&value) == nil {
+		if numeric {
+			value = normalizeAnswerNumbers(value)
+		}
 		raw, _ := json.Marshal(value)
 		return "json:" + string(raw)
 	}
 	return "text:" + strings.Join(strings.Fields(text), " ")
+}
+
+func normalizeAnswerNumbers(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		for k, item := range v {
+			v[k] = normalizeAnswerNumbers(item)
+		}
+	case []any:
+		for i, item := range v {
+			v[i] = normalizeAnswerNumbers(item)
+		}
+	case json.Number:
+		return normalizedDecimal(v)
+	}
+	return value
+}
+
+// 保留有效数字和十进制指数，不经过 float64，也不按指数展开大整数。
+// 指数无法安全表示时保留原数，避免把不同答案误归为一组。
+func normalizedDecimal(n json.Number) json.Number {
+	mantissa := n.String()
+	var exponent int64
+	if i := strings.IndexAny(mantissa, "eE"); i >= 0 {
+		power, err := strconv.ParseInt(mantissa[i+1:], 10, 64)
+		if err != nil {
+			return n
+		}
+		mantissa, exponent = mantissa[:i], power
+	}
+	sign := ""
+	if strings.HasPrefix(mantissa, "-") {
+		sign, mantissa = "-", mantissa[1:]
+	}
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	digits := strings.TrimLeft(whole+fraction, "0")
+	if digits == "" {
+		return "0"
+	}
+	coefficient := strings.TrimRight(digits, "0")
+	shift := int64(len(digits) - len(coefficient) - len(fraction))
+	if (shift > 0 && exponent > math.MaxInt64-shift) || (shift < 0 && exponent < math.MinInt64-shift) {
+		return n
+	}
+	return json.Number(sign + coefficient + "e" + strconv.FormatInt(exponent+shift, 10))
 }

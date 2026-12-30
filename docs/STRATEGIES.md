@@ -170,7 +170,11 @@ flowchart TD
 
 ### 3. Best-of-N self-consistency
 
-Runs a fixed set of samples with sampling diversity. Canonical JSON or whitespace-normalized text forms exact groups; a strict majority of usable samples returns an original completion. No majority triggers synthesis without resampling. Adaptive n_min/n_max and semantic/numeric normalizers remain target features.
+`best_of_n_v2` starts with `sample_min` samples (default 3). If no answer has a strict majority among usable samples, it adds up to two new samples per batch until `sample_max` (default 5, maximum 16). A majority returns one original completion. Remaining disagreement triggers aggregation once, using the original generation settings.
+
+Each sample has a distinct attempt and a stable index across batches. Sampling uses the existing diversity settings. Temperatures below 0.7 or absent start at 0.7 and rise by 0.05 per index up to 1.0. Higher configured temperatures and explicit seeds stay unchanged. The default `top_p` is 0.95. Fixed seeds and repeated settings can produce identical answers.
+
+Voting normalizes text whitespace and JSON key order. V2 also groups equivalent JSON numbers such as `1`, `1.00` and `1e0` without rounding large integers or treating quoted strings as numbers. The legacy `best_of_n_self_consistency_v1` retains its fixed sample count and original numeric representation.
 
 Use for: math, short reasoning, deterministic verification.
 
