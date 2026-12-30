@@ -15,11 +15,14 @@ ifneq ($(strip $(WEBUI_MISSING)),)
 .PHONY: $(WEBUI_STAMP)
 endif
 
-.PHONY: test-platform build-platform build-web build-console build-platform-web check-product smoke-platform smoke-console smoke-recovery smoke-restore
+.PHONY: test-platform test-web build-platform build-web build-console build-platform-web check-product smoke-platform smoke-console smoke-recovery smoke-restore
 
 test-platform:
 	cd platform && $(GO) vet ./...
 	cd platform && $(GO) test ./... && $(GO) test -race -count=1 ./...
+
+test-web:
+	node --experimental-strip-types --test web/tests/*.test.mjs
 
 build-platform:
 	mkdir -p $(DIST_DIR)
@@ -55,7 +58,7 @@ smoke-recovery: build build-platform
 smoke-restore: build build-platform
 	python3 scripts/smoke-restore.py
 
-check-product: check-docs vet test race test-platform
+check-product: check-docs vet test race test-platform test-web
 	$(MAKE) build-console build-platform-web
 	python3 scripts/smoke-platform.py --expect-web
 	python3 scripts/smoke-console.py
@@ -105,7 +108,9 @@ build:
 smoke: build
 	scripts/smoke-local.sh
 
-ci: check-docs vet test race build smoke release-snapshot
+ci: check-product
+	$(MAKE) smoke
+	$(MAKE) release-snapshot
 
 docker:
 	docker build \
@@ -135,6 +140,8 @@ package-current: build-console build-platform-web
 	cp $(DIST_DIR)/xrouter-platform$(BIN_EXT) $(PACKAGE_DIR)/$(PACKAGE_NAME)/
 	cp README.md LICENSE config.example.json $(PACKAGE_DIR)/$(PACKAGE_NAME)/
 	cp -R docs examples $(PACKAGE_DIR)/$(PACKAGE_NAME)/
+	mkdir -p $(PACKAGE_DIR)/$(PACKAGE_NAME)/web
+	cp web/USAGE.md $(PACKAGE_DIR)/$(PACKAGE_NAME)/web/
 	if [ "$(GOOS)" = "windows" ]; then \
 		(cd $(PACKAGE_DIR) && zip -qr $(PACKAGE_NAME).zip $(PACKAGE_NAME)); \
 	else \

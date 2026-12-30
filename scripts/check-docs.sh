@@ -11,6 +11,7 @@ required_files=(
   "Dockerfile"
   "platform/Dockerfile"
   "web/index.html"
+  "web/USAGE.md"
   "platform/go.mod"
   "web/package-lock.json"
   "config.example.json"
@@ -80,7 +81,7 @@ for path in json_paths:
     except Exception as exc:  # noqa: BLE001 - script reports the failing file.
         errors.append(f"{path}: invalid JSON: {exc}")
 
-markdown_paths = [pathlib.Path("README.md")]
+markdown_paths = [pathlib.Path("README.md"), pathlib.Path("web/USAGE.md")]
 markdown_paths.extend(sorted(pathlib.Path("docs").glob("*.md")))
 markdown_paths.extend(sorted(pathlib.Path("docs/design").glob("*.md")))
 link_pattern = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
@@ -134,6 +135,7 @@ for needle in (
 
 release = pathlib.Path(".github/workflows/release.yml").read_text(encoding="utf-8")
 for needle in (
+    "make test-web",
     "scripts/check-docs.sh",
     "scripts/smoke-local.sh",
     "go test -race -count=1 ./...",

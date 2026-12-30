@@ -35,6 +35,12 @@ class WebBuildTests(unittest.TestCase):
         self.assertEqual(plan.count('-tags webui'), 2)
         self.assertNotIn('npm ', self.commands('build', 'build-platform'))
 
+    def test_product_runs_web_tests_and_ships_only_the_ui_guide(self):
+        self.assertIn('--test web/tests/*.test.mjs', self.commands('check-product'))
+        plan = self.commands('package-current')
+        self.assertIn('cp web/USAGE.md ', plan)
+        self.assertNotIn('cp -R web ', plan)
+
     def test_removed_assets_invalidate_a_warm_build(self):
         for root in ('web/console/dist', 'platform/ui'):
             for name in ('index.html', 'assets/main.js', 'assets/main.css'):

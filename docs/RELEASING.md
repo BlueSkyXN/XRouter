@@ -5,7 +5,7 @@ XRouter releases are tag-driven. A release publishes multi-platform binary archi
 ## Local preflight
 
 ```bash
-make fmt
+test -z "$(gofmt -l ./*.go ./platform/*.go)"
 make check-docs
 make vet
 make test
@@ -57,7 +57,7 @@ SHA256SUMS
 
 The workflow and local snapshots both use `make package-current` to create a pair of binaries from the same checkout. The gateway embeds the Console and the platform embeds its own web application. Linux race tests require CGO. Cross-compilation of the shipped binaries uses CGO disabled.
 
-Each archive contains:
+Each archive includes both executables, the configuration example and the operator guides.
 
 ```text
 xrouter / xrouter.exe
@@ -67,6 +67,7 @@ LICENSE
 config.example.json
 docs/
 examples/
+web/USAGE.md
 ```
 
 The workflow also publishes:

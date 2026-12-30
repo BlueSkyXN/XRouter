@@ -5,7 +5,7 @@
 From the repository root:
 
 ```bash
-make fmt
+test -z "$(gofmt -l ./*.go ./platform/*.go)"
 make check-docs
 make vet
 make test
@@ -13,12 +13,13 @@ make race
 make build
 ./dist/xrouter -version
 make smoke
+make check-product
 ```
 
 Equivalent explicit commands:
 
 ```bash
-gofmt -w *.go
+gofmt -l ./*.go ./platform/*.go
 scripts/check-docs.sh
 go vet ./...
 go test ./...
@@ -26,6 +27,12 @@ go test -race -count=1 ./...
 make build
 ./dist/xrouter -version
 scripts/smoke-local.sh
+make test-platform test-web
+make build-console build-platform-web
+python3 scripts/smoke-platform.py --expect-web
+python3 scripts/smoke-console.py
+python3 scripts/smoke-recovery.py
+python3 scripts/smoke-restore.py
 ```
 
 ## Test coverage
@@ -55,6 +62,8 @@ The Go test suite covers:
 - race plan expansion with reasoning effort ladders
 
 ## Scripted checks
+
+`make test-web` runs the TypeScript-backed unit tests with Node 22.12 or later. Both the product CI job and the release preflight run this command. The browser scenarios in [the UI guide](../web/USAGE.md) and the [evaluation walkthrough](EVALUATIONS.md) require a local browser and run separately.
 
 Run `make check-product` to include the separate Platform module and both React entry points. A clean build compiles the web assets before either Go embed step. The API-only `make build` and `make build-platform` do not require Node. In the product check, `scripts/smoke-platform.py --expect-web` requests the HTML, JavaScript and CSS from both binaries to detect a missing asset or a fallback HTML response.
 
@@ -204,16 +213,11 @@ CI uses the maintained `stable` Go toolchain, while `go.mod` states the minimum 
 `scripts/check-docs.sh` includes nested design/example checks and `scripts/check-design-docs.py` checks preserved reference bytes and the capability map. The separate `scripts/compare-legacy-algorithms.py` runs matching probes against local Git revisions or the retained v5 source tree; it requires that history/tree to be present and is not silently assumed to run on a shallow CI checkout. See [comparison scope and results](design/10_TESTING_AND_MEASUREMENTS.md).
 
 编译后可额外运行 `python3 scripts/smoke-design.py`，使用独立 Python 模拟服务执行全部教学 HTTP 样例；该命令不调用真实模型。离线 HTML 的生成依赖单独列在 `scripts/requirements-docs.txt`，不作为 Go 构建依赖。
-# Platform / Console product gate
+## Platform / Console product gate
 
-`make check-product` validates both Go modules, both web builds, the temporary
-Core/Platform integration, standalone Console binary smoke (no Platform process
-or database), and process-recovery smoke. `make smoke-console` runs just Console with bundled UI; an already
-built current UI binary can use `python3 scripts/smoke-console.py`. These checks use
-local mocks, not paid providers. Dependencies must be available; first installation needs
-network access. The CI `product` job uses Go 1.27 and Node 22. Root `go test ./...`
-alone does not test the nested Platform module. Workflow configuration is not proof
-of a successful remote run.
+`make check-product` exercises both Go modules, the web unit tests, both web builds, a temporary Core and Platform pair, a standalone Console, process recovery and [restoration into new directories](RESTORE.md). The checks use local mocks. First-time setup needs the Go and npm dependencies. The CI `product` job uses Go 1.27 and Node 22.
+
+For a standalone Console check, run `make smoke-console` or use `python3 scripts/smoke-console.py` with an existing UI-enabled Core. The root `go test ./...` command excludes the nested Platform module. Use `make ci` for the product gate, the separate Core API smoke test and local multi-platform archives.
 
 Do not run root `go test ./...` concurrently with `npm ci` replacing node_modules;
 package discovery may encounter temporarily removed directories. The normal aggregate

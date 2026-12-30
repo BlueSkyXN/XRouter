@@ -88,6 +88,7 @@ jobs:
           ./dist/xrouter-platform -version
       - name: WebUI binary build smoke
         run: |
+          make test-web
           make build-console build-platform-web CGO_ENABLED=0 VERSION="${RELEASE_TAG}" COMMIT="$(git rev-parse HEAD)" DATE=release-preflight
           ./dist/xrouter -version
           ./dist/xrouter-platform -version

@@ -2,7 +2,7 @@
 
 ## Goal
 
-XRouter is a single-Go OpenAI-compatible routing layer. It lets clients keep using OpenAI-style requests while XRouter decides how to dispatch the request to upstream providers.
+XRouter Core is a standalone Go gateway with an optional embedded Console. The separate Platform process manages teams, service grants, applications and usage in SQLite. It forwards authorized requests to Core, which owns routing and upstream execution. Both accept OpenAI-style requests.
 
 The product is intentionally infrastructure-oriented:
 
@@ -21,10 +21,11 @@ flowchart TD
   C --> D[Resolve route from config]
   D --> E{Route kind}
   E -->|direct_alias| F[Map to fixed target]
-  E -->|smart_router| G[Score candidates]
+  E -->|smart_router| G[Filter deployments and rank logical models]
   E -->|mov/moa| H[Run multi-model flow]
   E -->|passthrough| I[Forward original model ID]
-  G --> J[Selected single target]
+  G --> J[Pick an eligible deployment at dispatch]
+  G -->|Eligible multi-model request| H
   F --> K[Call provider]
   J --> K
   H --> L[Aggregate/select/finalize]
@@ -43,9 +44,9 @@ flowchart TD
 | Go HTTP server | Exposes `/v1/chat/completions`, `/v1/responses`, `/v1/models`, health, metrics, and optional debug endpoints. |
 | Strategy resolver | Converts request `model` into a configured route. Exact match wins over prefix match. |
 | Provider client | Sends OpenAI-compatible requests to OpenAI, OpenRouter, or custom providers. |
-| Smart router | Hard-filters candidates, then scores and selects one target. |
+| Smart router | Filters candidates, ranks models once per logical identity and selects a deployment within the allowed pool and priority tier. |
 | Prefix-cache BK | Tracks prefix-hash affinity per target to improve repeated-prefix locality. |
-| Judge router | Optional small-model route selector; it chooses target, not final answer. |
+| Judge router | Optionally adjusts the ranking of eligible models within a bounded probe budget. |
 | MoV executor | Executes multi-model orchestration flows. |
 | Metrics store | Tracks count, latency, and status by route/target. |
 | Sticky store | Keeps session-to-target affinity when enabled. |

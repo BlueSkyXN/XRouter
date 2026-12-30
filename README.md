@@ -9,7 +9,9 @@ XRouter 是一个自托管的模型路由服务。客户端通过 `/v1/chat/comp
 
 ## 算法设计与当前实现
 
-**先读 [中文算法与实现手册](docs/design/README.md)**：明确区分当前实现、完整目标和未完成项，并提供十类 MoV、四类 Race 的逐步说明、模拟示例及旧版对照。当前 Auto 仍主要按 Target 评分，不是完整的 Model→Pool→Target 两阶段选择；`map_reduce_specialists_v1` 仍复用并行汇总。完整旧目标继续保留，不把现有简化实现改写成最终设计。
+Auto 使用 `two_stage_v1`。先排除不支持所需协议、上下文或输出长度的部署，再按逻辑模型排名。同一模型的多个账号只占一个候选位置。运行时从获准的部署中选择可用账号，记录每次实际尝试。
+
+需要把任务拆成不同子任务时，选择 `map_reduce_specialists_v2`。旧版 `map_reduce_specialists_v1` 仍执行并行参考和汇总。可发布的服务组合以 [Core 能力清单](docs/PLATFORM.md)为准。算法原理、模拟示例和历史对照见[中文手册](docs/design/README.md)。
 
 ## XRouter 做什么
 
@@ -64,7 +66,8 @@ Provider credentials 应优先通过环境变量注入，例如 `OPENAI_API_KEY`
 │   ├── smoke-local.sh             # non-live local HTTP smoke test
 │   ├── smoke-console.py           # standalone Core + Console binary smoke
 │   ├── smoke-platform.py          # Core + Platform binary integration smoke
-│   └── smoke-recovery.py          # disposable process crash / ACK / drain checks
+│   ├── smoke-recovery.py          # disposable process crash / ACK / drain checks
+│   └── smoke-restore.py           # restore the paired services in new directories
 ├── .github/
 │   ├── AGENTS.md                 # CI/release/GHCR guardrail
 │   └── workflows/
@@ -96,6 +99,7 @@ Provider credentials 应优先通过环境变量注入，例如 `OPENAI_API_KEY`
 ## 文档入口
 
 - [Platform 与 Console](docs/PLATFORM.md)：当前闭环、配置和构建。
+- [界面使用说明](web/USAGE.md)：资源编辑、草稿发布、服务授权、用量回查与角色操作。
 - [批量评测](docs/EVALUATIONS.md)：显式执行样本、核实用量和比较版本。
 - [备份与回迁](docs/RESTORE.md)：核对两端状态，在新目录验证续办和回滚。
 - [开发实施状态](docs/IMPLEMENTATION_STATUS.md)：M0–M5 实际进度与未完成项。
@@ -180,28 +184,21 @@ Pool            Model Pool / Deployment Pool
 Route           客户端可见 model ID 的策略入口
 ```
 
-当前可执行路径是 `Route → Target → Account`：Target 明确绑定 Account，实际请求受到账号、Target 和全局并发限制；失败账号具有冷却恢复行为。配置编译为不可变 Snapshot，支持应用、重启恢复和回滚。
+Direct 按配置使用指定部署。Auto 可以用 `model_pool` 限定逻辑模型，用模型的 `deployment_pool` 限定该模型可用的部署。重试时先选可用的最高优先层，同层有不同故障域可选时优先切换。账号、部署、全局并发和请求预算始终生效。
 
-`Pool` 与 `failure_domain` 已有配置模型，但尚未形成可执行的 Pool 选择或跨故障域分散调度；不要把它们当作已完成的自动多账号故障转移功能。需要备用账号时，先定义不同账号的 Target，并在 Route 中明确配置 fallback/candidates。
+每个请求使用进入时的配置快照。发布新版本不会改变已经开始的请求。配置、凭据和事件日志的恢复方法见[成套回迁](docs/RESTORE.md)。
 
 ## 测试和构建
 
+在源码根目录运行产品检查。该命令覆盖两个 Go 模块、前端单元测试、两套页面构建、模拟请求和恢复演练。首次构建需要准备 Go 和 npm 依赖。
+
 ```bash
-make fmt
-make check-docs
-make vet
-make test
-make race
-make build
+make check-product
 ./dist/xrouter -version
-make smoke
+./dist/xrouter-platform -version
 ```
 
-构建后的本机 binary 位于：
-
-```text
-dist/xrouter
-```
+单独执行 `make build` 或 `make smoke` 会生成纯 API 版 Core。如需恢复嵌入式页面，请运行 `make build-console build-platform-web`。用 `make test`、`make test-platform` 和 `make test-web` 可分别检查三个模块。
 
 ## Docker
 

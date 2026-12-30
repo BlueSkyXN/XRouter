@@ -4,7 +4,7 @@ This directory is the maintained documentation surface for XRouter. It should de
 
 ## 中文算法与实现手册
 
-从 [算法手册](design/README.md) 进入：当前真实公式、完整目标、十类 MoV、四类 Race、运行预算、16 条可运行教学路由、83 项旧能力对照及后续实施。当前能力与目标要求分开说明，旧目标原稿逐字保留在 `design/reference/`，不代表全部已经实现。
+先按[界面指南](../web/USAGE.md)操作 Console 和 Platform。配置可用的路由与预算时，查阅[配置字段](CONFIGURATION.md)和[策略说明](STRATEGIES.md)。[算法手册](design/README.md)保留十类 MoV、四类 Race、16 条教学路由和 83 项历史能力对照。原设计与伪代码位于 `design/reference/`，当前支持范围见[实施状态](IMPLEMENTATION_STATUS.md)。
 
 ## First Reads
 
