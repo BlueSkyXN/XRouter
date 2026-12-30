@@ -259,6 +259,8 @@ def check_synthesis_usage(api, app, revision, request_ids):
 
 
 def main():
+    if not __debug__:
+        raise SystemExit('smoke-platform.py requires Python assertions. Remove -O or -OO and unset PYTHONOPTIMIZE.')
     mock = ThreadingHTTPServer(('127.0.0.1', 0), Provider)
     worker = threading.Thread(target=mock.serve_forever, daemon=True)
     worker.start()
