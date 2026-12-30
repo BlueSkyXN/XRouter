@@ -171,24 +171,36 @@ func (s *Server) acquireTargetLeaseMode(ctx context.Context, targetName string, 
 		}
 		return nil, target, err
 	}
-	// Account for the actual target-specific payload, including extra_body;
-	// the same bound feeds cost reservation below.
+	reservation, err := s.reservationForAttempt(ctx, target, endpoint, kind, body, class)
+	if err != nil {
+		return fail(err)
+	}
+	lease, err := s.scheduler.acquireLease(ctx, scheduleID(ctx), randomID("att_"), targetName, target.AccountID, target.Provider, class, reservation, wait)
+	if err != nil {
+		return fail(err)
+	}
+	lease.heldProbe = probeHeld
+	return lease, target, nil
+}
+
+// 探测前估算答题费用和实际派发共用同一份目标参数、价率与输出上限。
+func (s *Server) reservationForAttempt(ctx context.Context, target ResolvedTarget, endpoint ResolvedEndpoint, kind APIKind, body map[string]any, class WorkClass) (attemptReservation, error) {
 	prepared := prepareAttemptBody(ctx, body, target, endpoint, kind, class)
 	payload, err := json.Marshal(prepared)
 	if err != nil {
-		return fail(err)
+		return attemptReservation{}, err
 	}
 	tpm := s.cfg.Accounts[target.AccountID].TPM
 	capped := s.scheduler.HasCostCap(scheduleID(ctx))
 	output, err := attemptOutputBound(target, kind, prepared, tpm > 0)
 	if err != nil && (capped || tpm > 0) {
-		return fail(err)
+		return attemptReservation{}, err
 	}
 	var reservation attemptReservation
 	if tpm > 0 {
 		// UTF-8 bytes conservatively bound ordinary tokenizer input length.
 		if output > tpm || len(payload) > tpm-output {
-			return fail(ErrRateLimit)
+			return attemptReservation{}, ErrRateLimit
 		}
 		reservation.tokens = len(payload) + output
 	}
@@ -203,14 +215,9 @@ func (s *Server) acquireTargetLeaseMode(ctx context.Context, targetName string, 
 	if known && err == nil {
 		reservation.costMilli, reservation.currency = milli, currency
 	} else if capped {
-		return fail(errors.New("upstream pricing is unknown or in a mismatched currency under a request cost cap"))
+		return attemptReservation{}, errors.New("upstream pricing is unknown or in a mismatched currency under a request cost cap")
 	}
-	lease, err := s.scheduler.acquireLease(ctx, scheduleID(ctx), randomID("att_"), targetName, target.AccountID, target.Provider, class, reservation, wait)
-	if err != nil {
-		return fail(err)
-	}
-	lease.heldProbe = probeHeld
-	return lease, target, nil
+	return reservation, nil
 }
 
 // releaseAccountProbe 释放本请求占用的半开探针；未派发的探针必须归还，

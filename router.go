@@ -477,10 +477,15 @@ func (s *Server) validateRouteRuntimeTargetRefs(routeName string, route RouteCon
 		}
 	}
 	if route.Judge.Enabled {
-		if err := s.validateRuntimeTargetRefs([]string{route.Judge.Target}, fmt.Sprintf("route %q judge.target", routeName)); err != nil {
+		validateJudge := s.validateRuntimeTargetRefs
+		if route.Type == "auto" {
+			// Auto 的路由探测可弃权。其他 Flow 的 Judge 仍按原角色要求校验。
+			validateJudge = validateChoices
+		}
+		if err := validateJudge([]string{route.Judge.Target}, fmt.Sprintf("route %q judge.target", routeName)); err != nil {
 			return err
 		}
-		if err := s.validateRuntimeTargetRefs(route.Judge.Candidates, fmt.Sprintf("route %q judge.candidates", routeName)); err != nil {
+		if err := validateJudge(route.Judge.Candidates, fmt.Sprintf("route %q judge.candidates", routeName)); err != nil {
 			return err
 		}
 	}

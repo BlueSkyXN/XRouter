@@ -533,6 +533,7 @@ func (a *AdminAPI) handlePreview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "use POST")
 		return
 	}
+	srv := a.server.requestView()
 	var req struct {
 		Model string         `json:"model"`
 		Body  map[string]any `json:"body"`
@@ -558,10 +559,9 @@ func (a *AdminAPI) handlePreview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "invalid_kind", "kind must be chat or responses")
 		return
 	}
-	srv := a.server
 	requestID := randomID("req_")
 	schedID := randomID("sched_")
-	// probe 预算：上限 8 次调用的临时账本，Judge probe 是 enhancement 类。
+	// Preview 在独立的临时账本上探测，不派发最终答题模型。
 	srv.scheduler.AcquireRequestBudget(schedID, RequestBudgetConfig{MaxCalls: 8})
 	defer srv.scheduler.ReleaseRequest(schedID)
 	r = withRequestID(r, requestID)

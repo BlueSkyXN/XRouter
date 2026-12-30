@@ -43,6 +43,9 @@ func (s *Server) judgeRouterScores(r *http.Request, body map[string]any, route R
 	judgeBody := probe.Request(body, route, judgedCandidates)
 	res := s.callTargetWithLease(ctx, route.Judge.Target, APIChat, judgeBody, withFlowNode(r, "router_judge", "probe"), WorkClassProbe)
 	s.metrics.RecordResult(ctx, "judge_router", route.Judge.Target, res)
+	if !res.UpstreamAttempted {
+		return nil // 本地拒绝，未发出探测。已派发但弃权时返回非 nil 空分数表。
+	}
 	if res.Err != nil || res.Status < 200 || res.Status >= 300 {
 		return out
 	}
