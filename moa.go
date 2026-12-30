@@ -90,8 +90,19 @@ func (s *Server) handleMoAResponses(w http.ResponseWriter, r *http.Request, body
 	s.writeUpstreamResult(w, decision, wrappedResult)
 }
 
+// quorum 决定允许多少份参考失败。每个配置的参考都会派发，另需为汇总保留一次调用。
+func (s *Server) checkSynthesisBudget(ctx context.Context, route RouteConfig) error {
+	if id := scheduleID(ctx); id != "" && s.scheduler.RemainingCalls(id) < len(route.References)+1 {
+		return fmt.Errorf("%w: synthesis requires %d references and a reducer", ErrRequestBudget, len(route.References))
+	}
+	return nil
+}
+
 func (s *Server) executeMoAChat(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
 	route := decision.Route
+	if err := s.checkSynthesisBudget(ctx, route); err != nil {
+		return UpstreamResult{}, err
+	}
 	refs := s.collectReferences(ctx, r, body, route, decision.RouteName)
 	successes := 0
 	for _, ref := range refs {

@@ -232,6 +232,9 @@ func (s *Server) movParallelSynthesizeV2(ctx context.Context, r *http.Request, b
 	if err != nil {
 		return UpstreamResult{}, err
 	}
+	if err := s.checkSynthesisBudget(ctx, route); err != nil {
+		return UpstreamResult{}, err
+	}
 	refs := s.collectReferences(ctx, r, body, route, decision.RouteName+"/synthesize-v2")
 	usable, err := synthesisQuorum(route, refs)
 	if err != nil {

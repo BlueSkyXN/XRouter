@@ -76,3 +76,36 @@ func TestServiceDeadlineBeforeAndAfterCommit(t *testing.T) {
 		}
 	}
 }
+
+func TestSynthesisChecksCallBudgetBeforeReferences(t *testing.T) {
+	for _, kind := range []APIKind{APIChat, APIResponses} {
+		for _, tc := range []struct {
+			name       string
+			quorum     int
+			maxCalls   int
+			wantStatus int
+			wantCalls  int32
+		}{
+			{"missing reducer", 0, 2, 502, 0},
+			{"quorum still calls both references", 1, 2, 502, 0},
+			{"enough without optional fallback", 0, 3, 200, 3},
+		} {
+			t.Run(string(kind)+"/"+tc.name, func(t *testing.T) {
+				route := RouteConfig{Type: "mov", Flow: "parallel_synthesize_v2", References: []string{"a", "b"}, Aggregator: "writer", Fallbacks: []string{"backup"}, Quorum: tc.quorum}
+				targets := map[string]APIKind{"a": APIChat, "b": APIChat, "writer": APIChat, "backup": APIChat}
+				s, calls := managedStreamFixture(t, route, targets, ServiceSpec{MaxCalls: tc.maxCalls}, nil)
+				w := runBudgetRequest(t, s, kind, false)
+				page, err := s.journal.Read(0, 12)
+				if err != nil || w.Code != tc.wantStatus || calls.Load() != tc.wantCalls || len(page.Records) != 2*int(tc.wantCalls) {
+					t.Fatalf("HTTP %d calls=%d records=%d err=%v body=%s", w.Code, calls.Load(), len(page.Records), err, w.Body.String())
+				}
+				if tc.wantCalls == 0 && !strings.Contains(w.Body.String(), ErrRequestBudget.Error()) {
+					t.Fatal("missing budget error", w.Body.String())
+				}
+				if tc.wantCalls > 0 && page.Records[len(page.Records)-1].TargetID != "writer" {
+					t.Fatal("missing final writer", page.Records)
+				}
+			})
+		}
+	}
+}
