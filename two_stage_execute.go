@@ -99,6 +99,8 @@ func (s *Server) autoNodeObservation(plan *TypedPlan, body map[string]any, kind 
 	return s.routingObservation(route, body, kind, plan.controls, sessionIDWithControls(incoming, body, plan.controls))
 }
 
+var errNoAvailableDeployment = errors.New("no available deployment in the authorized scope")
+
 // executeAutoNode 在单个逻辑 Model 节点的获准部署范围内完成实际派发。
 // 租约复核失败是容量竞争或本地拒绝，可在同范围重选尚未尝试的部署，不算真实上游失败；
 // 真实 retryable 失败返回给调用方进入下一节点。每目标至多派发一次，不会无限忙循环。
@@ -112,7 +114,7 @@ func (s *Server) executeAutoNode(ctx context.Context, plan *TypedPlan, n *PlanNo
 		if last.Status > 0 || last.Err != nil {
 			return last
 		}
-		return UpstreamResult{TargetName: n.TargetID, Err: fmt.Errorf("model %q has no available deployment in the authorized scope", n.ModelID)}
+		return UpstreamResult{TargetName: n.TargetID, Err: fmt.Errorf("model %q has %w", n.ModelID, errNoAvailableDeployment)}
 	}
 	for calls := 0; calls < n.callBound(); {
 		if ctx.Err() != nil {
