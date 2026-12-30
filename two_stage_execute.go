@@ -128,6 +128,10 @@ func (s *Server) executeAutoNode(ctx context.Context, plan *TypedPlan, n *PlanNo
 			if errors.Is(err, ErrRequestBudget) || errors.Is(err, ErrIntermediateSpace) || errors.Is(err, context.Canceled) || ctx.Err() != nil {
 				return UpstreamResult{TargetName: targetName, Target: target, Err: err}
 			}
+			// 金额不足只排除本部署，下一部署可能更便宜。没有新 HTTP 结果时保留已收到的响应。
+			if errors.Is(err, ErrRequestCost) && !last.UpstreamAttempted {
+				last = UpstreamResult{TargetName: targetName, Target: target, Err: err}
+			}
 			continue
 		}
 		res := s.callLeasedTarget(ctx, lease, target, payloadKind, payload, incoming)
@@ -233,7 +237,10 @@ attempts:
 			lease, target, err := s.acquireTargetLeaseMode(r.Context(), targetName, kind, body, WorkClassEssential, false)
 			if err != nil {
 				tried[targetName] = true
-				if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+				if !last.UpstreamAttempted && (errors.Is(err, ErrRequestCost) || errors.Is(err, ErrRequestBudget) || errors.Is(err, ErrIntermediateSpace)) {
+					last = UpstreamResult{TargetName: targetName, Target: target, Err: err}
+				}
+				if errors.Is(err, ErrRequestBudget) || errors.Is(err, ErrIntermediateSpace) || errors.Is(err, context.Canceled) || r.Context().Err() != nil {
 					break attempts
 				}
 				continue

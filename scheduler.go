@@ -131,6 +131,7 @@ func below(n, limit int) bool { return limit <= 0 || n < limit }
 
 var ErrAdmissionQueueTimeout = errors.New("admission queue timeout")
 var ErrRequestBudget = errors.New("request upstream-call budget exhausted")
+var ErrRequestCost = errors.New("attempt cost exceeds remaining request budget")
 var ErrRateLimit = errors.New("account rate budget exhausted")
 var ErrUpstreamCapacity = errors.New("upstream capacity unavailable")
 
@@ -427,7 +428,7 @@ func (us *UpstreamScheduler) acquireLease(ctx context.Context, id, attempt, targ
 					}
 					reservation.costMilli = 0
 				} else if !b.reserveCost(reservation.costMilli) {
-					return reject(ErrRequestBudget)
+					return reject(ErrRequestCost)
 				} else {
 					b.costCurrency = reservation.currency
 				}

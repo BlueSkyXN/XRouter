@@ -91,3 +91,59 @@ func TestAutoRetryUsesHighestAvailableTierBeforeFailureDomain(t *testing.T) {
 		}
 	}
 }
+
+func TestAutoCostRejectionDoesNotSpendCall(t *testing.T) {
+	for _, kind := range []APIKind{APIChat, APIResponses} {
+		for _, stream := range []bool{false, true} {
+			for _, tc := range []struct {
+				preferred, alternate float64
+				want                 string
+			}{
+				{1, 1, "preferred"}, {2, 1, "alternate"}, {2, 2, ""},
+			} {
+				t.Run(fmt.Sprintf("%s/stream=%t/prices=%g+%g", kind, stream, tc.preferred, tc.alternate), func(t *testing.T) {
+					s, cfg, _, calls := consoleFixture(t, true, http.HandlerFunc(autoSuccess))
+					account := cfg.Accounts["p-main"]
+					account.Priority = 50
+					cfg.Accounts["secondary"] = account
+					for name, price := range map[string]float64{"preferred": tc.preferred, "alternate": tc.alternate} {
+						target := cfg.Targets["t"]
+						target.UpstreamModel, target.Protocol = name, string(kind)
+						target.Pricing = PricingSpec{CostOut: price}
+						if name == "alternate" {
+							target.Account = "secondary"
+						}
+						cfg.Targets[name] = target
+					}
+					cfg.Routes["auto"] = RouteConfig{Type: "auto", Algorithm: twoStageVersion, MultiModel: "never", Candidates: []string{"preferred", "alternate"}}
+					cfg.Services = map[string]ServiceSpec{"public": {Route: "auto", Targets: []string{"preferred", "alternate"}, MaxCalls: 1, MaxRequestCostMilli: 10}}
+					if err := s.ApplyManifest(reviewJSON(t, cfg), "cost-reselect"); err != nil {
+						t.Fatal(err)
+					}
+					path := "/v1/chat/completions"
+					body := twoStageBody()
+					body["max_tokens"] = 10
+					if kind == APIResponses {
+						path = "/v1/responses"
+						body = map[string]any{"model": "auto", "input": "hi", "max_output_tokens": 10}
+					}
+					body["stream"] = stream
+					w := httptest.NewRecorder()
+					s.routes().ServeHTTP(w, signedManagedRequest(t, s, path, body, nil))
+					page, err := s.journal.Read(0, 8)
+					stats := s.scheduler.Stats()
+					if err != nil || stats["active_requests"] != 0 || stats["active_leases"] != 0 || stats["acquired"] != int64(calls.Load()) || len(page.Records) != int(calls.Load())*2 {
+						t.Fatalf("calls=%d stats=%v records=%d err=%v", calls.Load(), stats, len(page.Records), err)
+					}
+					if tc.want == "" {
+						if w.Code != 502 || calls.Load() != 0 || !bytes.Contains(w.Body.Bytes(), []byte("cost")) {
+							t.Fatalf("HTTP %d calls=%d error=%s", w.Code, calls.Load(), w.Body.String())
+						}
+					} else if w.Code != 200 || calls.Load() != 1 || page.Records[0].TargetID != tc.want {
+						t.Fatalf("HTTP %d calls=%d want=%q records=%v", w.Code, calls.Load(), tc.want, page.Records)
+					}
+				})
+			}
+		}
+	}
+}
