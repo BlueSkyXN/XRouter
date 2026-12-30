@@ -5,3 +5,16 @@ local
 .DS_Store
 config.local.json
 *.log
+web/node_modules
+web/dist
+web/console/dist
+platform/ui
+platform/platform
+platform/platform.exe
+platform/platform-data
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/.env
+**/.env.*
+**/*.local.json

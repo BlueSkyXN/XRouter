@@ -280,6 +280,67 @@ func NewEvaluationEvent(requestID, evalType, targetID string) *EvaluationEvent {
 // requestIDCtxKey is the context key for injected request IDs.
 type requestIDCtxKey struct{}
 
+// 节点身份从调用点传到租约边界。同一 Target 可在多个节点出现，不能反推步骤。
+type flowTraceKey struct{}
+type flowTrace struct {
+	planID, nodeID, role string
+	plan                 *TypedPlan
+	observeActor         bool
+}
+
+func requestTrace(r *http.Request) flowTrace {
+	if r == nil {
+		return flowTrace{}
+	}
+	trace, _ := r.Context().Value(flowTraceKey{}).(flowTrace)
+	return trace
+}
+
+// 最终汇总等步骤复用 Direct 子计划执行 fallback，保持外层计划的身份和事件。
+func (s *Server) bindExecutionPlan(r *http.Request, plan *TypedPlan) *http.Request {
+	trace := requestTrace(r)
+	if trace.planID != "" {
+		plan.PlanID = trace.planID
+	}
+	if trace.plan != nil {
+		return r
+	}
+	s.emitEvent(s.planner.buildPlanEvent(PlanRequest{RequestID: requestIDFromContext(r)}, plan))
+	if r == nil {
+		return nil
+	}
+	trace.planID, trace.plan = plan.PlanID, plan
+	return r.WithContext(context.WithValue(r.Context(), flowTraceKey{}, trace))
+}
+
+func withExecutionNode(r *http.Request, node PlanNode) *http.Request {
+	trace := requestTrace(r)
+	if node.NodeID == "primary" {
+		if trace.nodeID != "" {
+			return r
+		}
+		return withFlowNode(r, node.NodeID, "primary")
+	}
+	if trace.plan != nil && trace.nodeID != "" {
+		// 外层 fallback 已按目标去重，编号可因去掉与主目标重复的项而不连续。
+		for _, outer := range trace.plan.Nodes {
+			if outer.NodeType == "fallback" && outer.TargetID == node.TargetID {
+				return withFlowNode(r, outer.NodeID, "fallback")
+			}
+		}
+	}
+	return withFlowNode(r, node.NodeID, node.NodeType)
+}
+
+func withFlowNode(r *http.Request, nodeID, role string) *http.Request {
+	trace := requestTrace(r)
+	if trace.planID == "" {
+		return r
+	}
+	trace.nodeID, trace.role = nodeID, role
+	return r.WithContext(context.WithValue(r.Context(), flowTraceKey{}, trace))
+}
+
 // withRequestID returns a copy of r with requestID stored in its context.
 func withRequestID(r *http.Request, requestID string) *http.Request {
 	return r.WithContext(context.WithValue(r.Context(), requestIDCtxKey{}, requestID))

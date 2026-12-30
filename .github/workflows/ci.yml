@@ -15,6 +15,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  product:
+    name: Platform / Console / integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache-dependency-path: platform/go.sum
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Product checks and non-live integration
+        run: make check-product
+      - name: Upload product binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: xrouter-product-linux-amd64
+          path: |
+            dist/xrouter
+            dist/xrouter-platform
+          if-no-files-found: error
+
   workflow-lint:
     name: GitHub Actions / actionlint
     runs-on: ubuntu-latest
@@ -126,7 +155,13 @@ jobs:
         with:
           go-version: stable
           check-latest: true
-          cache-dependency-path: go.mod
+          cache-dependency-path: platform/go.sum
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - name: Build release snapshot
         run: make release-snapshot VERSION=v0.0.0-ci COMMIT=${{ github.sha }} DATE=ci
       - name: Upload package snapshot
@@ -140,9 +175,23 @@ jobs:
           if-no-files-found: error
 
   container:
-    name: Docker / build
+    name: Docker / ${{ matrix.file }}
     needs: go
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BUILD_ARGS: |
+        VERSION=ci-${{ github.sha }}
+        COMMIT=${{ github.sha }}
+        DATE=ci
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - file: Dockerfile
+            image: xrouter
+          - file: platform/Dockerfile
+            image: xrouter-platform
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -154,9 +203,19 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          file: ${{ matrix.file }}
           platforms: linux/amd64,linux/arm64
           push: false
-          build-args: |
-            VERSION=ci-${{ github.sha }}
-            COMMIT=${{ github.sha }}
-            DATE=ci
+          build-args: ${{ env.BUILD_ARGS }}
+      - name: Load the amd64 image from the same builder
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: ${{ matrix.image }}:ci-${{ github.sha }}
+          build-args: ${{ env.BUILD_ARGS }}
+      - name: Smoke test the local image
+        run: python3 scripts/smoke-container.py "${{ matrix.image }}" "$GITHUB_SHA"

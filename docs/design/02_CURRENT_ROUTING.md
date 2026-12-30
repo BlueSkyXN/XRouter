@@ -2,7 +2,7 @@
 
 [返回目录](README.md) · [完整目标](03_TARGET_ROUTING.md)
 
-本章描述当前代码，不把目标公式冒充正在运行的算法。实现依据：`router.go`、`auto.go`、`planner.go`、`judge.go`、`prefix_cache.go`、`metrics.go`、`sticky.go`；本次一致性测试集中在 `algorithm_parity_test.go`。
+本章描述当前代码，不把目标公式冒充正在运行的算法。实现依据：`router.go`、`two_stage.go`（特征/选模/部署评分）、`two_stage_execute.go`（计划编译与实际派发）、`executor.go`、`routing_profile.go`、`judge.go`、`prefix_cache.go`、`metrics.go`、`sticky.go`；新版行为测试集中在 `two_stage_test.go`，旧公式保真基线在 `legacy_routing_test.go` 与 `algorithm_parity_test.go`。
 
 ## 1. 入口匹配：先确定策略，再讨论评分
 
@@ -18,21 +18,31 @@ exact route → 最长 prefix（match_prefixes 与 route 名末尾 * 一起比�
 
 `direct_alias` 只改变目标/模型映射并去掉 XRouter 私有字段，不使用 Auto 的分数改选目标，也不擅自改写用户 messages、tools、tool choice 或生成参数。原生协议直转与有限 shim 的转换边界见第 7 章。
 
-## 2. Auto 的实际顺序
+## 2. Auto 的实际顺序（two_stage_v1）
+
+2026-09-12 起，Auto 路由必须声明 `algorithm: two_stage_v1`；旧 Target-relative 评分不再是生产路径。
 
 ```text
-请求特征 → 多模型触发检查
+请求特征（一次分析）→ 多模型触发检查
               ├── 触发：生成 MoA/MoV 决策，走对应 flow
-              └── 不触发：单目标候选处理
+              └── 不触发：two_stage_v1 两阶段处理
                            ↓
-           协议/能力/required keyword 筛选
+     硬资格筛选（协议/能力/context/output/required keyword/Pool 范围）
                            ↓
-           读取 sticky / prefix / metrics / 可选 Judge
+     按 Model 分组（账号副本折叠为一票）→ Model 评分排序
                            ↓
-           旧版评分 → 稳定排序 → 追加显式 fallback
+     读取 sticky / prefix / metrics / 可选 Judge（Model ID 维度）
+                           ↓
+     compileTwoStagePlan：逻辑 Model 节点 + 获准 CandidateTargets
+                           ↓
+     执行期刷新观测 → 最高可用 priority 层 → Weighted P2C → 原子租约
+                           ↓
+     租约拒绝同范围重选；retryable 失败进入下一 Model；非 retryable 停止
 ```
 
-当前多模型检查早于完整候选排名，不具备目标设计中根据 top1/top2 差距计算 ambiguity 的完整逻辑。当前激活配置主要是 `never / always / auto` 与复杂度阈值；完整的 `sample / budget_guarded` 不能靠在 JSON 里填入名字就获得。
+旧公式描述（第 5 章保留部分）与旧规划移入 `legacy_routing_test.go`，仅作为差分基线编译到测试二进制；差分脚本 `scripts/compare-legacy-algorithms.py` 继续校验历史公式保真，不构成新旧 selector 等价证明。新增部署选择语义：满载/本地租约拒绝在节点获准范围内重选未试部署，不计为上游失败；真实 retryable 失败按计划进入下一逻辑 Model；一旦流式响应提交，writer 固定。Responses 请求对 Smart 决策只执行一份计划，协议（原生或受限 shim）由实际部署决定。
+
+Auto 在需要判断多模型激活时，先从请求特征和候选资格得到基础排名，检查复杂度、可选的前两名分差、协议和调用预算。这一步不调用 Judge。只有最终保留的单模型选路路径才可能触发探测。
 
 2026-09-08 修复：`multi_model=auto` 先确认请求可用于当前多模型协议；流式请求、带原生状态或无法转换成 Chat 的 Responses 不自动升级，继续选择兼容单模型。显式 always/MoA/MoV 仍保留协议错误，不偷偷将 stream 改成 false。这是激活的可行性修复，不是完整预算/ambiguity 激活算法。
 
@@ -81,7 +91,13 @@ math、sql、rust、golang、kubernetes、distributed、并发、架构、推理
 
 关键词规则是：`Any` 为空或至少一个命中，**并且** `All` 全部命中。命中规则后按 Targets 或 Tags 匹配候选。`require=true` 将选择范围变成硬条件；普通规则贡献 `boost - penalty`，其中 `boost=0` 会用旧默认值 `0.05`，不是禁用规则。
 
-## 5. 评分公式：默认保留旧版，稳定尺度显式版本化
+## 5. 评分公式
+
+### 5.1 two_stage_v1 当前评分（生产路径）
+
+Model 层：`model_utility = w_quality·quality_fit + w_capability·context_headroom + w_task_match·task_match − w_uncertainty·model_uncertainty`，其中 quality_fit 由 Model 的任务质量先验与请求任务信号按 `prior_strength` 平滑合成。Deployment 层：`deployment_utility = w_reliability·reliability + w_cost·exp(−expected_cost/cost_scale) + w_latency·exp(−latency/latency_scale_ms) + w_cache·cache + w_sticky·sticky − w_load·load − w_uncertainty·deployment_uncertainty`。总分六位量化，tie-break 依次比较可靠性、已知费用、延迟与 Model ID。权重与尺度来自 `routing_profiles`（`version: two_stage_v1`）或 objective 预设；价率量级基准见 [03_TARGET_ROUTING §5.2](03_TARGET_ROUTING.md)。计划/执行解释边界保持 `bound_scope=core_strategy_only` 与"非请求预算"标注。
+
+### 5.2 已退役的旧公式（差分基线）
 
 令 `Q=clamp01(quality)`，`R=clamp01(reliability)`，`K` 为能力适配分，`A` 为实际前缀证据分，`J` 为 Judge 分，`S` 为是否命中 sticky。
 
@@ -110,7 +126,7 @@ score = wQ·Q + wC·C + wL·L + wR·R + wK·K + wA·A + wJ·J
 
 同分使用稳定排序：显式 candidates 的先后顺序会影响同分胜者，隐式枚举则按字典序。目标版“固定六位精度 + 可靠性/费用/延迟/ID”次序还没有切换。
 
-2026-09-08 新增 `score_normalization.version=fixed_scale_v1`，必须同时给出正数 `cost_scale` 与 `latency_scale_ms`，仅将 C/L 改为：
+以下小节描述 2026-09-12 之前的生产公式。它已从生产移除、仅保留在测试基线中，不再接受 `score_normalization` 配置；保留原文仅供历史差分对照。2026-09-08 曾新增 `score_normalization.version=fixed_scale_v1`，必须同时给出正数 `cost_scale` 与 `latency_scale_ms`，仅将 C/L 改为：
 
 ```text
 C = exp(-(cost_in + cost_out) / cost_scale)
@@ -123,32 +139,25 @@ L = exp(-latency_ms / latency_scale_ms)
 
 ## 6. 运行状态修正与故障判定
 
-`MetricsStore.TargetScoreAdjustment` 使用成功率 EWMA 和延迟 EWMA，更新系数为 `0.25`。
+两阶段路由在模型下比较可用部署。可靠性用先验强度、先验可靠性、实际成功数和样本数计算。延迟优先采用观测到的总时长 p95，流式有首字样本时再使用首字 p95。低样本量时先验仍占权重。
 
 ```text
-health_adjustment = (success_ewma - 0.95) × 0.25
-                  - 0.08 × clamp01(latency_ewma / max_candidate_latency)
+reliability = (prior_strength × prior_reliability + observed_successes) / (prior_strength + observed_samples)
 ```
 
-记录显示熔断时间尚未结束时，评分修正为 `-1000`。连续三次可重试失败可触发 30 秒冷却。在线发送前还有部署健康检查，不能仅看一个评分公式就认为“低分但仍可调用”。
+执行时刷新容量和冷却状态，同层有其他故障域时优先切换。半开探针只能由持有它的尝试结算。旧版 EWMA 调整函数仍可供对照，当前排名见 `two_stage.go` 的 `scoreModelChoice`。
 
 2026-09-11 的运行边界修复将目标评分观测绑定到请求固定的 RuntimeState：endpoint、解析后凭据、请求 headers/协议支持、账号、逻辑/上游模型、目标 protocol 或 extra_body 变化时使用新观测；相同调用身份的目标继续共享有界观测，旧请求晚返回不会污染新身份。累计监控计数不清零，价格/质量先验或路由权重变化也不清空健康样本。此修复不改变 v3 / fixed_scale_v1 公式，不新增配置迁移。对应 `Metrics.forRuntime` 与 `TestRuntimeBoundaryHealthIdentity` / `TestRuntimeBoundaryLateHealthResults`。
 
 身份比较复用执行链的 `targetByName`，也覆盖不在静态 Target 表中的 passthrough：策略切换或 priority/weight 调整导致实际 provider/account 改变时隔离旧观测；实际账号不变时继续保留。首次在途调用会先登记有界观测槽，覆盖流式及非流式请求在刷新后才返回首个结果的情况。对应 `TestRuntimeBoundaryPassthroughHealthIdentity` 与 `TestRuntimeBoundaryLatePassthroughHealth`。
 
-当前 EWMA 与目标版带先验的 Beta 可靠性后验不同，也没有完成全部客户端错误/供应商错误归因。目标不能删，但不可把这个修正量称为已校准的成功概率。
+可靠性是基于本机观测的选路依据，不能直接当作模型回答正确率或供应商的服务承诺。
 
 2026-09-08 修复将健康样本与执行计数分开：只有实际尝试的上游成功、可重试失败或网络/超时错误参与健康；本地准入/容量拒绝、主动取消和普通不可重试客户端4xx不参与。流式、Race、参考、Judge和旁路共用判定，不能仅凭执行 error 计数断言目标不健康。
 
 ## 7. 前缀亲和：当前是关联记录，不是响应缓存
 
-当前 `PrefixKey`：先取显式 cache hint 或请求文本的前 N 个 Unicode 字符，再计算：
-
-```text
-SHA256(hash_salt + "\0" + prefix)
-```
-
-当前并不是把角色、工具 Schema、调用范围等规范化后执行 HMAC 的目标设计。记录只存 hash、次数、最近时间、cached token 等，不存原文；同样不意味着不同调用范围已经完成隔离。
+先取显式提示或请求文本的前 N 个 Unicode 字符。托管请求把应用命名空间纳入键，同时区分消息角色序列、工具列表和工具选择。Store 记录摘要、最近使用时间及缓存命中证据，不保存原始前缀。角色和工具结构变化的固定输入对照见[历史差分](10_TESTING_AND_MEASUREMENTS.md)。
 
 ```text
 recency = 0.5 ^ (age_seconds / half_life_seconds)  # 默认半衰期 1800 秒
@@ -158,15 +167,13 @@ support = target.cache_support_score（未给出正值时为 0.5，给出正值�
 affinity = clamp01((0.55·recency + 0.25·strength + 0.20·cached) × support)
 ```
 
-Hits 是观察次数，普通成功不证明供应商缓存命中；CachedTokens 保存过往较大观测而非本次预计命中比例。完整目标的 weak/strong 分级与分别封顶尚未落地。旧公开说明中写成连乘公式，现已改成当前真实公式并将连乘方案放入目标章。
+普通成功只刷新最近使用时间。上游返回正数缓存命中量后，才增加 Hits 并更新最大 CachedTokens。该记录用于路由亲和，不能预测本次调用会节省多少 Token。
 
 ## 8. 路由 Judge 与静态说明
 
-Judge 不是最终答题模型，只返回候选的目标/分数等信息。`judge.candidates` 是可加 Judge 分的子集，其余合格候选不会因此被删除。超时/失败/无有效解析时保留普通路由，不把不存在的候选写回。
+配置中的 `judge.candidates` 使用 Target ID。Core 先排除不合格部署，再将符合条件的子集映射为不重复的逻辑 Model ID 交给 Judge。其他合格模型仍能参与基础排名。Judge 输出必须是完整 JSON 对象，显式低于 0.5、超过 1、空值或非法的置信度都会使本次探测弃权。缺省置信度沿用 0.75。
 
-2026-09-08 修复：显式 confidence=0/null/负数/大于1均弃权，连同 scores 丢弃；只有完全缺省 confidence 才沿用旧 0.75 默认加分。坏 JSON 不再按候选名子串猜选择，裸的精确候选名仍作兼容输入。完整置信度校准、低 margin 触发和任务画像仍未实现。
-
-本次修复 `buildJudgeRouterBody` 对 Responses 错用 Chat 文本提取而丢失 input 的问题。静态 `plan` 和当前 `preview` 都不调用 Judge；现有请求 `dry_run` 也不调用 Judge，但可能读取当前 sticky/cache/metrics，因此不一定与“空观测快照”的 StaticPlan 相同。
+CLI 的 `plan` 与 `preview` 都是静态命令。Admin Preview 可按配置执行一次获准的 Judge 探测，保持进入时的配置版本。主答所需的调用或费用不足时跳过可选探测。受托管的 Console 仅提供 Plan。
 
 静态输出增加以下明确标识：
 

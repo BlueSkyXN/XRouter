@@ -39,28 +39,38 @@ func (s *Server) judgeRouterScores(r *http.Request, body map[string]any, route R
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	judgeBody := buildJudgeRouterBody(body, route, judgedCandidates)
-	res := s.callTargetWithLease(ctx, route.Judge.Target, APIChat, judgeBody, r, WorkClassEnhancement)
+	probe := linkedExtensions().Judge
+	judgeBody := probe.Request(body, route, judgedCandidates)
+	res := s.callTargetWithLease(ctx, route.Judge.Target, APIChat, judgeBody, withFlowNode(r, "router_judge", "probe"), WorkClassProbe)
 	s.metrics.RecordResult(ctx, "judge_router", route.Judge.Target, res)
+	if !res.UpstreamAttempted {
+		return nil // 本地拒绝，未发出探测。已派发但弃权时返回非 nil 空分数表。
+	}
 	if res.Err != nil || res.Status < 200 || res.Status >= 300 {
 		return out
 	}
+	return probe.Scores(res.Body, judgedCandidates)
+}
+
+func judgeEvidence(raw []byte, judgedCandidates []string) map[string]float64 {
+	out := map[string]float64{}
 	var obj map[string]any
-	if err := json.Unmarshal(res.Body, &obj); err != nil {
+	if err := json.Unmarshal(raw, &obj); err != nil {
 		return out
 	}
 	text := strings.TrimSpace(extractChatText(obj))
 	if text == "" {
 		return out
 	}
+	// two_stage_v1 契约：整个回复必须是 JSON 对象；不再从混杂文本里宽松截取。
 	var jd judgeDecision
-	if err := json.Unmarshal([]byte(extractJSONObject(text)), &jd); err != nil {
+	if err := json.Unmarshal([]byte(text), &jd); err != nil {
 		return out
 	}
-	// 只有字段缺省才兼容旧默认；显式零/null/非法置信度应连同 scores 一起弃权。
+	// 只有字段缺省才兼容旧默认；显式零/null/非法/低置信（<0.5）连同 scores 一起弃权。
 	conf := 0.75
 	if len(jd.Confidence) > 0 {
-		if string(jd.Confidence) == "null" || json.Unmarshal(jd.Confidence, &conf) != nil || conf <= 0 || conf > 1 {
+		if string(jd.Confidence) == "null" || json.Unmarshal(jd.Confidence, &conf) != nil || conf <= 0 || conf > 1 || conf < 0.5 {
 			return out
 		}
 	}
@@ -122,6 +132,8 @@ func buildJudgeRouterBody(body map[string]any, route RouteConfig, candidates []s
 	}, body)
 }
 
+// extractJSONObject 是旧 Flow 解析路径的宽松截取器；仅限尚未迁移的 M3 旧分支
+// 使用，two_stage_v1 的 Judge 已改为整体严格解析。
 func extractJSONObject(s string) string {
 	s = strings.TrimSpace(s)
 	start := strings.IndexByte(s, '{')

@@ -1,6 +1,9 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -8,6 +11,15 @@ import (
 
 func (s *Server) controlsFromRequest(r *http.Request, body map[string]any) (XRouterControls, error) {
 	var c XRouterControls
+	if s.access != nil {
+		if sid := sessionIDFromRequest(r, body); sid != "" {
+			material, _ := json.Marshal([2]string{s.access.AppID, sid})
+			sum := sha256.Sum256(material)
+			c.SessionID = "app_session_v1:" + hex.EncodeToString(sum[:])
+		}
+		c.Namespace = s.access.AppID
+		return c, nil
+	}
 	if !s.cfg.RequestOverrides.Enabled {
 		return c, nil
 	}
@@ -91,7 +103,8 @@ func applyControlsToRoute(route RouteConfig, c XRouterControls) RouteConfig {
 	}
 	if c.Objective != "" {
 		route.Objective = c.Objective
-		// 请求 objective 显式选择预设；不能被加载期已展开的旧权重覆盖。
+		// 请求显式选择预设，只在本次路由副本上替换命名 Profile 和原权重。
+		route.Profile = ""
 		route.Weights = defaultSmartWeights(c.Objective, SmartWeights{})
 	}
 	if c.MultiModel != "" {

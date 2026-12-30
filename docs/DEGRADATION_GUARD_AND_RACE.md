@@ -1,6 +1,14 @@
 # XRouter Degradation Guard and Race Strategies
 
-当前实现与完整目标请一起读 [Race 手册](design/05_RACE_AND_ACCEPTANCE.md)：包括 selection 额外加分、efforts/replicas 计算、全退化返回和尚未实现的 hedged/流式。下面的基础公式不包含每种 selector 的全部追加项。
+[Race 手册](design/05_RACE_AND_ACCEPTANCE.md) 保留历史公式、完整目标和旧版限制。当前流式入口与等待完整结果的选择策略分开处理。
+
+## Streaming Race
+
+`hedged_race_v1` 可以使用默认选择方式或 `race.selection: fastest_acceptable`。`parallel_race_max_output_v1` 及别名只有显式配置 `fastest_acceptable` 才能实时流式。Chat 使用 Chat SSE，Responses 只允许无状态输入和原生 Responses SSE。
+
+首个候选需返回成功 HTTP 状态、SSE 媒体类型和一个完整有效的协议事件。响应头、注释心跳、失败事件和单独的结束标识不能获胜。选定后立即取消其他尝试，只有胜者写入下游。后续失败沿同一条流传递，不再切换目标。每个实际尝试都有自己的租约和调用记录，取消时缺失的用量保持未知。
+
+需要先拿到完整答案的选择方式、最小可见长度、非默认边界或排名参数、显式 efforts、调试明细、Judge、串行监听、工具或结构化输出检查均要求 `stream=false`。无法在提交前满足这些要求时，计划与在线入口会在派发前拒绝。非流式的三态 Guard 和选胜公式保持原样。
 
 ## 1. 背景和边界
 
@@ -196,9 +204,9 @@ flowchart TD
 只在异常时升级
 ```
 
-## 8. 策略五：hedged_first_acceptable_v1，设计保留
+## 8. 策略五：hedged_race_v1
 
-该策略适合后续实现：先发 primary，请求超过 P95 latency 或输出异常时再发 hedge 请求。它比全并行更省成本。
+先发主尝试，`hedge_threshold_ms` 默认 750 毫秒。流式和非流式备用都要等到阈值且有空闲并行槽位才能启动，即使主尝试提前返回可重试错误。路由 `parallelism`、服务并发和剩余调用预算同时生效。主尝试提前通过检查便直接返回，取消请求后停止派发。
 
 ```mermaid
 sequenceDiagram
@@ -211,7 +219,7 @@ sequenceDiagram
     alt primary acceptable before hedge_delay
         P-->>X: answer
         X-->>U: answer
-    else timeout or degraded signal
+    else threshold reached and capacity available
         X->>H: hedge attempt
         P-->>X: primary answer
         H-->>X: hedge answer
@@ -220,9 +228,9 @@ sequenceDiagram
     end
 ```
 
-## 9. 策略六：judge_after_race_v1，设计保留
+## 9. 策略六：judge_after_race_v1
 
-先 race 得到多个候选，再由 judge 模型在 Top-K 中选择。它更接近 MoV，但成本更高。
+先收集候选完整回答，再调用 Judge。Judge 失败或置信度不足时沿用 Race 排名。此策略不支持实时流式。
 
 ```mermaid
 flowchart TD

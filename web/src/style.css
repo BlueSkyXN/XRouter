@@ -1,0 +1,44 @@
+*{box-sizing:border-box}body{margin:0;color:#24352f;background:#f5f6f4}.shell{min-height:100vh}.brand{padding:28px 24px 24px;display:flex;flex-direction:column;gap:6px}.brand strong{font-size:26px;letter-spacing:-1px}.brand span,.wordmark span{font-size:11px;letter-spacing:2px;color:#668074}.topbar{background:white;display:flex;align-items:center;justify-content:space-between;padding:0 28px;border-bottom:1px solid #e7ece7;gap:12px}.content{padding:32px;max-width:1600px;width:100%;margin:auto}.page-heading{margin-bottom:24px}.page-heading h2{margin:0 0 8px!important;font-weight:600}.toolbar{margin:0 0 20px;min-height:36px}.sidebar-note{padding:28px 24px;color:#7f8983;font-size:12px;line-height:1.9}.stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;margin-bottom:22px}.two-col{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}.json{margin:0;white-space:pre-wrap;word-break:break-word;font:12px/1.7 ui-monospace,SFMono-Regular,monospace;max-height:65vh;overflow:auto}.config-editor{font:12px/1.7 ui-monospace,SFMono-Regular,monospace;margin-bottom:20px}.section{margin:18px 0}.app-select{min-width:300px;max-width:100%}.login{min-height:100vh;display:grid;place-items:center;padding:24px}.login>.ant-card{width:min(460px,100%);box-shadow:0 12px 60px #24352f0c}.wordmark{font-weight:700;letter-spacing:1px;margin-bottom:32px}.ant-table-wrapper{margin-top:16px}.ant-layout-sider-zero-width-trigger{z-index:20}@media(max-width:760px){.content{padding:24px 16px}.topbar{padding:0 16px}.topbar>.ant-typography{display:none}.stats,.two-col{grid-template-columns:1fr}.ant-form-inline{gap:12px}.page-heading h2{font-size:24px!important}.toolbar{display:flex;flex-wrap:wrap}.app-select{min-width:0;width:100%}}
+@media(max-width:991px){.shell .topbar{padding:0 12px;gap:6px}.shell .topbar .ant-tag{margin-right:0}}
+.content .ant-alert+.ant-alert{margin-top:8px}
+.topbar .ant-space,.topbar .ant-space-item{min-width:0}
+.topbar .ant-space-item{display:flex;align-items:center;line-height:1.5}
+.content .toolbar .ant-form-item{margin-bottom:8px}
+.content .ant-input-number{max-width:100%}
+.app-select.ant-select{width:min(320px,100%)}
+.ant-modal .ant-form .two-col{row-gap:0}
+.usage-stats{grid-template-columns:repeat(4,minmax(0,1fr))}
+@media(max-width:1100px){.usage-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:580px){.usage-stats{grid-template-columns:minmax(0,1fr)}}
+.content .ant-card-head .ant-card-head-title{overflow-wrap:anywhere}
+.content{overflow-wrap:anywhere;min-width:0;margin:0 auto}
+.content .ant-tag{max-width:100%;white-space:normal;overflow-wrap:anywhere}
+.content .ant-table-cell{overflow-wrap:anywhere}
+.content .ant-card,.content .ant-space-item,.content .ant-form-item,.content .ant-select,.two-col>*{min-width:0;max-width:100%}
+.content .ant-space,.content .ant-form-inline{max-width:100%;flex-wrap:wrap}
+.content .ant-card-head-title{white-space:normal}
+.resource-select{width:min(370px,100%)}
+.category-select{width:220px}
+.resource-select.ant-select{width:310px}
+.editor-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(250px,100%),1fr));gap:0 20px}
+.editor-grid>.wide-field{grid-column:1/-1}
+.editor-grid .ant-input-number,.editor-grid .ant-select{width:100%}
+.field-key{font:11px ui-monospace,monospace;overflow-wrap:anywhere}
+.resource-form .ant-form-item-label>label{display:inline;white-space:normal;height:auto}
+.resource-form .ant-form-item{margin-bottom:16px}
+.resource-form .ant-collapse-header-text{font-weight:500}
+.content details{margin:12px 0}
+.content summary{cursor:pointer;color:#235b4f;padding:4px 0}
+.content summary:focus-visible{outline:2px solid #235b4f}
+@media(max-width:760px){
+  .content .ant-card-body{padding:14px}
+  .content .ant-card-head{padding:0 14px}
+  .content .ant-card-head-wrapper{flex-wrap:wrap;gap:8px;padding:8px 0}
+  .content .ant-form-inline .ant-form-item{margin-inline-end:0}
+  .content .ant-form-inline .ant-form-item,.content .ant-form-inline .ant-select{width:100%}
+  .content .ant-space{row-gap:10px}
+  .content .ant-space-item,.content .ant-btn{max-width:100%}
+  .topbar .ant-typography{overflow-wrap:anywhere;line-height:1.5}
+  .resource-select.ant-select,.category-select{width:min(260px,100%)}
+  .editor-grid{grid-template-columns:minmax(0,1fr)}
+}

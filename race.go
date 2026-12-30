@@ -9,9 +9,32 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
+
+func hedgeDelay(route RouteConfig) time.Duration {
+	if route.HedgeThresholdMS <= 0 {
+		return 750 * time.Millisecond
+	}
+	return time.Duration(min(int64(route.HedgeThresholdMS), math.MaxInt64/int64(time.Millisecond))) * time.Millisecond
+}
+
+// 与流式共用派发上界。不能把超出并发额度的备用先排进调度器，否则胜者释放
+// 租约和协调者收到结果之间，排队的备用仍可能获得派发机会。
+func (us *UpstreamScheduler) raceLimits(id string, targets, parallel int) (int, int) {
+	parallel = effectiveParallelism(parallel, targets)
+	if id == "" {
+		return targets, parallel
+	}
+	us.mu.RLock()
+	defer us.mu.RUnlock()
+	if b := us.requests[id]; b != nil {
+		return min(targets, b.maxCalls-b.calls), min(parallel, b.maxParallel)
+	}
+	return 0, 0
+}
 
 type raceAttempt struct {
 	Index     int
@@ -72,7 +95,7 @@ func (s *Server) movSerialBoundaryEscalate(ctx context.Context, r *http.Request,
 		return UpstreamResult{}, fmt.Errorf("serial_boundary_escalate requires target/candidates")
 	}
 	body0 := bodyWithRaceVariant(body, "")
-	first := s.callTargetWithLease(ctx, primary, APIChat, body0, r, WorkClassEssential)
+	first := s.callTargetWithLease(ctx, primary, APIChat, body0, withFlowNode(r, "stage_0", "primary"), WorkClassEssential)
 	s.metrics.RecordResult(ctx, decision.RouteName+"/race-primary", primary, first)
 	attempts := []raceAttempt{{Index: 0, Target: primary, Replica: 1, Result: first, Metrics: metricsFromResult(first, route.Race)}}
 	attempts[0].Succeeded = raceSucceeded(attempts[0].Result)
@@ -91,7 +114,7 @@ func (s *Server) movSerialBoundaryEscalate(ctx context.Context, r *http.Request,
 		if target == "" || target == primary {
 			continue
 		}
-		res := s.callTargetWithLease(ctx, target, APIChat, bodyWithRaceVariant(body, ""), r, WorkClassEnhancement)
+		res := s.callTargetWithLease(ctx, target, APIChat, bodyWithRaceVariant(body, ""), withFlowNode(r, fmt.Sprintf("stage_%d", idx), "escalation"), WorkClassEnhancement)
 		s.metrics.RecordResult(ctx, decision.RouteName+"/race-escalate", target, res)
 		att := raceAttempt{Index: idx, Target: target, Replica: 1, Result: res, Metrics: metricsFromResult(res, route.Race)}
 		att.Succeeded = raceSucceeded(att.Result)
@@ -184,7 +207,11 @@ func (s *Server) runFastestAcceptableRaceAttempts(ctx context.Context, r *http.R
 func (s *Server) runOneRaceAttempt(ctx context.Context, r *http.Request, body map[string]any, route RouteConfig, routeName string, index int, p racePlan) raceAttempt {
 	att := raceAttempt{Index: index, Target: p.Target, Effort: p.Effort, Replica: p.Replica}
 	variant := bodyWithRaceVariant(body, p.Effort)
-	res := s.callTargetWithLease(ctx, p.Target, APIChat, variant, r, WorkClassEssential)
+	nodeID := fmt.Sprintf("race_%d", index)
+	if route.Flow == "hedged_race_v1" {
+		nodeID = fmt.Sprintf("hedge_%d", index)
+	}
+	res := s.callTargetWithLease(ctx, p.Target, APIChat, variant, withFlowNode(r, nodeID, "race"), WorkClassEssential)
 	s.metrics.RecordResult(ctx, routeName+"/race", p.Target, res)
 	att.Result = res
 	att.Metrics = metricsFromResult(res, route.Race)
@@ -262,21 +289,27 @@ func selectRaceResult(attempts []raceAttempt, route RouteConfig, routeName strin
 	})
 	winner := sorted[0]
 	found := false
+	// Guard 三态优先序：pass > unknown > fail；同态保持 score 排序。
+	verdictRank := func(v string) int {
+		switch v {
+		case "pass":
+			return 0
+		case "unknown":
+			return 1
+		default:
+			return 2
+		}
+	}
+	bestRank := 3
 	for _, a := range sorted {
-		if a.Succeeded && !raceLooksDegraded(a.Metrics, route.Race) {
-			winner = a
-			found = true
-			break
+		if !a.Succeeded {
+			continue
+		}
+		if rank := verdictRank(linkedExtensions().Guard.Verdict(a.Metrics, route.Race)); rank < bestRank {
+			winner, found, bestRank = a, true, rank
 		}
 	}
-	if !found {
-		for _, a := range sorted {
-			if a.Succeeded {
-				winner = a
-				break
-			}
-		}
-	}
+	_ = found
 	res := winner.Result
 	if res.Err == nil && res.Status >= 200 && res.Status < 300 && !validRaceChatCompletion(res.Body) {
 		return UpstreamResult{}, fmt.Errorf("race produced no valid Chat completion")
@@ -335,6 +368,26 @@ func raceLooksDegraded(m raceMetrics, cfg RaceConfig) bool {
 		return true
 	}
 	return false
+}
+
+// raceGuardVerdict 是三态 Guard（F09）：pass=可观测信号全部合格；fail=明确
+// 违反可观测边界；unknown=证据缺失（如缺 usage/无法解析）。unknown 不默认
+// 通过，也不会伪造失败原因。判定只依据可观测信号，不断言 hidden reasoning。
+func raceGuardVerdict(m raceMetrics, cfg RaceConfig) string {
+	if m.Status != "" && m.Incomplete && m.VisibleTokens == 0 && m.OutputTokens == 0 {
+		return "unknown" // 调用失败或证据缺失：不是 fail 也不是 pass
+	}
+	if m.Incomplete || m.BoundaryHit {
+		return "fail"
+	}
+	if cfg.MinVisibleTokens > 0 && m.VisibleTokens < cfg.MinVisibleTokens {
+		return "fail"
+	}
+	if m.TotalTokens == 0 && m.OutputTokens == 0 && m.VisibleTokens > 0 {
+		// 有可见文本但没有 usage 证据：不能声称完整输出。
+		return "unknown"
+	}
+	return "pass"
 }
 
 func raceScore(a raceAttempt, cfg RaceConfig) float64 {
@@ -582,6 +635,7 @@ func addRaceMetadata(raw []byte, route string, winner raceAttempt, attempts []ra
 		"route":         route,
 		"strategy":      "race",
 		"selection":     cfg.Selection,
+		"guard":         linkedExtensions().Guard.Verdict(winner.Metrics, cfg),
 		"winner_target": winner.Target,
 		"winner_effort": winner.Effort,
 		"winner_score":  winner.Score,

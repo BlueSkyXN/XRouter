@@ -1,4 +1,12 @@
 ARG GO_VERSION=1.27
+FROM --platform=$BUILDPLATFORM node:22-alpine AS console
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --ignore-scripts
+COPY web/index.html web/tsconfig.json web/vite.config.ts ./
+COPY web/src ./src
+RUN npm run check && npm run build:console
+
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS build
 WORKDIR /src
 ARG VERSION=dev
@@ -11,10 +19,11 @@ COPY *.go ./
 COPY config.example.json ./
 COPY examples ./examples
 COPY tests ./tests
+COPY --from=console /src/web/console/dist ./web/console/dist
 RUN target_os="${TARGETOS:-$(go env GOOS)}"; \
     target_arch="${TARGETARCH:-$(go env GOARCH)}"; \
     go test ./... && \
-    CGO_ENABLED=0 GOOS="${target_os}" GOARCH="${target_arch}" go build -trimpath \
+    CGO_ENABLED=0 GOOS="${target_os}" GOARCH="${target_arch}" go build -tags webui -trimpath \
       -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${DATE}" \
       -o /out/xrouter .
 

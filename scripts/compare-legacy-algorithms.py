@@ -113,6 +113,12 @@ def main() -> None:
             if not path.name.endswith("_test.go"):
                 shutil.copy2(path, current / path.name)
         shutil.copy2(root / "go.mod", current / "go.mod")
+        # The retired scoring helpers now live in a test-only baseline file.
+        # Copy exactly that file so the probe compiles; never copy the full
+        # test suite or private local material into the comparison tree.
+        legacy_baseline = root / "legacy_routing_test.go"
+        if legacy_baseline.exists():
+            shutil.copy2(legacy_baseline, current / legacy_baseline.name)
         if args.legacy_tree:
             shutil.rmtree(base); base.mkdir()
             legacy = (root / args.legacy_tree).resolve()
@@ -124,9 +130,15 @@ def main() -> None:
         before = run_probe(base, output / "baseline.json", target_type, bool(args.legacy_tree))
         after = run_probe(current, output / "current.json", "ResolvedTarget", bool(args.legacy_tree))
     changes = {key: {"baseline": before.get(key), "current": after.get(key)} for key in sorted(before.keys() | after.keys()) if before.get(key) != after.get(key)}
-    # Explicitly explain the existing nested-Responses-text repair. Do not
-    # whitelist unrelated changes or silently treat every changed score as OK.
+    # Only classify exact, independently derived changes to the fixed probes.
     expected = {}
+    # requestText prepends one space to each Chat message. The new cache
+    # scope also distinguishes the role sequence and the tool settings.
+    old_material = b"fixed-test-salt\0 " + "稳定前缀".encode()
+    new_material = old_material + b'\0{"roles":["system"],"tool_choice":null,"tools":null}'
+    if (before.get("prefix_key") == [hashlib.sha256(old_material).hexdigest(), True]
+            and after.get("prefix_key") == [hashlib.sha256(new_material).hexdigest(), True]):
+        expected["prefix_key"] = "prefix affinity now includes message roles, tool_choice and tools"
     prior_feature, fixed_feature = before.get("features/6", {}), after.get("features/6", {})
     valid_text_repair = (prior_feature == {"Text":"", "NeedsTools":False, "NeedsJSON":True, "NeedsVision":True, "Complexity":0.22999999999999998}
                         and fixed_feature == {"Text":"证明", "NeedsTools":False, "NeedsJSON":True, "NeedsVision":True, "Complexity":0.29025})
@@ -144,7 +156,7 @@ def main() -> None:
               "baseline_tree": args.legacy_tree,
               "required_keyword_constraint_compared": not bool(args.legacy_tree),
               "expected_repairs": expected, "unexplained_changes": unexplained, "compared_records": len(before), "score_records": sum(k.startswith("score/") for k in before), "changed_records": len(changes), "changes": changes,
-              "scope": "deterministic features, scoring, keyword rules, race expansion, prefix key; not answer quality, end-to-end parity, or deployment performance",
+              "scope": "historical helper fidelity: deterministic features, legacy scoring formula, keyword rules, race expansion, prefix key; not new-vs-old production selector equivalence, answer quality, end-to-end parity, or deployment performance",
               "current_go_source_sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(root.glob("*.go")) if not p.name.endswith("_test.go")}}
     (output / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
     print(f"Compared {len(before)} records against {args.legacy_tree or baseline_sha[:7]}; unchanged: {len(before)-len(changes)}, expected repairs: {len(expected)}, unexplained: {len(unexplained)}")

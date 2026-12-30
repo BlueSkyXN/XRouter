@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -36,6 +37,20 @@ type PlanExecutor struct{ server *Server }
 
 func NewPlanExecutor(s *Server) *PlanExecutor { return &PlanExecutor{server: s} }
 
+// 先按 Judge 等已发生的调用裁减，再发布实际执行计划。流式与非流式共用此入口。
+func (s *Server) prepareExecutionPlan(ctx context.Context, r *http.Request, plan *TypedPlan) (*http.Request, error) {
+	if id := scheduleID(ctx); id != "" {
+		remaining := s.scheduler.RemainingCalls(id)
+		if _, ok := trimPlanToBudget(plan, remaining); !ok {
+			return r, fmt.Errorf("%w: %s plan cannot fit its %d potential calls into the remaining %d", ErrRequestBudget, plan.PlanType, planWorstCalls(plan), remaining)
+		}
+		if plan.Degraded && plan.PlanType == "direct" {
+			s.planner.estimatePlanCostLatency(plan)
+		}
+	}
+	return s.bindExecutionPlan(r, plan), nil
+}
+
 func (pe *PlanExecutor) Execute(ctx context.Context, plan *TypedPlan, body map[string]any, kind APIKind, incoming *http.Request, mode ExecutionMode) *PlanExecutionResult {
 	start := time.Now()
 	result := &PlanExecutionResult{Mode: mode, NodeResults: []NodeResult{}, Events: []any{}}
@@ -68,6 +83,11 @@ func (pe *PlanExecutor) Execute(ctx context.Context, plan *TypedPlan, body map[s
 			incoming = incoming.WithContext(ctx)
 		}
 	}
+	incoming, result.Err = pe.server.prepareExecutionPlan(ctx, incoming, plan)
+	if result.Err != nil {
+		return result
+	}
+	result.PlanID = plan.PlanID
 	switch plan.PlanType {
 	case "direct", "auto":
 		for i := range plan.Nodes {
@@ -75,9 +95,24 @@ func (pe *PlanExecutor) Execute(ctx context.Context, plan *TypedPlan, body map[s
 			if n.NodeID != "primary" && n.NodeType != "fallback" {
 				continue
 			}
-			res := pe.server.callTargetWithLease(ctx, n.TargetID, kind, body, incoming, WorkClassEssential)
-			pe.server.metrics.RecordResult(ctx, plan.RouteID, n.TargetID, res)
-			result.NodeResults = append(result.NodeResults, NodeResult{NodeID: n.NodeID, NodeType: n.NodeType, TargetID: n.TargetID, Status: res.Status, Duration: res.Duration, Body: res.Body, Err: res.Err, UpstreamResult: &res})
+			var res UpstreamResult
+			nodeRequest := withExecutionNode(incoming, *n)
+			if len(n.CandidateTargets) > 0 {
+				// Auto 节点在其 Model/Pool 获准范围内重新选择部署；TargetID 只是预测展示。
+				// 每次真实派发的指标已在 executeAutoNode 内逐次记录。
+				res = pe.server.executeAutoNode(ctx, plan, n, kind, body, nodeRequest)
+			} else {
+				res = pe.server.callTargetWithLease(ctx, n.TargetID, kind, body, nodeRequest, WorkClassEssential)
+				// 指标与执行记录使用实际派发的 Target，而不是规划预测。
+				pe.server.metrics.RecordResult(ctx, plan.RouteID, res.TargetName, res)
+			}
+			result.NodeResults = append(result.NodeResults, NodeResult{NodeID: n.NodeID, NodeType: n.NodeType, TargetID: res.TargetName, Status: res.Status, Duration: res.Duration, Body: res.Body, Err: res.Err, UpstreamResult: &res})
+			// 不同模型可能共用刚收到 429 的账号。仅本地拒绝的候选仍记入计划，
+			// 但不能覆盖已经收到的上游状态、正文与 Retry-After。
+			if result.FinalResult != nil && result.FinalResult.Status > 0 && ctx.Err() == nil &&
+				(errors.Is(res.Err, errNoAvailableDeployment) || errors.Is(res.Err, ErrRequestCost)) {
+				continue
+			}
 			result.FinalResult = &res
 			result.Err = res.Err
 			if (res.Err == nil && res.Status >= 200 && res.Status < 300) || (res.Status > 0 && !retryableStatus(res.Status)) || ctx.Err() != nil {

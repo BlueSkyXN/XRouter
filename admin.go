@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -9,14 +10,17 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
+	"strings"
 	"time"
 )
 
 // AdminAPI handles the independent admin listener.
 type AdminAPI struct {
-	server    *Server
-	adminKeys map[string]struct{}
-	maxBody   int64
+	platformKeys map[string]struct{}
+	server       *Server
+	adminKeys    map[string]struct{}
+	maxBody      int64
 }
 
 // NewAdminAPI creates the Admin API handler.
@@ -27,20 +31,31 @@ func NewAdminAPI(server *Server) *AdminAPI {
 		maxBody = 32 * 1024 * 1024 // 32 MB default
 	}
 	return &AdminAPI{
-		server:    server,
-		adminKeys: adminKeys,
-		maxBody:   maxBody,
+		platformKeys: configuredPlatformKeys(server.runtime().Config.Admin),
+		server:       server,
+		adminKeys:    adminKeys,
+		maxBody:      maxBody,
 	}
 }
 
 // Routes returns the admin API mux.
 func (a *AdminAPI) Routes() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /admin/v1/calls", a.withAdminAuth(a.handleCalls))
+	mux.HandleFunc("GET /admin/v1/capabilities", a.withAdminAuth(a.handleCapabilities))
+	mux.HandleFunc("GET /admin/v1/runtime/operations/{id}", a.withAdminAuth(a.handleRuntimeOperation))
+	mux.HandleFunc("POST /admin/v1/runtime/operations/{id}/cancel", a.withAdminAuth(a.handleRuntimeOperation))
+	mux.HandleFunc("POST /admin/v1/accounts/{id}/discover-models", a.withAdminAuth(a.handleDiscoverModels))
+	mux.HandleFunc("POST /admin/v1/targets/{id}/test", a.withAdminAuth(a.handleTestTarget))
+	mux.HandleFunc("/admin/v1/events", a.withAdminAuth(a.handleJournal))
+	mux.HandleFunc("/admin/v1/secrets", a.withAdminAuth(a.handleSecrets))
+	mux.HandleFunc("/admin/v1/secrets/", a.withAdminAuth(a.handleSecrets))
 
 	mux.HandleFunc("/admin/v1/runtime/status", a.withAdminAuth(a.handleRuntimeStatus))
 	mux.HandleFunc("/admin/v1/runtime/apply", a.withAdminAuth(a.handleRuntimeApply))
 	mux.HandleFunc("/admin/v1/runtime/rollback", a.withAdminAuth(a.handleRuntimeRollback))
 	mux.HandleFunc("/admin/v1/runtime/export", a.withAdminAuth(a.handleRuntimeExport))
+	mux.HandleFunc("/admin/v1/runtime/previous", a.withAdminAuth(a.handleRuntimePrevious))
 
 	mux.HandleFunc("/admin/v1/validate", a.withAdminAuth(a.handleValidate))
 	mux.HandleFunc("/admin/v1/plan", a.withAdminAuth(a.handlePlan))
@@ -52,6 +67,8 @@ func (a *AdminAPI) Routes() http.Handler {
 	mux.HandleFunc("/admin/v1/targets", a.withAdminAuth(a.handleTargets))
 	mux.HandleFunc("/admin/v1/pools", a.withAdminAuth(a.handlePools))
 	mux.HandleFunc("/admin/v1/routes", a.withAdminAuth(a.handleRoutes))
+	mux.HandleFunc("/admin/v1/routing_profiles", a.withAdminAuth(a.handleRoutingProfiles))
+	mux.HandleFunc("/admin/v1/services", a.withAdminAuth(a.handleServices))
 
 	mux.HandleFunc("/admin/v1/health", a.withAdminAuth(a.handleHealth))
 	mux.HandleFunc("/admin/v1/scheduler/stats", a.withAdminAuth(a.handleSchedulerStats))
@@ -71,13 +88,18 @@ func (a *AdminAPI) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 		}
 
 		// Check admin keys.
-		if !a.validAdminKey(token) {
+		platform := keyMatches(token, a.platformKeys)
+		if !a.validAdminKey(token) && !platform {
 			// Check if it's a data key (403 forbidden, not 401).
 			if keyMatches(token, a.server.runtime().DataKeys) {
 				writeError(w, http.StatusForbidden, "forbidden", "data key does not grant admin access")
 				return
 			}
 			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid admin key")
+			return
+		}
+		if a.server.runtime().Config.Mode == "managed" && r.Method != http.MethodGet && (strings.HasPrefix(r.URL.Path, "/admin/v1/runtime/") || strings.HasPrefix(r.URL.Path, "/admin/v1/secrets") || strings.HasPrefix(r.URL.Path, "/admin/v1/events") || strings.HasPrefix(r.URL.Path, "/admin/v1/accounts/") || strings.HasPrefix(r.URL.Path, "/admin/v1/targets/")) && !platform {
+			writeError(w, 403, "managed_read_only", "only the platform identity may mutate managed state")
 			return
 		}
 
@@ -96,6 +118,8 @@ func (a *AdminAPI) readAdminBody(r *http.Request) ([]byte, error) {
 
 // handleRuntimeStatus returns current runtime state.
 func (a *AdminAPI) handleRuntimeStatus(w http.ResponseWriter, r *http.Request) {
+	a.server.cfgMu.RLock()
+	defer a.server.cfgMu.RUnlock()
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "use GET")
 		return
@@ -108,18 +132,28 @@ func (a *AdminAPI) handleRuntimeStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cfg := snapshot.Config
+	previous := ""
+	if p := a.server.snapshots.Previous(); p != nil {
+		previous = p.RevisionID
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"revision_id":     snapshot.RevisionID,
-		"revision_digest": snapshot.RevisionDigest,
-		"compiled_at":     snapshot.CompiledAt.Format(time.RFC3339),
-		"source_path":     snapshot.SourcePath,
-		"providers":       len(cfg.Providers),
-		"accounts":        len(cfg.Accounts),
-		"models":          len(cfg.Models),
-		"targets":         len(cfg.Targets),
-		"pools":           len(cfg.Pools),
-		"routes":          len(cfg.Routes),
+		"revision_id":                   snapshot.RevisionID,
+		"previous_revision":             previous,
+		"mode":                          cfg.Mode,
+		"persistent_state":              cfg.Server.StateDir != "",
+		"runtime_operations":            "xrouter.operation.v1",
+		"managed_operation_id_required": cfg.Mode == "managed",
+		"journal":                       a.server.journalStatus(),
+		"revision_digest":               snapshot.RevisionDigest,
+		"compiled_at":                   snapshot.CompiledAt.Format(time.RFC3339),
+		"source_path":                   snapshot.SourcePath,
+		"providers":                     len(cfg.Providers),
+		"accounts":                      len(cfg.Accounts),
+		"models":                        len(cfg.Models),
+		"targets":                       len(cfg.Targets),
+		"pools":                         len(cfg.Pools),
+		"routes":                        len(cfg.Routes),
 	})
 }
 
@@ -148,14 +182,21 @@ func (a *AdminAPI) handleRuntimeApply(w http.ResponseWriter, r *http.Request) {
 	}
 	manifest := body
 	expected := ""
+	operationID := ""
 	if wrapped, ok := raw["manifest"]; ok {
 		for key := range raw {
-			if key != "manifest" && key != "expected_active_revision" {
+			if key != "manifest" && key != "expected_active_revision" && key != "operation_id" {
 				writeError(w, 400, "invalid_request", "unsupported apply field: "+key)
 				return
 			}
 		}
 		manifest = wrapped
+		if value, ok := raw["operation_id"]; ok {
+			if json.Unmarshal(value, &operationID) != nil || !runtimeOperationID.MatchString(operationID) {
+				writeError(w, 400, "invalid_operation_id", "invalid operation ID")
+				return
+			}
+		}
 		if value, ok := raw["expected_active_revision"]; ok {
 			if err = json.Unmarshal(value, &expected); err != nil {
 				writeError(w, 400, "invalid_request", "expected_active_revision must be a string")
@@ -166,9 +207,27 @@ func (a *AdminAPI) handleRuntimeApply(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "invalid_request", "path field is not allowed; send inline manifest")
 		return
 	}
+	digestInput := manifest
 	manifest, err = a.runtimeManifestBytes(manifest)
+	if a.server.runtime().Config.Mode == "managed" && expected == "" {
+		writeError(w, 400, "expected_revision_required", "managed publication requires expected_active_revision")
+		return
+	}
 	if err != nil {
 		writeError(w, 400, "invalid_manifest", err.Error())
+		return
+	}
+	if operationID != "" {
+		if expected == "" {
+			writeError(w, 400, "expected_revision_required", "operation requires expected_active_revision")
+			return
+		}
+		v, e := a.server.executeRuntimeOperation(operationID, "apply", expected, manifest, digestInput)
+		writeOperationResult(w, v, e)
+		return
+	}
+	if a.server.runtime().Config.Mode == "managed" {
+		writeError(w, 400, "operation_id_required", "managed publication requires operation_id")
 		return
 	}
 	snapshot, unchanged, err := a.server.applyManifestExpected(manifest, "inline", expected)
@@ -221,13 +280,35 @@ func (a *AdminAPI) handleRuntimeRollback(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req struct {
-		Expected string `json:"expected_active_revision"`
+		Expected    string `json:"expected_active_revision"`
+		OperationID string `json:"operation_id"`
 	}
 	if len(bytes.TrimSpace(data)) > 0 {
 		if err := decodeAdminJSON(data, &req); err != nil {
 			writeError(w, 400, "invalid_json", err.Error())
 			return
 		}
+	}
+	if a.server.runtime().Config.Mode == "managed" && req.Expected == "" {
+		writeError(w, 400, "expected_revision_required", "managed rollback requires expected_active_revision")
+		return
+	}
+	if req.OperationID != "" {
+		if req.Expected == "" {
+			writeError(w, 400, "expected_revision_required", "operation requires expected_active_revision")
+			return
+		}
+		if !runtimeOperationID.MatchString(req.OperationID) {
+			writeError(w, 400, "invalid_operation_id", "invalid operation ID")
+			return
+		}
+		v, e := a.server.executeRuntimeOperation(req.OperationID, "rollback", req.Expected, nil, nil)
+		writeOperationResult(w, v, e)
+		return
+	}
+	if a.server.runtime().Config.Mode == "managed" {
+		writeError(w, 400, "operation_id_required", "managed rollback requires operation_id")
+		return
 	}
 	snap, err := a.server.rollbackExpected(req.Expected)
 	if err != nil {
@@ -290,12 +371,32 @@ func (a *AdminAPI) handleRuntimeExport(w http.ResponseWriter, r *http.Request) {
 	enc.Encode(export)
 }
 
+// 比较只读当前的回滚前驱，不按浏览器传入的路径或历史版本号加载配置。
+func (a *AdminAPI) handleRuntimePrevious(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "use GET")
+		return
+	}
+	previous := a.server.snapshots.Previous()
+	if previous == nil {
+		writeError(w, http.StatusNotFound, "no_previous_revision", "no previous revision available")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"revision_id": previous.RevisionID,
+		"manifest":    redactedConfigExport(previous.Config),
+	})
+}
+
 // redactedConfigExport creates a safe copy of the config for export.
 // All credential values and API keys are replaced with redaction markers.
 func redactedConfigExport(cfg Config) map[string]any {
 	b, _ := json.Marshal(cfg)
 	var out map[string]any
-	_ = json.Unmarshal(b, &out)
+	decoder := json.NewDecoder(bytes.NewReader(b))
+	decoder.UseNumber()
+	_ = decoder.Decode(&out)
 	if len(cfg.Auth.APIKeys) > 0 {
 		out["auth"].(map[string]any)["api_keys"] = []string{"**REDACTED**"}
 	}
@@ -339,7 +440,13 @@ func (a *AdminAPI) handleValidate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result := a.server.compiler.Compile(body, "validation")
+	// Platform 提交的草稿可能来自迁移前的目录。发布时由当前 Core
+	// 提供启动设置，校验凭据也必须在同一目录中查找，不能改写原草稿。
+	stateDir := ""
+	if cfg := a.server.runtime().Config; cfg.Mode == "managed" && keyMatches(bearerToken(r), a.platformKeys) {
+		stateDir = cfg.Server.StateDir
+	}
+	result := a.server.compiler.compile(body, "validation", stateDir)
 
 	response := map[string]any{
 		"valid":    result.Err == nil,
@@ -424,9 +531,74 @@ func (a *AdminAPI) handlePlan(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handlePreview is like plan but could allow probes (currently delegates to plan).
+// handlePreview runs the live two-stage analysis with judge probes allowed.
+// It never dispatches the final answer model; probes run inside an ephemeral
+// request budget and cannot use API keys or overrides to widen scope.
 func (a *AdminAPI) handlePreview(w http.ResponseWriter, r *http.Request) {
-	a.handlePlan(w, r)
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "use POST")
+		return
+	}
+	srv := a.server.requestView()
+	var req struct {
+		Model string         `json:"model"`
+		Body  map[string]any `json:"body"`
+		Kind  string         `json:"kind"`
+	}
+	data, err := a.readAdminBody(r)
+	if err != nil {
+		writeError(w, 400, "read_error", err.Error())
+		return
+	}
+	if err := decodeAdminJSON(data, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if req.Model == "" {
+		writeError(w, http.StatusBadRequest, "missing_model", "model is required")
+		return
+	}
+	kind := APIChat
+	if req.Kind == "responses" {
+		kind = APIResponses
+	} else if req.Kind != "" && req.Kind != "chat" {
+		writeError(w, 400, "invalid_kind", "kind must be chat or responses")
+		return
+	}
+	requestID := randomID("req_")
+	schedID := randomID("sched_")
+	// Preview 在独立的临时账本上探测，不派发最终答题模型。
+	srv.scheduler.AcquireRequestBudget(schedID, RequestBudgetConfig{MaxCalls: 8})
+	defer srv.scheduler.ReleaseRequest(schedID)
+	r = withRequestID(r, requestID)
+	r = r.WithContext(context.WithValue(r.Context(), scheduleCtxKey{}, schedID))
+	controls, err := srv.controlsFromRequest(r, req.Body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_controls", err.Error())
+		return
+	}
+	controls.DryRun = false
+	controls.Preview = true
+	decision, err := srv.resolveWithControls(req.Model, req.Body, kind, r, controls)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "preview_failed", err.Error())
+		return
+	}
+	if decision.Smart == nil {
+		writeError(w, http.StatusBadRequest, "preview_unsupported", "preview probes require a two-stage (auto) route decision")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"route":           decision.RouteName,
+		"plan_type":       decision.Route.Type,
+		"features":        decision.Smart.Features.requestFeatures(),
+		"eligibility":     decision.Smart.Eligibility,
+		"model_routing":   decision.Smart.ModelRouting,
+		"models":          decision.Smart.Models,
+		"judge":           decision.Smart.Judge,
+		"planned_targets": decision.TargetNames,
+		"probes":          "judge_probe_only; final answer model is not dispatched",
+	})
 }
 
 // handleProviders lists all providers.
@@ -563,16 +735,71 @@ func (a *AdminAPI) handleRoutes(w http.ResponseWriter, r *http.Request) {
 	routes := make([]map[string]any, 0)
 	for id, route := range cfg.Routes {
 		routes = append(routes, map[string]any{
-			"id":         id,
-			"type":       route.Type,
-			"kind":       route.Kind,
-			"target":     route.Target,
-			"candidates": route.Candidates,
-			"flow":       route.Flow,
+			"id":          id,
+			"type":        route.Type,
+			"kind":        route.Kind,
+			"target":      route.Target,
+			"candidates":  route.Candidates,
+			"flow":        route.Flow,
+			"algorithm":   route.Algorithm,
+			"profile":     route.Profile,
+			"model_pool":  route.ModelPool,
+			"multi_model": route.MultiModel,
+			"quorum":      route.Quorum,
 		})
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"routes": routes})
+}
+
+// handleRoutingProfiles lists the compiled two_stage_v1 routing profiles.
+func (a *AdminAPI) handleRoutingProfiles(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "use GET")
+		return
+	}
+	cfg := a.server.runtime().Config
+	profiles := make([]map[string]any, 0, len(cfg.RoutingProfiles))
+	for id, profile := range cfg.RoutingProfiles {
+		profiles = append(profiles, map[string]any{
+			"id":         id,
+			"version":    profile.Version,
+			"weights":    profile.Weights,
+			"cost_scale": profile.CostScale,
+			"latency_ms": profile.LatencyScaleMS,
+			"prior":      profile.PriorStrength,
+			"currency":   profile.Currency,
+		})
+	}
+	sort.Slice(profiles, func(i, j int) bool { return profiles[i]["id"].(string) < profiles[j]["id"].(string) })
+	writeJSON(w, http.StatusOK, map[string]any{"routing_profiles": profiles})
+}
+
+// handleServices lists model-service publication contracts.
+func (a *AdminAPI) handleServices(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "use GET")
+		return
+	}
+	cfg := a.server.runtime().Config
+	services := make([]map[string]any, 0, len(cfg.Services))
+	for id, svc := range cfg.Services {
+		capability := RouteCapability{}
+		if route, ok := cfg.Routes[svc.Route]; ok {
+			capability = routeCapability(svc.Route, route)
+		}
+		services = append(services, map[string]any{
+			"id":          id,
+			"route":       svc.Route,
+			"targets":     svc.Targets,
+			"max_calls":   svc.MaxCalls,
+			"deadline_ms": svc.DeadlineMS,
+			"capability":  capability.Algorithm,
+			"publishable": capability.Publishable,
+		})
+	}
+	sort.Slice(services, func(i, j int) bool { return services[i]["id"].(string) < services[j]["id"].(string) })
+	writeJSON(w, http.StatusOK, map[string]any{"services": services})
 }
 
 // handleHealth returns dynamic health status.

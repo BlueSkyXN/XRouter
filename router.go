@@ -78,17 +78,44 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, kind AP
 		writeError(rec, http.StatusBadRequest, "missing_model", "request.model is required")
 		return
 	}
+	var authorized bool
+	r, authorized = s.authenticateManaged(rec, r, body)
+	if !authorized {
+		return
+	}
+	requestID = requestIDFromRequest(r)
 
+	scheduleKey := randomID("sched_")
+	budget := RequestBudgetConfig{MaxCalls: 32}
+	if s.access != nil {
+		svc := s.cfg.Services[s.access.ServiceID]
+		budget = RequestBudgetConfig{MaxCalls: svc.MaxCalls, MaxParallel: svc.MaxParallel, MaxProbeCalls: svc.MaxProbeCalls, MaxBackgroundCalls: svc.MaxBackgroundCalls, DeadlineMS: svc.DeadlineMS, MaxIntermediateBytes: svc.MaxIntermediateBytes, MaxRequestCostMilli: svc.MaxRequestCostMilli}
+	}
+	if budget.DeadlineMS > 0 {
+		// 请求总时限先于准入建立：排队等待与全部上游尝试共享同一 deadline。
+		ctx, cancel := context.WithTimeout(r.Context(), time.Duration(budget.DeadlineMS)*time.Millisecond)
+		defer cancel()
+		r = r.WithContext(ctx)
+	}
 	// Admission and a private scheduling ID cover judge, answer, retry and listeners.
 	if _, err := s.admission.Acquire(r.Context(), requestID, "", model); err != nil {
+		if errors.Is(err, ErrAdmissionQueueTimeout) {
+			writeError(rec, 429, "admission_rejected", err.Error())
+			return
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			writeError(rec, 504, "request_deadline_exceeded", "request deadline exhausted while waiting for admission")
+			return
+		}
 		writeError(rec, 429, "admission_rejected", err.Error())
 		return
 	}
 	defer s.admission.Release("", model)
-	scheduleKey := randomID("sched_")
-	s.scheduler.AcquireRequest(scheduleKey, 32)
+	s.scheduler.AcquireRequestBudget(scheduleKey, budget)
 	defer s.scheduler.ReleaseRequest(scheduleKey)
 	r = r.WithContext(context.WithValue(r.Context(), scheduleCtxKey{}, scheduleKey))
+	// 路由 Judge 可能先于最终计划运行，提前分配请求内唯一的计划 ID。
+	r = r.WithContext(context.WithValue(r.Context(), flowTraceKey{}, flowTrace{planID: randomID("plan_")}))
 	rec.Header().Set("x-request-id", requestID)
 
 	s.emitEvent(NewRequestEvent(requestID, "started", "", model))
@@ -106,6 +133,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, kind AP
 	}()
 
 	decision, err := s.resolve(model, body, kind, r)
+	if writeRequestDeadline(rec, r) {
+		return
+	}
 	if err != nil {
 		evt := NewRequestEvent(requestID, "failed", "", model)
 		evt.Error = &TypedError{Code: "route_error", Message: err.Error(), Type: "validation"}
@@ -125,8 +155,19 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, kind AP
 	s.emitEvent(event)
 
 	if decision.Controls.DryRun {
+		if decision.Route.Type == "mov" && getBool(body, "stream") {
+			if _, err := s.prepareFlowStream(body, decision, kind); err != nil {
+				writeError(rec, 400, "unsupported_streaming", err.Error())
+				return
+			}
+		}
 		s.writeDryRun(rec, decision)
 		return
+	}
+	if !getBool(body, "stream") && (decision.Route.Type == "mov" || decision.Route.Type == "moa") {
+		plan := s.planner.CompileTypedPlan(decision.Route, &ModelRoutingResult{}, ModeExecute)
+		plan.RouteID = decision.RouteName
+		r = s.bindExecutionPlan(r, plan)
 	}
 	if kind == APIResponses {
 		switch decision.Route.Type {
@@ -161,7 +202,13 @@ func (s *Server) resolveWithControls(model string, body map[string]any, kind API
 	if controls.Route != "" {
 		lookup = controls.Route
 	}
-	complexity := estimateComplexity(body, kind)
+	// Auto 的特征在匹配 Profile 后只分析一次；固定路由保留已有诊断复杂度。
+	complexity := 0.0
+	if configured, _, ok := s.resolveRouteByModelID(lookup); !ok || normalizeRouteKind(firstNonEmpty(configured.Kind, configured.Type)) != "auto" {
+		if fallback, ok := s.cfg.Routes[s.cfg.Routing.DefaultRoute]; !ok || normalizeRouteKind(firstNonEmpty(fallback.Kind, fallback.Type)) != "auto" {
+			complexity = estimateComplexity(body, kind)
+		}
+	}
 
 	if controls.Target != "" && (controls.Mode == "" || controls.Mode == "direct" || controls.Mode == "bypass") {
 		if err := s.validateRuntimeTargetRefs([]string{controls.Target}, "request override target"); err != nil {
@@ -298,27 +345,58 @@ func (s *Server) materializeRouteDecision(model, routeName string, configured Ro
 		}
 		decision.TargetNames = s.withoutDisabledTargets(append([]string{route.Target}, route.Fallbacks...))
 	case "auto":
-		if s.shouldUseMoA(route, controls, complexity) && (route.MultiModel != "auto" || multiModelRequestCompatible(body, kind)) {
-			moaRoute, rn, err := s.moaRouteForAuto(routeName, route, controls)
-			if err != nil {
-				return decision, err
+		if s.cfg.Runtime.Routing == nil {
+			return decision, fmt.Errorf("model/pool catalog is not compiled")
+		}
+		features, err := analyzeTwoStage(body, kind, s.cfg.Runtime.Routing.profile(route).Features)
+		if err != nil {
+			return decision, err
+		}
+		complexity, decision.Complexity = features.Complexity, features.Complexity
+		sid := sessionIDWithControls(r, body, controls)
+		seed := routingSeed(r)
+		// 激活判定使用一次特征分析 + 固定尺度基础排名（DryRun 抑制 Judge probe，
+		// 避免在多模型路径上浪费探测）。基础排名是纯计算，双跑不改变语义。
+		policy := normalizeMultiModel(firstNonEmpty(controls.MultiModel, route.MultiModel))
+		if controls.Mode == "moa" || controls.Mode == "mov" {
+			policy = "always"
+		}
+		if policy == "always" || policy == "auto" {
+			dry := controls
+			dry.DryRun = true
+			ranked, rankErr := s.planTwoStageAnalyzed(route, body, kind, dry, sid, seed, r, features)
+			if rankErr != nil {
+				return decision, rankErr
 			}
-			if moaRoute.Type == "moa" || moaRoute.Type == "mov" {
-				if err := s.validateRouteRuntimeTargetRefs(rn, moaRoute); err != nil {
+			// auto 策略在不兼容协议（流式/原生状态）时静默保持单模型；
+			// 显式 always 仍保留协议错误，不偷偷改写请求。
+			if s.multiModelActivated(route, controls, ranked, complexity) &&
+				(policy == "always" || multiModelRequestCompatible(body, kind)) &&
+				s.multiModelFitsBudget(scheduleID(r.Context()), route, controls) {
+				moaRoute, rn, err := s.moaRouteForAuto(routeName, route, controls)
+				if err != nil {
 					return decision, err
 				}
-				decision.Route = moaRoute
-				decision.RouteName = rn
-				if moaRoute.Type == "mov" {
-					decision.TargetNames = movPrimaryTargets(moaRoute)
-				} else {
-					decision.TargetNames = uniqueStrings(append([]string{moaRoute.Aggregator}, moaRoute.Fallbacks...))
+				if moaRoute.Type == "moa" || moaRoute.Type == "mov" {
+					if err := s.validateRouteRuntimeTargetRefs(rn, moaRoute); err != nil {
+						return decision, err
+					}
+					decision.Route = moaRoute
+					decision.RouteName = rn
+					if moaRoute.Type == "mov" {
+						decision.TargetNames = movPrimaryTargets(moaRoute)
+					} else {
+						decision.TargetNames = uniqueStrings(append([]string{moaRoute.Aggregator}, moaRoute.Fallbacks...))
+					}
+					return decision, nil
 				}
-				return decision, nil
 			}
 		}
-		sid := sessionIDWithControls(r, body, controls)
-		decision.TargetNames = s.routeCandidates(route, body, kind, sid, r, controls)
+		decision.Smart, err = s.planTwoStageAnalyzed(route, body, kind, controls, sid, seed, r, features)
+		if err != nil {
+			return decision, err
+		}
+		decision.TargetNames = decision.Smart.plannedTargets()
 	case "moa":
 		if route.Aggregator == "" || len(route.References) == 0 {
 			return decision, fmt.Errorf("moa route %q requires aggregator and references", routeName)
@@ -399,10 +477,15 @@ func (s *Server) validateRouteRuntimeTargetRefs(routeName string, route RouteCon
 		}
 	}
 	if route.Judge.Enabled {
-		if err := s.validateRuntimeTargetRefs([]string{route.Judge.Target}, fmt.Sprintf("route %q judge.target", routeName)); err != nil {
+		validateJudge := s.validateRuntimeTargetRefs
+		if route.Type == "auto" {
+			// Auto 的路由探测可弃权。其他 Flow 的 Judge 仍按原角色要求校验。
+			validateJudge = validateChoices
+		}
+		if err := validateJudge([]string{route.Judge.Target}, fmt.Sprintf("route %q judge.target", routeName)); err != nil {
 			return err
 		}
-		if err := s.validateRuntimeTargetRefs(route.Judge.Candidates, fmt.Sprintf("route %q judge.candidates", routeName)); err != nil {
+		if err := validateJudge(route.Judge.Candidates, fmt.Sprintf("route %q judge.candidates", routeName)); err != nil {
 			return err
 		}
 	}
@@ -443,27 +526,50 @@ func lookupOrModel(lookup, model string) string {
 	return model
 }
 
-func (s *Server) shouldUseMoA(route RouteConfig, controls XRouterControls, complexity float64) bool {
+// multiModelActivated 判定是否升级多模型：always 不绕过硬条件；auto 需要
+// 复杂度达到阈值且（配置了分差条件时）top1/top2 分差足够小；至少两个 Model。
+func (s *Server) multiModelActivated(route RouteConfig, controls XRouterControls, ranked *TwoStageResult, complexity float64) bool {
+	policy := normalizeMultiModel(firstNonEmpty(controls.MultiModel, route.MultiModel))
 	if controls.Mode == "moa" || controls.Mode == "mov" {
-		return true
+		policy = "always"
 	}
-	policy := route.MultiModel
-	if controls.MultiModel != "" {
-		policy = controls.MultiModel
-	}
-	policy = normalizeMultiModel(policy)
 	switch policy {
 	case "always":
+		// 显式 always 不要求候选排名，但硬条件（协议/作用域/预算）仍单独把关。
 		return true
 	case "auto":
 		threshold := route.MoAComplexityThreshold
 		if threshold <= 0 {
 			threshold = 0.62
 		}
-		return complexity >= threshold
+		if complexity < threshold {
+			return false
+		}
+		if route.MoAMarginThreshold != nil {
+			margin := clamp01(*route.MoAMarginThreshold)
+			// 显式 0 表示分差条件恒满足；正阈值要求 top1/top2 分差不超过它。
+			if margin > 0 && (len(ranked.Models) < 2 || ranked.Models[0].Score-ranked.Models[1].Score > margin) {
+				return false
+			}
+		}
+		return true
 	default:
 		return false
 	}
+}
+
+// multiModelFitsBudget 预算资格：多模型计划的最坏调用数必须落在请求剩余预算内，
+// 否则保持单模型（降级而不是未授权的多模型派发）。
+func (s *Server) multiModelFitsBudget(schedID string, route RouteConfig, controls XRouterControls) bool {
+	if s.scheduler == nil || schedID == "" {
+		return true
+	}
+	moaRoute, _, err := s.moaRouteForAuto("", route, controls)
+	if err != nil || (moaRoute.Type != "moa" && moaRoute.Type != "mov") {
+		return true // 没有可升级目标：保持单模型，不算预算失败
+	}
+	plan := s.planner.CompileTypedPlan(moaRoute, &ModelRoutingResult{}, ModePlan)
+	return planWorstCalls(plan) <= s.scheduler.RemainingCalls(schedID)
 }
 
 // 可选升级不能破坏原单模型请求的兼容性；显式多模型仍返回协议错误。
@@ -513,6 +619,15 @@ func (s *Server) moaRouteForAuto(autoRouteName string, route RouteConfig, contro
 	return moa, autoRouteName + "#moa", nil
 }
 
+// 仅在尚未提交响应时检查请求时限。Flow 可能把上游超时汇总成 quorum 等业务错误。
+func writeRequestDeadline(w http.ResponseWriter, r *http.Request) bool {
+	if !errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+		return false
+	}
+	writeError(w, http.StatusGatewayTimeout, "request_deadline_exceeded", "request deadline exhausted before upstream completion")
+	return true
+}
+
 func (s *Server) handleDirectLike(w http.ResponseWriter, r *http.Request, body map[string]any, decision RouteDecision, kind APIKind) {
 	stream := getBool(body, "stream")
 	sid := sessionIDWithControls(r, body, decision.Controls)
@@ -525,11 +640,15 @@ func (s *Server) handleDirectLike(w http.ResponseWriter, r *http.Request, body m
 	// Execute the already-resolved order without a second routing decision.
 	result := s.callWithFallback(r.Context(), body, decision, kind, r)
 	if result.Err != nil && result.Status == 0 {
+		if errors.Is(result.Err, context.DeadlineExceeded) {
+			writeError(w, http.StatusGatewayTimeout, "request_deadline_exceeded", "request deadline exhausted before upstream completion")
+			return
+		}
 		writeError(w, http.StatusBadGateway, "upstream_error", result.Err.Error())
 		return
 	}
 	if result.Status >= 200 && result.Status < 300 {
-		s.launchShadowCalls(r, body, decision, kind, result.TargetName)
+		s.launchShadowCalls(r, body, decision, kind, result)
 		result = s.runSerialListeners(r.Context(), r, body, decision, kind, result)
 		if sid != "" && strings.HasPrefix(decision.Route.Type, "auto") {
 			s.sticky.Set(sid, result.TargetName, time.Duration(decision.Route.StickyTTLSeconds)*time.Second)
@@ -539,14 +658,25 @@ func (s *Server) handleDirectLike(w http.ResponseWriter, r *http.Request, body m
 }
 
 func (s *Server) handleStreamWithFallback(w http.ResponseWriter, r *http.Request, body map[string]any, decision RouteDecision, kind APIKind, sid string) {
-	if len(decision.TargetNames) > 0 {
-		s.launchShadowCalls(r, body, decision, kind, decision.TargetNames[0])
+	plan := s.planner.CompileResolvedPlan(decision)
+	r, err := s.prepareExecutionPlan(r.Context(), r, plan)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "upstream_error", err.Error())
+		return
+	}
+	if decision.Smart != nil {
+		s.handleTwoStageStream(w, r, body, decision, kind, sid, plan)
+		return
 	}
 	var last UpstreamResult
-	for _, targetName := range decision.TargetNames {
-		res := s.streamTarget(r.Context(), w, targetName, kind, body, r)
+	for _, node := range plan.Nodes {
+		targetName := node.TargetID
+		res := s.streamTarget(r.Context(), w, targetName, kind, body, withExecutionNode(r, node))
 		s.metrics.RecordResult(r.Context(), decision.RouteName, targetName, res)
 		last = res
+		if res.Err == nil && res.Status >= 200 && res.Status < 300 && res.ResponseStatus != "failed" && res.ResponseStatus != "incomplete" {
+			s.launchShadowCalls(r, body, decision, kind, res)
+		}
 		if res.Wrote {
 			if res.Err == nil && res.Status >= 200 && res.Status < 300 && sid != "" && decision.Route.Type == "auto" {
 				s.sticky.Set(sid, targetName, time.Duration(decision.Route.StickyTTLSeconds)*time.Second)
@@ -559,9 +689,16 @@ func (s *Server) handleStreamWithFallback(w http.ResponseWriter, r *http.Request
 			}
 			return
 		}
-		if res.Status > 0 && !retryableStatus(res.Status) {
+		if r.Context().Err() != nil || (res.Status > 0 && !retryableStatus(res.Status)) {
 			break
 		}
+	}
+	s.writeStreamFailure(w, r, decision, last)
+}
+
+func (s *Server) writeStreamFailure(w http.ResponseWriter, r *http.Request, decision RouteDecision, last UpstreamResult) {
+	if writeRequestDeadline(w, r) || r.Context().Err() != nil {
+		return
 	}
 	if last.Body != nil && last.Status > 0 {
 		s.writeUpstreamResult(w, decision, last)
@@ -576,7 +713,6 @@ func (s *Server) handleStreamWithFallback(w http.ResponseWriter, r *http.Request
 
 func (s *Server) callWithFallback(ctx context.Context, body map[string]any, d RouteDecision, kind APIKind, incoming *http.Request) UpstreamResult {
 	plan := s.planner.CompileResolvedPlan(d)
-	s.emitEvent(s.planner.buildPlanEvent(PlanRequest{RequestID: requestIDFromContext(incoming)}, plan))
 	result := s.executor.Execute(ctx, plan, body, kind, incoming, ExecModeNormal)
 	if result.FinalResult == nil {
 		return UpstreamResult{Err: result.Err}

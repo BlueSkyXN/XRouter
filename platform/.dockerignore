@@ -1,0 +1,6 @@
+.git
+dist
+*.db
+*.db-wal
+*.db-shm
+ui

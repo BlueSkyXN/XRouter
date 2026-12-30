@@ -202,8 +202,10 @@ func TestGoldenRouteResolution(t *testing.T) {
 	assertGolden(t, filepath.Join(goldenExpectedDir, "route_resolution.json"), data)
 }
 
-// TestGoldenPlanGeneration verifies plan generation against expected fixture.
-func TestGoldenPlanGeneration(t *testing.T) {
+// TestGoldenLegacyPlanGeneration keeps the historical plan contract green
+// against the 9b8857d legacy planning baseline. Current two-stage planning is
+// covered separately by the TestTwoStage* suites.
+func TestGoldenLegacyPlanGeneration(t *testing.T) {
 	cfg, err := LoadConfig("config.example.json")
 	if err != nil {
 		t.Fatal(err)
@@ -241,7 +243,7 @@ func TestGoldenPlanGeneration(t *testing.T) {
 			Mode:      ModePlan,
 		}
 
-		planResult := s.planner.Plan(planReq, route, "")
+		planResult := s.planner.legacyPlan(planReq, route, "")
 		if planResult.Err != nil {
 			results[model] = map[string]any{"error": planResult.Err.Error()}
 			continue

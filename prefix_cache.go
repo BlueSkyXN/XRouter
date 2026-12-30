@@ -96,8 +96,40 @@ func (p *PrefixCacheStore) PrefixKey(body map[string]any, kind APIKind, route Ro
 	if !utf8.ValidString(prefix) {
 		prefix = string([]rune(prefix))
 	}
-	h := sha256.Sum256([]byte(p.cfg.HashSalt + "\x00" + prefix))
+	material := prefix
+	if controls.Namespace != "" {
+		material = controls.Namespace + "\x00" + prefix
+	}
+	// tools/tool_choice/role 结构参与键：不同工具集或角色结构不得共享缓存亲和。
+	if shape := requestShape(body, kind); shape != "" {
+		material += "\x00" + shape
+	}
+	h := sha256.Sum256([]byte(p.cfg.HashSalt + "\x00" + material))
 	return hex.EncodeToString(h[:]), true
+}
+
+// requestShape 提取影响上游缓存的请求结构签名（tools、tool_choice、角色序列）。
+func requestShape(body map[string]any, kind APIKind) string {
+	roles := []string{}
+	if msgs, ok := body["messages"].([]any); ok {
+		for _, m := range msgs {
+			if mm, ok := m.(map[string]any); ok {
+				roles = append(roles, stringFromAny(mm["role"]))
+			}
+		}
+	}
+	if input, ok := body["input"].([]any); ok {
+		for _, m := range input {
+			if mm, ok := m.(map[string]any); ok {
+				roles = append(roles, stringFromAny(mm["role"]))
+			}
+		}
+	}
+	raw, err := json.Marshal(map[string]any{"tools": body["tools"], "tool_choice": body["tool_choice"], "roles": roles})
+	if err != nil {
+		return ""
+	}
+	return string(raw)
 }
 
 func (p *PrefixCacheStore) Scores(key string, candidates []string, targets map[string]ResolvedTarget, route RouteConfig) map[string]float64 {
@@ -159,7 +191,11 @@ func (p *PrefixCacheStore) Touch(key, targetName string, target ResolvedTarget, 
 		p.count++
 	}
 	entry.LastSeen = time.Now()
-	entry.Hits++
+	// 只有上游返回真实 cached-token 证据才算 cache hit；普通成功只刷新
+	// recency，不无限增加强度。
+	if cachedTokens > 0 {
+		entry.Hits++
+	}
 	if cachedTokens > entry.CachedTokens {
 		entry.CachedTokens = cachedTokens
 	}

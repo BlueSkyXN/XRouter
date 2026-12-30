@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
@@ -28,6 +29,9 @@ func inheritProviderAPIKeys(derived, original map[string]any) map[string]any {
 }
 
 func (s *Server) targetByName(name string) (ResolvedTarget, bool) {
+	if s.allowedTargets != nil && !s.allowedTargets[name] {
+		return ResolvedTarget{}, false
+	}
 	if t, ok := s.configuredTargetByName(name); ok {
 		return t, true
 	}
@@ -125,6 +129,10 @@ func scheduleID(ctx context.Context) string { id, _ := ctx.Value(scheduleCtxKey{
 
 // One scheduling boundary protects every HTTP attempt, including streaming.
 func (s *Server) acquireTargetLease(ctx context.Context, targetName string, kind APIKind, body map[string]any, class WorkClass) (*Lease, ResolvedTarget, error) {
+	return s.acquireTargetLeaseMode(ctx, targetName, kind, body, class, true)
+}
+
+func (s *Server) acquireTargetLeaseMode(ctx context.Context, targetName string, kind APIKind, body map[string]any, class WorkClass, wait bool) (*Lease, ResolvedTarget, error) {
 	target, ok := s.targetByName(targetName)
 	if !ok {
 		return nil, target, fmt.Errorf("unknown or disabled target %q", targetName)
@@ -139,90 +147,197 @@ func (s *Server) acquireTargetLease(ctx context.Context, targetName string, kind
 	if class == "" {
 		class = WorkClassEssential
 	}
+	probeAccount := ""
+	probeHeld := false
 	if s.deployment != nil {
 		s.deployment.mu.RLock()
 		h := s.deployment.health[target.AccountID]
 		s.deployment.mu.RUnlock()
-		if h != nil && !h.IsAvailable() {
-			return nil, target, fmt.Errorf("account temporarily unavailable")
+		// 半开单探针：冷却结束后的可用由这里原子裁决，只放行一个真实 HTTP 探测。
+		// held=false 表示账号健康、没有占用探针；此时绝不能调用 ReleaseProbe，
+		// 否则并发下会误清另一个请求持有的探针。
+		if h != nil {
+			allowed, held := h.BeginAttempt()
+			if !allowed {
+				return nil, target, fmt.Errorf("account temporarily unavailable")
+			}
+			probeAccount, probeHeld = target.AccountID, held
 		}
 	}
-	tokens := 0
-	if a, ok := s.cfg.Accounts[target.AccountID]; ok && a.TPM > 0 {
-		// Account for the actual target-specific payload, including extra_body.
-		prepared := prepareBodyForTarget(body, target, endpoint, kind)
-		payload, err := json.Marshal(prepared)
-		if err != nil {
-			return nil, target, err
+	// BeginAttempt 之后的所有本地拒绝都必须归还探针，否则半开账号被永久占用。
+	fail := func(err error) (*Lease, ResolvedTarget, error) {
+		if probeHeld {
+			s.releaseAccountProbe(probeAccount)
 		}
-		output := 0
-		keys := []string{"max_completion_tokens", "max_tokens"}
-		if kind == APIResponses {
-			keys = []string{"max_output_tokens"}
-		}
-		for _, key := range keys {
-			value, exists := prepared[key]
-			if !exists {
-				continue
-			}
-			n := numberFromAny(value)
-			if n <= 0 || math.IsNaN(n) || math.IsInf(n, 0) || n != math.Trunc(n) || n > float64(a.TPM) {
-				return nil, target, fmt.Errorf("invalid or over-budget %s for TPM accounting", key)
-			}
-			output = int(n)
-			break
-		}
-		if output <= 0 {
-			output = s.cfg.Models[target.ModelID].MaxOutputTokens
-		}
-		if output <= 0 {
-			return nil, target, fmt.Errorf("TPM accounting requires an output-token bound on the request or model")
-		}
-		// UTF-8 bytes conservatively bound ordinary tokenizer input length. Upstream
-		// tokenization/hidden accounting is provider-specific; returned usage reconciles it.
-		if output > a.TPM || len(payload) > a.TPM-output {
-			return nil, target, ErrRateLimit
-		}
-		tokens = len(payload) + output
+		return nil, target, err
 	}
-	lease, err := s.scheduler.AcquireLeaseWithTokens(ctx, scheduleID(ctx), randomID("att_"), targetName, target.AccountID, target.Provider, class, tokens)
-	return lease, target, err
+	reservation, err := s.reservationForAttempt(ctx, target, endpoint, kind, body, class)
+	if err != nil {
+		return fail(err)
+	}
+	lease, err := s.scheduler.acquireLease(ctx, scheduleID(ctx), randomID("att_"), targetName, target.AccountID, target.Provider, class, reservation, wait)
+	if err != nil {
+		return fail(err)
+	}
+	lease.heldProbe = probeHeld
+	return lease, target, nil
 }
+
+// 探测前估算答题费用和实际派发共用同一份目标参数、价率与输出上限。
+func (s *Server) reservationForAttempt(ctx context.Context, target ResolvedTarget, endpoint ResolvedEndpoint, kind APIKind, body map[string]any, class WorkClass) (attemptReservation, error) {
+	prepared := prepareAttemptBody(ctx, body, target, endpoint, kind, class)
+	payload, err := json.Marshal(prepared)
+	if err != nil {
+		return attemptReservation{}, err
+	}
+	tpm := s.cfg.Accounts[target.AccountID].TPM
+	capped := s.scheduler.HasCostCap(scheduleID(ctx))
+	output, err := attemptOutputBound(target, kind, prepared, tpm > 0)
+	if err != nil && (capped || tpm > 0) {
+		return attemptReservation{}, err
+	}
+	var reservation attemptReservation
+	if tpm > 0 {
+		// UTF-8 bytes conservatively bound ordinary tokenizer input length.
+		if output > tpm || len(payload) > tpm-output {
+			return attemptReservation{}, ErrRateLimit
+		}
+		reservation.tokens = len(payload) + output
+	}
+	milli, known := estimateAttemptCostMilli(target, int64(len(payload)), int64(output))
+	currency := firstNonEmpty(target.Pricing.Currency, "USD")
+	if s.access != nil {
+		route := s.cfg.Routes[s.cfg.Services[s.access.ServiceID].Route]
+		if normalizeRouteKind(firstNonEmpty(route.Kind, route.Type)) == "auto" && currency != s.cfg.Runtime.Routing.profile(route).Currency {
+			known = false
+		}
+	}
+	if known && err == nil {
+		reservation.costMilli, reservation.currency = milli, currency
+	} else if capped {
+		return attemptReservation{}, errors.New("upstream pricing is unknown or in a mismatched currency under a request cost cap")
+	}
+	return reservation, nil
+}
+
+// releaseAccountProbe 释放本请求占用的半开探针；未派发的探针必须归还，
+// 否则账号会卡在 probeHeld 状态直到重启。调用方必须确认本请求确实持有探针
+// （Lease.heldProbe），不能按账号无条件释放——probeHeld 是共享单标记。
+func (s *Server) releaseAccountProbe(accountID string) {
+	if s.deployment == nil || accountID == "" {
+		return
+	}
+	s.deployment.mu.RLock()
+	h := s.deployment.health[accountID]
+	s.deployment.mu.RUnlock()
+	if h != nil {
+		h.ReleaseProbe()
+	}
+}
+
 func (s *Server) finishTargetLease(ctx context.Context, lease *Lease, res UpstreamResult) {
 	defer s.scheduler.ReleaseLease(lease)
 	if res.Err == nil {
-		var v struct {
-			Usage struct {
-				Total int `json:"total_tokens"`
-			} `json:"usage"`
+		total, input, output := openAIReportedUsage(res.Body)
+		if total != nil && *total <= math.MaxInt {
+			s.scheduler.SettleTokens(lease, int(*total))
 		}
-		if json.Unmarshal(res.Body, &v) == nil && v.Usage.Total > 0 {
-			s.scheduler.SettleTokens(lease, v.Usage.Total)
+		if lease.reservedCostMilli > 0 && input != nil && output != nil {
+			if target, ok := s.targetByName(lease.TargetID); ok {
+				if actual, known := settleAttemptCostMilli(target, *input, *output); known {
+					s.scheduler.SettleCost(lease.RequestID, lease.reservedCostMilli, actual)
+					lease.reservedCostMilli = 0
+				}
+			}
 		}
 	}
 	// A client cancellation is not evidence that an account is unhealthy.
-	if s.deployment != nil && shouldRecordUpstreamHealth(ctx, res) {
-		s.deployment.RecordResult(lease.AccountID, res.Err == nil && res.Status >= 200 && res.Status < 300, res.Duration, res.Err != nil || retryableStatus(res.Status))
+	if s.deployment != nil {
+		s.deployment.mu.RLock()
+		h := s.deployment.health[lease.AccountID]
+		s.deployment.mu.RUnlock()
+		if h != nil {
+			if shouldRecordUpstreamHealth(ctx, res) {
+				if res.Err == nil && res.Status >= 200 && res.Status < 300 {
+					h.recordSuccess(res.Duration, lease.heldProbe)
+				} else {
+					h.recordFailure(lease.heldProbe, res.Err != nil || retryableStatus(res.Status), retryAfterDuration(res.Headers, time.Now()))
+				}
+			} else if lease.heldProbe {
+				// 取消/本地拒绝：只由探针持有者释放，不惩罚账号。
+				h.ReleaseProbe()
+			}
+		}
 	}
 }
 
 func shouldRecordUpstreamHealth(ctx context.Context, res UpstreamResult) bool {
-	if !res.UpstreamAttempted || errors.Is(res.Err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+	if !res.UpstreamAttempted || errors.Is(res.Err, ErrIntermediateSpace) || errors.Is(res.Err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 		return false
 	}
 	// 普通客户端/配置 4xx 不作为上游可靠性样本。
 	return res.Err != nil || (res.Status >= 200 && res.Status < 300) || retryableStatus(res.Status)
 }
 func (s *Server) callTargetWithLease(ctx context.Context, targetName string, kind APIKind, body map[string]any, incoming *http.Request, class WorkClass) UpstreamResult {
+	if trace := requestTrace(incoming); trace.role == "reference" || trace.role == "sample" {
+		ctx = context.WithValue(ctx, flowTraceKey{}, trace)
+	}
 	lease, target, err := s.acquireTargetLease(ctx, targetName, kind, body, class)
 	if err != nil {
 		return UpstreamResult{TargetName: targetName, Target: target, Err: err}
 	}
+	return s.callLeasedTarget(ctx, lease, target, kind, body, incoming)
+}
+
+// 与固定 Target、动态部署选择共用已获租约后的日志和 HTTP 边界。
+func (s *Server) callLeasedTarget(ctx context.Context, lease *Lease, target ResolvedTarget, kind APIKind, body map[string]any, incoming *http.Request) UpstreamResult {
+	targetName := lease.TargetID
 	s.metrics.prepareTargetStats(targetName)
-	res := s.callTargetBytesUnleased(ctx, targetName, kind, body, incoming)
+	if err := s.beginJournal(lease, incoming); err != nil {
+		s.scheduler.ReleaseLease(lease)
+		if lease.heldProbe {
+			s.releaseAccountProbe(lease.AccountID)
+		}
+		return UpstreamResult{TargetName: targetName, Target: target, Err: err}
+	}
+	res := s.callTargetBytesUnleased(ctx, lease, kind, body, incoming)
+	res.attemptID = lease.AttemptID
 	s.finishTargetLease(ctx, lease, res)
+	if s.journal != nil {
+		if err := s.journal.Finish(lease.AttemptID, res); err != nil {
+			res.Err = fmt.Errorf("call journal finalization failed: %w", err)
+		}
+	}
 	s.emitLeaseAttempt(incoming, lease, kind, res)
 	return res
+}
+
+// 限制单次读取并保留一个探测 EOF 的字节。等待上游时不持锁，读到数据后
+// 必须在交给缓冲区前原子扣减，防止并发分支重复使用同一份剩余额度。
+type attemptBodyReader struct {
+	src       io.Reader
+	scheduler *UpstreamScheduler
+	lease     *Lease
+}
+
+func (r attemptBodyReader) Read(p []byte) (int, error) {
+	remaining := r.scheduler.RemainingIntermediateBytes(r.lease)
+	if remaining < int64(len(p)) {
+		p = p[:remaining+1]
+	}
+	n, err := r.src.Read(p)
+	if !r.scheduler.ReserveAttemptBytes(r.lease, int64(n)) {
+		return 0, ErrIntermediateSpace
+	}
+	return n, err
+}
+
+func (s *Server) readAttemptBody(src io.Reader, lease *Lease) ([]byte, error) {
+	data, err := readLimitedResponseBody(attemptBodyReader{src, s.scheduler, lease}, s.cfg.Server.MaxUpstreamBodyBytes)
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 // Compatibility entry point for unit callers; still protected by the scheduler.
@@ -230,7 +345,8 @@ func (s *Server) callTargetBytes(ctx context.Context, target string, kind APIKin
 	return s.callTargetWithLease(ctx, target, kind, body, r, WorkClassEssential)
 }
 
-func (s *Server) callTargetBytesUnleased(ctx context.Context, targetName string, kind APIKind, body map[string]any, incoming *http.Request) UpstreamResult {
+func (s *Server) callTargetBytesUnleased(ctx context.Context, lease *Lease, kind APIKind, body map[string]any, incoming *http.Request) UpstreamResult {
+	targetName := lease.TargetID
 	start := time.Now()
 
 	target, ok := s.targetByName(targetName)
@@ -248,7 +364,7 @@ func (s *Server) callTargetBytesUnleased(ctx context.Context, targetName string,
 	if err != nil {
 		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
 	}
-	upBody := prepareBodyForTarget(body, target, endpoint, kind)
+	upBody := prepareAttemptBody(ctx, body, target, endpoint, kind, lease.WorkClass)
 	payload, err := json.Marshal(upBody)
 	if err != nil {
 		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
@@ -263,11 +379,15 @@ func (s *Server) callTargetBytesUnleased(ctx context.Context, targetName string,
 		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err, UpstreamAttempted: true}
 	}
 	defer resp.Body.Close()
-	data, readErr := readLimitedResponseBody(resp.Body, s.cfg.Server.MaxUpstreamBodyBytes)
+	data, readErr := s.readAttemptBody(resp.Body, lease)
 	if readErr != nil {
 		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Headers: flattenHeaders(resp.Header), Duration: time.Since(start), Err: readErr, UpstreamAttempted: true}
 	}
-	return UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), Body: data, Duration: time.Since(start), UpstreamAttempted: true}
+	responseStatus := ""
+	if kind == APIResponses {
+		responseStatus = observedResponseStatus(data)
+	}
+	return UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, ResponseStatus: responseStatus, Headers: flattenHeaders(resp.Header), Body: data, Duration: time.Since(start), UpstreamAttempted: true}
 }
 
 // Emit one terminal event for the same attempt ID tracked by its lease.
@@ -277,6 +397,13 @@ func (s *Server) emitLeaseAttempt(r *http.Request, lease *Lease, kind APIKind, r
 		return
 	}
 	evt := NewAttemptEvent(id, lease.AttemptID, "upstream", lease.TargetID)
+	if trace := requestTrace(r); trace.planID != "" {
+		evt.PlanID, evt.NodeID = trace.planID, trace.nodeID
+		if trace.role != "" {
+			evt.AttemptType = trace.role
+		}
+	}
+	evt.TTFBMS = res.TTFT.Milliseconds()
 	evt.ModelID = res.Target.ModelID
 	evt.AccountID = lease.AccountID
 	evt.ProviderID = lease.ProviderID
@@ -289,6 +416,9 @@ func (s *Server) emitLeaseAttempt(r *http.Request, lease *Lease, kind APIKind, r
 	if res.Err != nil || res.Status < 200 || res.Status >= 300 {
 		evt.Phase = "failed"
 		evt.Error = &TypedError{Code: "upstream_error", Message: "upstream attempt failed", Type: "upstream", Retry: res.Err != nil || retryableStatus(res.Status)}
+		if errors.Is(res.Err, ErrIntermediateSpace) {
+			evt.Error = &TypedError{Code: "intermediate_space_exhausted", Message: ErrIntermediateSpace.Error(), Type: "budget"}
+		}
 	}
 	s.emitEvent(evt)
 }
@@ -298,13 +428,37 @@ func (s *Server) streamTarget(ctx context.Context, w http.ResponseWriter, target
 	if err != nil {
 		return UpstreamResult{TargetName: targetName, Target: target, Err: err}
 	}
+	return s.streamLeasedTarget(ctx, w, lease, target, kind, body, incoming)
+}
+
+func (s *Server) streamLeasedTarget(ctx context.Context, w http.ResponseWriter, lease *Lease, target ResolvedTarget, kind APIKind, body map[string]any, incoming *http.Request) UpstreamResult {
+	return s.streamLeasedWithGate(ctx, w, lease, target, kind, body, incoming, nil)
+}
+
+// gate 只用于显式流式 Flow。HTTP 成功且首个协议事件通过 Guard 后才竞争写权。
+func (s *Server) streamLeasedWithGate(ctx context.Context, w http.ResponseWriter, lease *Lease, target ResolvedTarget, kind APIKind, body map[string]any, incoming *http.Request, gate func() error) UpstreamResult {
+	targetName := lease.TargetID
 	s.metrics.prepareTargetStats(targetName)
-	res := s.streamTargetUnleased(ctx, w, targetName, kind, body, incoming)
+	if err := s.beginJournal(lease, incoming); err != nil {
+		s.scheduler.ReleaseLease(lease)
+		if lease.heldProbe {
+			s.releaseAccountProbe(lease.AccountID)
+		}
+		return UpstreamResult{TargetName: targetName, Target: target, Err: err}
+	}
+	res := s.streamTargetUnleased(ctx, w, lease, kind, body, incoming, gate)
+	res.attemptID = lease.AttemptID
 	s.finishTargetLease(ctx, lease, res)
+	if s.journal != nil {
+		if err := s.journal.Finish(lease.AttemptID, res); err != nil {
+			res.Err = fmt.Errorf("call journal finalization failed: %w", err)
+		}
+	}
 	s.emitLeaseAttempt(incoming, lease, kind, res)
 	return res
 }
-func (s *Server) streamTargetUnleased(ctx context.Context, w http.ResponseWriter, targetName string, kind APIKind, body map[string]any, incoming *http.Request) UpstreamResult {
+func (s *Server) streamTargetUnleased(ctx context.Context, w http.ResponseWriter, lease *Lease, kind APIKind, body map[string]any, incoming *http.Request, gate func() error) UpstreamResult {
+	targetName := lease.TargetID
 	start := time.Now()
 	target, ok := s.targetByName(targetName)
 	if !ok {
@@ -321,7 +475,7 @@ func (s *Server) streamTargetUnleased(ctx context.Context, w http.ResponseWriter
 	if err != nil {
 		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
 	}
-	upBody := prepareBodyForTarget(body, target, endpoint, kind)
+	upBody := linkedExtensions().Provider.Prepare(body, target, endpoint, kind)
 	payload, err := json.Marshal(upBody)
 	if err != nil {
 		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err}
@@ -336,9 +490,35 @@ func (s *Server) streamTargetUnleased(ctx context.Context, w http.ResponseWriter
 		return UpstreamResult{TargetName: targetName, Target: target, Status: 0, Duration: time.Since(start), Err: err, UpstreamAttempted: true}
 	}
 	defer resp.Body.Close()
-	if retryableStatus(resp.StatusCode) {
-		data, readErr := readLimitedResponseBody(resp.Body, s.cfg.Server.MaxUpstreamBodyBytes)
+	if retryableStatus(resp.StatusCode) || (gate != nil && (resp.StatusCode < 200 || resp.StatusCode >= 300)) {
+		data, readErr := s.readAttemptBody(resp.Body, lease)
 		return UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), Body: data, Duration: time.Since(start), Err: readErr, UpstreamAttempted: true}
+	}
+	capture := linkedExtensions().Provider.Capture(start)
+	if requestTrace(incoming).observeActor {
+		capture.observer = &actorExcerpt{}
+	}
+	reader := io.TeeReader(resp.Body, capture)
+	result := UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), UpstreamAttempted: true}
+	finishCapture := func() UpstreamResult {
+		res := capture.result(result, kind)
+		// 已提交的流只对保留的用量片段记账，不能因空间耗尽中断转发或丢失用量。
+		s.scheduler.ReserveAttemptBytes(lease, int64(len(res.Body)))
+		return res
+	}
+	if gate != nil {
+		mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		if mediaType != "text/event-stream" {
+			result.Err = errFirstStreamEvent
+		} else {
+			reader, result.Err = firstStreamEvent(reader, kind, min(int64(maxFirstStreamEvent), s.cfg.Server.MaxUpstreamBodyBytes))
+		}
+		if result.Err == nil {
+			result.Err = gate()
+		}
+		if result.Err != nil {
+			return finishCapture()
+		}
 	}
 	copyResponseHeaders(w, resp.Header)
 	w.Header().Set("x-xrouter-target", targetName)
@@ -348,8 +528,24 @@ func (s *Server) streamTargetUnleased(ctx context.Context, w http.ResponseWriter
 	if f, ok := w.(http.Flusher); ok {
 		writer = flushWriter{w: w, f: f}
 	}
-	_, copyErr := io.Copy(writer, resp.Body)
-	return UpstreamResult{TargetName: targetName, Target: target, Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), Duration: time.Since(start), Wrote: true, Err: copyErr, UpstreamAttempted: true}
+	result.Wrote = true
+	_, result.Err = io.Copy(writer, reader)
+	return finishCapture()
+}
+
+// 成本预留与真实派发必须使用同一份处理规则。合并目标默认参数之后再剥离
+// 旁路工具，防止 extra_body 把工具权限或上游会话带回 Observer。
+func prepareAttemptBody(ctx context.Context, body map[string]any, target ResolvedTarget, endpoint ResolvedEndpoint, kind APIKind, class WorkClass) map[string]any {
+	up := linkedExtensions().Provider.Prepare(body, target, endpoint, kind)
+	trace, _ := ctx.Value(flowTraceKey{}).(flowTrace)
+	if class == WorkClassBackground || trace.role == "reference" || trace.role == "sample" {
+		stripSideEffects(up)
+		up["stream"] = false
+		if kind == APIResponses {
+			up["store"] = false
+		}
+	}
+	return up
 }
 
 func prepareBodyForTarget(body map[string]any, target ResolvedTarget, endpoint ResolvedEndpoint, kind APIKind) map[string]any {
@@ -400,6 +596,10 @@ func translateBodyForProvider(body map[string]any, target ResolvedTarget, transl
 	delete(body, "reasoning")
 }
 
+// errResponseBodyLimit 标记响应体超过读取上界；全局 max_upstream_body_bytes
+// 与请求级中间空间预算都会走到这里，由调用方决定如何归类。
+var errResponseBodyLimit = errors.New("response body limit exceeded")
+
 func readLimitedResponseBody(r io.Reader, maxBytes int64) ([]byte, error) {
 	if maxBytes <= 0 {
 		return io.ReadAll(r)
@@ -409,7 +609,7 @@ func readLimitedResponseBody(r io.Reader, maxBytes int64) ([]byte, error) {
 		return data, fmt.Errorf("read upstream response: %w", err)
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("upstream response exceeded max_upstream_body_bytes (%d)", maxBytes)
+		return nil, fmt.Errorf("%w: upstream response of %d bytes", errResponseBodyLimit, len(data))
 	}
 	return data, nil
 }
@@ -530,5 +730,74 @@ func targetAllowsKind(target ResolvedTarget, kind APIKind) bool {
 	}
 }
 func targetSupportsKind(target ResolvedTarget, endpoint ResolvedEndpoint, kind APIKind) bool {
+	return linkedExtensions().Provider.Supports(target, endpoint, kind)
+}
+func openAIProtocolSupported(target ResolvedTarget, endpoint ResolvedEndpoint, kind APIKind) bool {
 	return targetAllowsKind(target, kind) && endpointSupportsKind(endpoint, kind)
+}
+
+// 在目标默认参数合并后读上限。Chat 的两个别名同时出现时按较大者预留，
+// 每个候选都可能生成到上限。这里不改写发送给上游的参数。
+func attemptOutputBound(target ResolvedTarget, kind APIKind, prepared map[string]any, requireBound bool) (int, error) {
+	keys := []string{"max_completion_tokens", "max_tokens", "n"}
+	if kind == APIResponses {
+		keys = []string{"max_output_tokens"}
+	}
+	output, choices := 0, 1
+	for _, key := range keys {
+		value, exists := prepared[key]
+		if !exists {
+			continue
+		}
+		n := numberFromAny(value)
+		if n <= 0 || n != math.Trunc(n) || n >= float64(math.MaxInt) {
+			return 0, fmt.Errorf("invalid %s for token accounting", key)
+		}
+		if key == "n" {
+			choices = int(n)
+		} else {
+			output = max(output, int(n))
+		}
+	}
+	if output == 0 {
+		output = target.MaxOutputTokens
+	}
+	if output <= 0 {
+		if requireBound {
+			return 0, errors.New("TPM accounting requires an output-token bound on the request or model")
+		}
+		output = 1024 // 沿用费用估计缺省值，不作为真实用量。
+	}
+	if output > math.MaxInt/choices {
+		return 0, errors.New("output-token reservation exceeds accounting range")
+	}
+	return output * choices, nil
+}
+
+// estimateAttemptCostMilli 用保守输入/输出上界估计一次尝试的成本（毫单位）。
+func estimateAttemptCostMilli(target ResolvedTarget, inputBytes, outputTokens int64) (int64, bool) {
+	return attemptCostMilli(target, inputBytes, outputTokens)
+}
+
+// settleAttemptCostMilli 用实际用量结算成本；usage 缺失时由调用方保留预留。
+func settleAttemptCostMilli(target ResolvedTarget, promptTokens, completionTokens int64) (int64, bool) {
+	return attemptCostMilli(target, promptTokens, completionTokens)
+}
+
+func attemptCostMilli(target ResolvedTarget, inputTokens, outputTokens int64) (int64, bool) {
+	price := target.Pricing
+	known := boolPtrValue(price.Known, price.CostIn > 0 || price.CostOut > 0)
+	if !known || inputTokens < 0 || outputTokens < 0 || price.CostIn < 0 || price.CostOut < 0 || price.UnitTokens < 0 {
+		return 0, false
+	}
+	unit := int64(price.UnitTokens)
+	if unit == 0 {
+		unit = 1000 // 每 1K token 价率是唯一缺省；不静默改为 1M
+	}
+	cost := (float64(inputTokens)*price.CostIn + float64(outputTokens)*price.CostOut) / float64(unit)
+	milli := math.Ceil(cost * 1000)
+	if math.IsNaN(milli) || milli >= float64(math.MaxInt64) {
+		return 0, false
+	}
+	return int64(milli), true
 }

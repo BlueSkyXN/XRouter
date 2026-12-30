@@ -2,7 +2,7 @@
 
 [返回目录](README.md) · [实施任务](08_IMPLEMENTATION_PLAN.md) · [机器可读清单](CAPABILITY_MATRIX.json)
 
-本表用 **83 项分组要求** 对照旧标准。它不是把旧稿逐句统计后的“完成率”，也不把存在函数名当作已实现。每项完整原文可在对应 source 中查阅；目标待实现项即使有模拟测试，也只证明当前入口而非目标能力。
+本表与 `CAPABILITY_MATRIX.json` 保留基线 `16230ff` 的 83 项分组对照及原始目标。下文的状态按当时的实现记录。新版本的可用能力和验证入口见[当前实施状态](../IMPLEMENTATION_STATUS.md)，原文可从各行的来源链接查阅。
 
 状态：已实现＝当前描述的局部行为有代码；部分实现＝距离右列完整要求仍有缺口；目标待实现＝保留要求，不得按当前功能使用；本次修正＝这次有代码/文档/工具变化。
 
@@ -26,16 +26,16 @@
 | CAP-009 · 静态/在线共同特征 | **本次修正**：共用复杂度、tools/json/vision 判定。 | 生命周期内 AnalyzeOnce，增加完整任务信号。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`auto.go` |
 | CAP-010 · Responses 嵌套文本 | **已实现**：保留旧交付的递归文本提取。 | 后续特征不丢 instructions/input。 | A-00 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`auto.go` |
 | CAP-011 · 协议生成上限保留 | **本次修正**：读取两种协议 cap 与 json.Number。 | 预算估算不改客户端参数。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`planner.go` |
-| CAP-012 · 复杂度版本与透明公式 | **部分实现**：v3 marker 公式保留，不称概率。 | Profile 归一化多信号版本。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`auto.go` |
+| CAP-012 · 复杂度版本与透明公式 | **部分实现**：two_stage_v1 特征一次分析，多任务信号加权复杂度；旧 v3 marker 公式仅存测试基线。 | Profile 归一化多信号版本。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`two_stage.go` |
 | CAP-013 · 必需工具/图像/JSON条件 | **已实现**：当前协议能力与 required keyword 排除。 | 新增 JSON Schema/native-state 等细粒度条件。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`auto.go` |
 | CAP-014 · Context/输出上限可行性 | **部分实现**：Auto/静态已按保守输入估算和显式输出cap筛选；完整多模态/历史/计划节点仍缺。 | 超上下文/输出上限的目标不可选。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`types.go` |
 | CAP-015 · 原生 Responses 必需条件 | **部分实现**：流式/previous_response_id/conversation做原生硬过滤，有限shim拒绝不可表达结构。 | 选模前 native-required 过滤。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`responses.go` |
-| CAP-016 · 任务质量向量 | **目标待实现**：有先验字段，不具备完整 task quality_fit 路径。 | 默认质量+任务信号加权，未填回退。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`types.go` |
-| CAP-017 · 能力余量/模型不确定性 | **目标待实现**：当前简单能力 fit 与质量先验。 | context_headroom 与样本量不确定性。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`auto.go` |
-| CAP-018 · Model → Pool → Target | **目标待实现**：当前 Target 直接排序，名称不是完成证明。 | 先逻辑选模，再部署选择。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`planner.go` |
-| CAP-019 · 旧版权重与算术顺序 | **本次修正**：默认v3算术保留；可选fixed_scale_v1及明确objective覆盖，不自动迁移。 | 新归一化公式独立版本，保留对照。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`auto.go` |
+| CAP-016 · 任务质量向量 | **部分实现**：Model 级 quality_priors 与请求信号加权质量已参与 two_stage_v1 选模。 | 语义探测与持续质量评价仍缺。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`two_stage.go` |
+| CAP-017 · 能力余量/模型不确定性 | **部分实现**：context_headroom 与模型/部署不确定性按 prior_strength 平滑参与评分。 | 完整能力余量字段仍待扩展。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`two_stage.go` |
+| CAP-018 · Model → Pool → Target | **部分实现**：two_stage_v1 逻辑 Model 投票选模，执行期在节点候选部署内重选；Pool 范围校验已接通。 | 半开探针、TTFT、跨域备用仍缺。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`two_stage.go` |
+| CAP-019 · 旧版权重与算术顺序 | **本次修正**：旧 Target-relative 公式移入测试基线，生产仅 two_stage_v1 固定尺度 Profile；score_normalization 被拒绝。 | 历史差分脚本继续保真校验。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`legacy_routing_test.go` |
 | CAP-020 · 关键词 Any/All/Require | **本次修正**：静态解释与实际规则一致。 | 修正项封顶及版本化。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`auto.go` |
-| CAP-021 · 确定性排序 | **部分实现**：旧版稳定输入顺序，同条件静态/在线一致。 | 量化六位后多键排序须显式迁移。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`auto.go` |
+| CAP-021 · 确定性排序 | **部分实现**：同输入/观测/seed 下静态与在线排序一致；六位量化 + 确定性 tie-break。 | P2C seed 与快照重放的完整版本化。 | A-01 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`two_stage.go` |
 
 ## 部署与观测
 
@@ -46,7 +46,7 @@
 | CAP-024 · 可靠性观测 | **部分实现**：EWMA排除取消/本地拒绝/普通客户端4xx；有冷却修正，不是校准概率。 | 归因后的 Beta 先验后验。 | A-02 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`metrics.go` |
 | CAP-025 · TTFT/total p95 评分 | **目标待实现**：当前先验与 EWMA 指标，不是完整分位平滑。 | 分位统计、先验平滑与排队时间。 | A-02 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`metrics.go` |
 | CAP-026 · 费用单位与请求估算 | **部分实现**：当前每1K价率，plan 只算价率指标。 | 明确单位、缓存费用、unknown价率、预期token。 | A-07 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`types.go` |
-| CAP-027 · 同层 Weighted P2C | **目标待实现**：选择 helper 未构成实际 Model Pool 在线选择。 | 最高可用优先层，权重采两点比较负载。 | A-02 / [08_SCHEDULER_STANDARD](reference/v1-design/08_SCHEDULER_STANDARD.md)；`scheduler.go` |
+| CAP-027 · 同层 Weighted P2C | **部分实现**：最高可用 priority 层 + Weighted P2C 已接入实际非流式/流式派发；满载/本地拒绝重选已验收。 | 半开探针与 TTFT 仍未实现。 | A-02 / [08_SCHEDULER_STANDARD](reference/v1-design/08_SCHEDULER_STANDARD.md)；`two_stage_execute.go` |
 | CAP-028 · 跨 failure domain 备用 | **目标待实现**：有字段，不保证第一备用跨域。 | 候选范围内相关性惩罚与优先跨域。 | A-02 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`types.go` |
 | CAP-029 · Sticky 亲和 | **部分实现**：session TTL 及 eligible sticky 加分。 | 软负载阈值、熔断状态共同约束。 | A-02 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`sticky.go` |
 | CAP-030 · 前缀键与有限记录 | **部分实现**：salted SHA256、TTL/上限，不存原文。 | scope/角色/tools规范化 HMAC。 | A-02 / [05_ALGORITHM_STANDARD](reference/v1-design/05_ALGORITHM_STANDARD.md)；`prefix_cache.go` |
@@ -98,7 +98,7 @@
 | CAP-056 · plan零外部调用 | **已实现**：静态、无事件写入与Judge。 | 完整编译器继续满足。 | A-00 / [09_RUNTIME_CONTRACTS](reference/v1-design/09_RUNTIME_CONTRACTS.md)；`planner.go` |
 | CAP-057 · preview有界证据探测 | **目标待实现**：当前等同静态plan。 | 只探测不答题，显式计探测预算。 | A-03 / [09_RUNTIME_CONTRACTS](reference/v1-design/09_RUNTIME_CONTRACTS.md)；`main.go` |
 | CAP-058 · 当前计划解释范围 | **本次修正**：分项一致，bound_scope/estimate_basis显式。 | 实际全请求上界和关键路径不能仅靠标签。 | A-07 / [08_SCHEDULER_STANDARD](reference/v1-design/08_SCHEDULER_STANDARD.md)；`planner.go` |
-| CAP-059 · 统一内部Typed Executor | **部分实现**：Direct/Auto使用计划，MoV仍显式函数共用Lease。 | 所有命名flow编译内部计划，不开放任意外部DAG。 | A-04 / [07_FLOW_CONTRACTS](reference/v1-design/07_FLOW_CONTRACTS.md)；`executor.go` |
+| CAP-059 · 统一内部Typed Executor | **部分实现**：Direct/Auto（含动态部署节点）由计划执行器执行；MoV/MoA 仍显式函数并共用 Lease。 | 所有命名flow编译内部计划，不开放任意外部DAG。 | A-04 / [07_FLOW_CONTRACTS](reference/v1-design/07_FLOW_CONTRACTS.md)；`executor.go` |
 | CAP-060 · 请求准入与有界等待 | **已实现**：全局并发、队列数与超时。 | 配置化多级有界队列与公平性。 | A-07 / [08_SCHEDULER_STANDARD](reference/v1-design/08_SCHEDULER_STANDARD.md)；`scheduler.go` |
 | CAP-061 · 所有HTTP尝试共用Lease | **已实现**：含流式、Judge、旁路。 | 新增flow不得绕过。 | A-07 / [08_SCHEDULER_STANDARD](reference/v1-design/08_SCHEDULER_STANDARD.md)；`provider.go` |
 | CAP-062 · 累计calls与并发分开 | **已实现**：Release不重置累计，背景保留同请求账本。 | 完整Envelope覆盖所有类别。 | A-07 / [08_SCHEDULER_STANDARD](reference/v1-design/08_SCHEDULER_STANDARD.md)；`scheduler.go` |

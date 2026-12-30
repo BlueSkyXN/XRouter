@@ -100,6 +100,10 @@ func randomID(prefix string) string {
 }
 
 func retryableStatus(status int) bool {
+	return linkedExtensions().Provider.Retryable(status)
+}
+
+func openAIRetryableStatus(status int) bool {
 	return status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500
 }
 
@@ -255,4 +259,31 @@ func sensitivePromptKey(key string) bool {
 		}
 	}
 	return false
+}
+
+// maxRetryAfterCooldown 上界防止上游 Retry-After 造成无限冷却。
+const maxRetryAfterCooldown = 5 * time.Minute
+
+// retryAfterDuration 解析 Retry-After 秒数或 HTTP-date；非法值返回 0，不惩罚上游。
+func retryAfterDuration(headers map[string]string, now time.Time) time.Duration {
+	if len(headers) == 0 {
+		return 0
+	}
+	v := strings.TrimSpace(headers["Retry-After"])
+	if v == "" {
+		return 0
+	}
+	d := time.Duration(0)
+	if n, err := strconv.Atoi(v); err == nil && n > 0 {
+		d = time.Duration(n) * time.Second
+	} else if t, err := http.ParseTime(v); err == nil {
+		d = t.Sub(now)
+	}
+	if d <= 0 {
+		return 0
+	}
+	if d > maxRetryAfterCooldown {
+		d = maxRetryAfterCooldown
+	}
+	return d
 }

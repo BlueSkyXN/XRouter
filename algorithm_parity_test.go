@@ -68,7 +68,9 @@ func TestAlgorithmCanonicalGenerationCaps(t *testing.T) {
 	}
 }
 
-func TestAlgorithmStaticScoreMatchesLiveFormula(t *testing.T) {
+// 旧 Target-relative 公式的数值保真基线：两侧都调用 legacy helper，
+// 只证明历史公式内部一致，不再描述当前生产评分。
+func TestLegacyStaticScoreFormulaParity(t *testing.T) {
 	a := simpleTestTarget("a", "p", "a", 0.7)
 	a.CacheSupportScore = 1
 	a.Tags = []string{"code"}
@@ -81,8 +83,8 @@ func TestAlgorithmStaticScoreMatchesLiveFormula(t *testing.T) {
 	f := &RequestFeatures{Text: "debug sql", Complexity: 0.7, NeedsTools: true}
 	for _, objective := range []string{"balanced", "quality", "cost", "latency"} {
 		route := RouteConfig{Objective: objective, KeywordRules: []KeywordRule{{Any: []string{"debug"}, All: []string{"sql"}, Targets: []string{"a"}, Boost: 0.2, Penalty: 0.07}}}
-		r := p.ModelRouting([]string{"a", "b"}, route, f, "b")
-		mc, ml := p.computeMaxCostLatency([]string{"a", "b"})
+		r := p.legacyModelRouting([]string{"a", "b"}, route, f, "b")
+		mc, ml := p.legacyMaxCostLatency([]string{"a", "b"})
 		for _, id := range []string{"a", "b"} {
 			target := c.Targets[id]
 			liveFeatures := requestFeatures{Text: f.Text, Complexity: f.Complexity, NeedsTools: f.NeedsTools}
@@ -122,9 +124,9 @@ func TestAlgorithmRequiredRuleAndFallbackExplanation(t *testing.T) {
 	if result.Decision == nil || result.Decision.RouteID != "auto" {
 		t.Fatal("missing route decision")
 	}
-	// The older direct PurePlanner entry must honor the same required rule.
+	// The legacy planner baseline must honor the same required rule.
 	p := NewPurePlanner(&cfg.Runtime, cfg.Routes)
-	direct := p.Plan(PlanRequest{RequestID: "r", ModelID: "auto", Body: body, APIKind: APIChat, Mode: ModePlan}, cfg.Routes["auto"], "")
+	direct := p.legacyPlan(PlanRequest{RequestID: "r", ModelID: "auto", Body: body, APIKind: APIChat, Mode: ModePlan}, cfg.Routes["auto"], "")
 	if direct.Err != nil || !reflect.DeepEqual(direct.ModelRouting.SelectedModels, []string{"b"}) {
 		t.Fatalf("pure required rule mismatch %+v", direct)
 	}

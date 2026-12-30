@@ -10,19 +10,19 @@
     ]
   },
   "xrouter/auto": {
-    "complexity": 0.000625,
+    "complexity": 0.000125,
     "is_virtual": true,
     "route_name": "xrouter/auto",
     "route_type": "auto",
     "targets": [
-      "openai-fast",
-      "or-auto",
+      "openai-smart",
       "or-sonnet",
-      "openai-smart"
+      "openai-fast",
+      "or-auto"
     ]
   },
   "xrouter/code/test": {
-    "complexity": 0.000625,
+    "complexity": 0.000125,
     "is_virtual": true,
     "route_name": "xrouter/code/*",
     "route_type": "auto",

@@ -6,7 +6,7 @@
 
 **MoA** 是“多个参考答案 + 一个综合模型”；**MoV** 是多模型协作的统称，不应把所有 flow 都实现成 MoA；**Race** 是多个尝试中的选择原语，另见第 5 章。
 
-下文的“当前”来自 `moa.go`、`mov.go` 和 `planner.go`；“目标”保持旧 v1 要求。目标字段是设计名称，不是当前配置已经支持的键。当前公开 `stages` 数组仍被拒绝，不能直接复制旧稿 YAML 当作可运行 JSON。
+本章的逐项对照保留旧版执行路径与 v1 设计目标。新版 Flow 的参数、兼容性及失败处理见[现行策略](../STRATEGIES.md)和[协议边界](../OPENAI_COMPATIBILITY.md)。公开 `stages` 数组仍保留，配置中不能任意拼接执行节点。
 
 ### 共同约定
 
@@ -14,9 +14,9 @@
 
 `C_core` 是以下公式描述的流程内逻辑调用数量；整请求的真实 HTTP 尝试上限还要计入重试、协议转换、Router Judge、listener、shadow。凡使用嵌套 policy/flow 的角色，调用数应替换成该子计划上限，不能一律按 1 计算。最外层调度始终约束实际调用。
 
-当前 MoA/MoV（包括以 mov 入口配置的 Race）均要求 `stream=false`。目标只对适合的 final writer 支持流式，不意味着任何一个现有 flow 现在已经能流式。
+流式支持取决于结果由谁写出。`parallel_synthesize_v2` 只让最终汇总模型写出，`dual_path_tool_acting_v2` 只让 Actor 写出。允许流式的 Race 在首个可提交事件后固定胜者。需要完整答案再评判的组合在派发前拒绝流式请求。具体限制见 `flow_stream.go`。
 
-| Flow | 当前结果负责人 | 当前实现状态 | 原目标中主要欠缺 |
+| Flow | 旧版结果负责人 | 旧版路径 | 相对原设计的差距 |
 |---|---|---|---|
 | parallel_synthesize | aggregator | 参考 + 汇总可运行 | 最低成功数、提前结束、多样性、仅汇总流式 |
 | parallel_judge_select | 答案 Judge/默认首个可用 | 可运行 | 匿名稳定打乱、rubric、低置信策略 |

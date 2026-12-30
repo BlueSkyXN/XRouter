@@ -17,6 +17,7 @@ import (
 // Every request loads this once and uses it for the entire request lifetime.
 // FIX FIND-001/002: replaces scattered s.cfg, s.planner, s.apiKeys, etc.
 type RuntimeState struct {
+	ManagedKey     []byte
 	RevisionID     string
 	RevisionDigest string
 	CompiledAt     time.Time
@@ -36,6 +37,11 @@ type RuntimeState struct {
 }
 
 type Server struct {
+	operations     *RuntimeOperations
+	journal        *CallJournal
+	managedKey     []byte
+	access         *ManagedContext
+	allowedTargets map[string]bool
 	// active is the single atomic pointer to the current RuntimeState.
 	active atomic.Pointer[RuntimeState]
 
@@ -80,7 +86,12 @@ func NewServer(cfg Config) *Server {
 
 // NewServerChecked reports startup recovery/persistence failures to the CLI.
 func NewServerChecked(cfg Config) (*Server, error) {
+	extensions := linkedExtensions()
+	if err := extensions.validate(); err != nil {
+		return nil, err
+	}
 	// Own the configuration maps; callers cannot mutate an active revision.
+	cfg.applyDefaults()
 	raw, err := json.Marshal(cfg)
 	if err != nil {
 		return nil, err
@@ -90,6 +101,15 @@ func NewServerChecked(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	cfg.applyDefaults()
+	if err := cfg.resolveSecrets(); err != nil {
+		return nil, err
+	}
+	if problems := cfg.validateManaged(); len(problems) > 0 {
+		return nil, fmt.Errorf("runtime contract: %v", problems)
+	}
+	if problems := cfg.routingProblems(); len(problems) > 0 {
+		return nil, fmt.Errorf("routing contract: %v", problems)
+	}
 	bootstrap := cfg
 	compiler := NewManifestCompiler()
 	snapshots := NewSnapshotHolder(cfg.Server.StateDir)
@@ -101,6 +121,12 @@ func NewServerChecked(cfg Config) (*Server, error) {
 	if restored {
 		initialSnap = snapshots.Current()
 		cfg = initialSnap.Config
+		if cfg.Mode != bootstrap.Mode {
+			return nil, fmt.Errorf("persisted runtime mode differs from bootstrap; use a separate state directory")
+		}
+		cfg.Managed = bootstrap.Managed
+		cfg.Console = bootstrap.Console
+		cfg.Journal = bootstrap.Journal
 		cfg.Admin = bootstrap.Admin
 		cfg.Server.Listen = bootstrap.Server.Listen
 		cfg.Server.StateDir = bootstrap.Server.StateDir
@@ -121,6 +147,9 @@ func NewServerChecked(cfg Config) (*Server, error) {
 	if cfg.Runtime.Targets == nil {
 		cfg.Runtime = cfg.Resolve()
 	}
+	if problems := cfg.validateManaged(); len(problems) > 0 {
+		return nil, fmt.Errorf("runtime contract: %v", problems)
+	}
 	timeout := time.Duration(cfg.Server.RequestTimeoutMS) * time.Millisecond
 	if timeout <= 0 {
 		timeout = 120 * time.Second
@@ -140,8 +169,13 @@ func NewServerChecked(cfg Config) (*Server, error) {
 	deployment := NewDeploymentScheduler(&cfg.Runtime, scheduler)
 	prefixBK := NewPrefixCacheStore(cfg.PrefixCache)
 	dataKeys := configuredAPIKeys(cfg.Auth)
+	managedKey, err := managedSigningKey(cfg)
+	if err != nil {
+		return nil, err
+	}
 
 	initialState := &RuntimeState{
+		ManagedKey:     managedKey,
 		RevisionID:     initialSnap.RevisionID,
 		RevisionDigest: initialSnap.RevisionDigest,
 		Snapshot:       initialSnap,
@@ -157,6 +191,7 @@ func NewServerChecked(cfg Config) (*Server, error) {
 	}
 
 	s := &Server{
+		managedKey:   managedKey,
 		cfg:          cfg,
 		client:       &http.Client{Timeout: timeout, Transport: upstreamTransport(timeout), CheckRedirect: noUpstreamRedirect},
 		streamClient: &http.Client{Transport: upstreamTransport(timeout), CheckRedirect: noUpstreamRedirect},
@@ -173,12 +208,28 @@ func NewServerChecked(cfg Config) (*Server, error) {
 		scheduler:    scheduler,
 		deployment:   deployment,
 	}
-	s.SetEventSink(NewBoundedRecordingSink(4096))
+	s.SetEventSink(extensions.NewSink())
+	if cfg.Mode == "managed" || cfg.Journal.Enabled {
+		journal, err := OpenCallJournal(cfg.Server.StateDir, cfg.Journal.MaxBytes)
+		if err != nil {
+			return nil, fmt.Errorf("open call journal: %w", err)
+		}
+		s.journal = journal
+	}
 	initialState.Client = s.client
 	initialState.StreamClient = s.streamClient
 	initialState.Metrics = s.metrics
 	s.executor = NewPlanExecutor(s)
 	s.active.Store(initialState)
+	if cfg.Server.StateDir != "" {
+		s.operations, err = openRuntimeOperations(cfg.Server.StateDir)
+		if err != nil {
+			return nil, err
+		}
+		if err = s.recoverRuntimeOperation(); err != nil {
+			return nil, err
+		}
+	}
 	return s, nil
 }
 
@@ -248,7 +299,7 @@ func (s *Server) buildRuntimeState(cfg Config, revID, revDigest string, compiled
 		}
 		s.deployment.mu.RUnlock()
 	}
-	return &RuntimeState{RevisionID: revID, RevisionDigest: revDigest, CompiledAt: compiledAt,
+	return &RuntimeState{ManagedKey: s.managedKey, RevisionID: revID, RevisionDigest: revDigest, CompiledAt: compiledAt,
 		Config: cfg, Catalog: catalog, DataKeys: configuredAPIKeys(cfg.Auth), Planner: NewPurePlanner(&catalog, cfg.Routes),
 		Admission: s.admission, Scheduler: s.scheduler, Deployment: deployment, Prefix: prefix, Client: client, StreamClient: stream}
 }
@@ -262,6 +313,12 @@ func (s *Server) ApplyManifest(data []byte, sourcePath string) error {
 func (s *Server) applyManifestExpected(data []byte, sourcePath, expected string) (*RuntimeSnapshot, bool, error) {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
+	if err := s.recoverRuntimeOperation(); err != nil {
+		return nil, false, err
+	}
+	return s.applyManifestLocked(data, sourcePath, expected, "")
+}
+func (s *Server) applyManifestLocked(data []byte, sourcePath, expected, operationID string) (*RuntimeSnapshot, bool, error) {
 	current := s.runtime()
 	if expected != "" && expected != current.RevisionID {
 		return nil, false, ErrRevisionConflict
@@ -271,9 +328,16 @@ func (s *Server) applyManifestExpected(data []byte, sourcePath, expected string)
 		return nil, false, fmt.Errorf("manifest compile failed: %w", result.Err)
 	}
 	snap := result.Snapshot
+	snap.OperationID = operationID
 	// Listener addresses, admin identity and state_dir belong to process startup.
 	if snap.Config.Admin != s.cfg.Admin || snap.Config.Server.Listen != s.cfg.Server.Listen || snap.Config.Server.StateDir != s.cfg.Server.StateDir || snap.Config.Server.ReadHeaderTimeoutMS != s.cfg.Server.ReadHeaderTimeoutMS {
 		return nil, false, fmt.Errorf("bootstrap settings cannot change during runtime apply")
+	}
+	if snap.Config.Mode != s.cfg.Mode || snap.Config.Managed != s.cfg.Managed || snap.Config.Server.SecretKeyEnv != s.cfg.Server.SecretKeyEnv {
+		return nil, false, fmt.Errorf("runtime mode and credential bootstrap cannot change during apply")
+	}
+	if snap.Config.Journal != s.cfg.Journal || snap.Config.Console != s.cfg.Console {
+		return nil, false, fmt.Errorf("journal settings cannot change during runtime apply")
 	}
 	state := s.buildRuntimeState(snap.Config, snap.RevisionID, snap.RevisionDigest, snap.CompiledAt)
 	state.Snapshot = snap
@@ -317,6 +381,12 @@ func (s *Server) RollbackToLastKnownGood() error { _, err := s.rollbackExpected(
 func (s *Server) rollbackExpected(expected string) (*RuntimeSnapshot, error) {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
+	if err := s.recoverRuntimeOperation(); err != nil {
+		return nil, err
+	}
+	return s.rollbackLocked(expected, "")
+}
+func (s *Server) rollbackLocked(expected, operationID string) (*RuntimeSnapshot, error) {
 	if expected != "" && s.runtime().RevisionID != expected {
 		return nil, ErrRevisionConflict
 	}
@@ -330,7 +400,11 @@ func (s *Server) rollbackExpected(expected string) (*RuntimeSnapshot, error) {
 	cfg.Server.Listen = s.cfg.Server.Listen
 	cfg.Server.StateDir = s.cfg.Server.StateDir
 	cfg.Server.ReadHeaderTimeoutMS = s.cfg.Server.ReadHeaderTimeoutMS
+	if err := cfg.resolveSecrets(); err != nil {
+		return nil, err
+	}
 	snap = snapshotForConfig(cfg, snap.SourcePath)
+	snap.OperationID = operationID
 	state := s.buildRuntimeState(snap.Config, snap.RevisionID, snap.RevisionDigest, snap.CompiledAt)
 	state.Snapshot = snap
 	if err := s.snapshots.RollbackTo(snap); err != nil {
@@ -345,7 +419,9 @@ func (s *Server) rollbackExpected(expected string) (*RuntimeSnapshot, error) {
 func (s *Server) requestView() *Server {
 	st := s.runtime()
 	v := &Server{cfg: st.Config, client: st.Client, streamClient: st.StreamClient, sticky: s.sticky,
-		metrics: st.Metrics, prefixBK: st.Prefix, apiKeys: st.DataKeys, startTime: s.startTime,
+		journal:    s.journal,
+		managedKey: st.ManagedKey,
+		metrics:    st.Metrics, prefixBK: st.Prefix, apiKeys: st.DataKeys, startTime: s.startTime,
 		eventStore: s.eventStore, snapshots: s.snapshots, compiler: s.compiler,
 		planner: st.Planner, admission: st.Admission, scheduler: st.Scheduler, deployment: st.Deployment}
 	v.active.Store(st)
@@ -391,7 +467,13 @@ func (s *Server) routes() http.Handler {
 // adminRoutes returns the handler for the independent admin listener.
 func (s *Server) adminRoutes() http.Handler {
 	adminAPI := NewAdminAPI(s)
-	return adminAPI.Routes()
+	if !s.cfg.Console.Enabled {
+		return adminAPI.Routes()
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/console/", s.consoleHandler(adminAPI))
+	mux.Handle("/", adminAPI.Routes())
+	return mux
 }
 
 func (s *Server) withCommonHeaders(next http.Handler) http.Handler {

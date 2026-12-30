@@ -9,6 +9,11 @@ required_files=(
   "AGENTS.md"
   "Makefile"
   "Dockerfile"
+  "platform/Dockerfile"
+  "web/index.html"
+  "web/USAGE.md"
+  "platform/go.mod"
+  "web/package-lock.json"
   "config.example.json"
   ".github/AGENTS.md"
   ".github/workflows/ci.yml"
@@ -29,6 +34,14 @@ required_files=(
   "examples/responses.smart-router.json"
   "scripts/check-docs.sh"
   "scripts/smoke-local.sh"
+  "scripts/smoke-container.py"
+  "scripts/test_smoke_container.py"
+  "scripts/smoke-console.py"
+  "scripts/smoke-platform.py"
+  "scripts/smoke-recovery.py"
+  "scripts/smoke-restore.py"
+  "docs/RESTORE.md"
+  "docs/EVALUATIONS.md"
 )
 
 missing=()
@@ -70,7 +83,7 @@ for path in json_paths:
     except Exception as exc:  # noqa: BLE001 - script reports the failing file.
         errors.append(f"{path}: invalid JSON: {exc}")
 
-markdown_paths = [pathlib.Path("README.md")]
+markdown_paths = [pathlib.Path("README.md"), pathlib.Path("web/USAGE.md")]
 markdown_paths.extend(sorted(pathlib.Path("docs").glob("*.md")))
 markdown_paths.extend(sorted(pathlib.Path("docs/design").glob("*.md")))
 link_pattern = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
@@ -113,7 +126,10 @@ ci = pathlib.Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
 for needle in (
     "scripts/check-docs.sh",
     "scripts/smoke-local.sh",
+    "scripts/smoke-container.py",
     "actionlint",
+    "make check-product",
+    "platform/Dockerfile",
     "go test -race -count=1 ./...",
     "make release-snapshot VERSION=v0.0.0-ci",
 ):
@@ -122,14 +138,20 @@ for needle in (
 
 release = pathlib.Path(".github/workflows/release.yml").read_text(encoding="utf-8")
 for needle in (
+    "make test-web",
     "scripts/check-docs.sh",
     "scripts/smoke-local.sh",
     "go test -race -count=1 ./...",
+    "scripts/smoke-platform.py --expect-web",
+    "scripts/smoke-console.py",
+    "scripts/smoke-recovery.py",
+    "scripts/smoke-restore.py",
+    "make package-current",
 ):
     if needle not in release:
         errors.append(f".github/workflows/release.yml does not include {needle}")
 
-for path in ("Makefile", ".github/workflows/release.yml", "Dockerfile"):
+for path in ("Makefile", ".github/workflows/release.yml", "Dockerfile", "platform/Dockerfile"):
     text = pathlib.Path(path).read_text(encoding="utf-8")
     forbidden = ("cp -R local", "cp -r local", "COPY local", "local/")
     if any(item in text for item in forbidden):
@@ -144,4 +166,6 @@ PY
 
 python3 scripts/check-design-docs.py
 python3 scripts/test_check_design_docs.py
+python3 scripts/test_web_build.py
+python3 scripts/test_smoke_container.py
 echo "docs and repository contracts passed"

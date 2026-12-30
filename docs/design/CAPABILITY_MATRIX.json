@@ -195,7 +195,7 @@
       "group": "特征与选模",
       "capability": "复杂度版本与透明公式",
       "status": "部分实现",
-      "current": "v3 marker 公式保留，不称概率。",
+      "current": "two_stage_v1 特征一次分析：多任务信号、协议 cap 与图像余量加权复杂度；静态/在线共用同一公式。旧 v3 marker 公式仅存测试基线。",
       "target": "Profile 归一化多信号版本。",
       "task": "A-01",
       "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
@@ -203,7 +203,9 @@
         "auto.go"
       ],
       "tests": [
-        "TestAlgorithmStaticScoreMatchesLiveFormula"
+        "TestLegacyStaticScoreFormulaParity",
+        "TestTwoStageModelVotesCollapseAccountReplicas",
+        "TestTwoStageReplayableOrdering"
       ]
     },
     {
@@ -237,7 +239,10 @@
         "types.go",
         "planner.go"
       ],
-      "tests": ["TestCorrectnessAutoModelLimits", "TestCorrectnessNativeAndFallbackEligibility"]
+      "tests": [
+        "TestCorrectnessAutoModelLimits",
+        "TestCorrectnessNativeAndFallbackEligibility"
+      ]
     },
     {
       "id": "CAP-015",
@@ -261,8 +266,8 @@
       "id": "CAP-016",
       "group": "特征与选模",
       "capability": "任务质量向量",
-      "status": "目标待实现",
-      "current": "有先验字段，不具备完整 task quality_fit 路径。",
+      "status": "部分实现",
+      "current": "Model 级任务质量先验（quality_priors）与请求信号加权质量已参与 two_stage_v1 选模；语义探测与持续质量评价仍缺。",
       "target": "默认质量+任务信号加权，未填回退。",
       "task": "A-01",
       "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
@@ -276,8 +281,8 @@
       "id": "CAP-017",
       "group": "特征与选模",
       "capability": "能力余量/模型不确定性",
-      "status": "目标待实现",
-      "current": "当前简单能力 fit 与质量先验。",
+      "status": "部分实现",
+      "current": "context_headroom 与模型/部署不确定性已按 prior_strength 平滑参与评分；完整能力余量字段仍待扩展。",
       "target": "context_headroom 与样本量不确定性。",
       "task": "A-01",
       "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
@@ -291,23 +296,31 @@
       "id": "CAP-018",
       "group": "特征与选模",
       "capability": "Model → Pool → Target",
-      "status": "目标待实现",
-      "current": "当前 Target 直接排序，名称不是完成证明。",
+      "status": "部分实现",
+      "current": "two_stage_v1 先按逻辑 Model 投票选模（账号副本折叠为一票），执行期在节点 CandidateTargets 内重选部署；model_pool/deployment_pool 范围校验已接通。半开探针、TTFT、跨 failure domain 备用仍缺。",
       "target": "先逻辑选模，再部署选择。",
       "task": "A-01",
       "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
       "files": [
         "planner.go",
-        "scheduler.go"
+        "scheduler.go",
+        "two_stage.go",
+        "two_stage_execute.go",
+        "executor.go"
       ],
-      "tests": []
+      "tests": [
+        "TestTwoStageModelVotesCollapseAccountReplicas",
+        "TestTwoStageHardFiltersExcludeInfeasibleModels",
+        "TestTwoStagePoolScopeNotEscaped",
+        "TestTwoStageRetryableFailureFallsToNextModel"
+      ]
     },
     {
       "id": "CAP-019",
       "group": "特征与选模",
       "capability": "旧版权重与算术顺序",
       "status": "本次修正",
-      "current": "默认v3算术保留；可选fixed_scale_v1及明确objective覆盖，不自动迁移。",
+      "current": "旧 Target-relative 公式与旧规划移入测试基线 legacy_routing_test.go；生产仅保留 two_stage_v1 Profile 固定尺度，score_normalization 输入被拒绝。",
       "target": "新归一化公式独立版本，保留对照。",
       "task": "A-01",
       "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
@@ -317,10 +330,11 @@
         "planner.go"
       ],
       "tests": [
-        "TestAlgorithmStaticScoreMatchesLiveFormula",
+        "TestLegacyStaticScoreFormulaParity",
         "TestCorrectnessObjectiveOverride",
         "TestCorrectnessStableScoreIgnoresDominatedCandidate",
-        "TestCorrectnessScoreNormalizationValidation"
+        "TestCorrectnessScoreNormalizationValidation",
+        "TestTwoStageModelVotesCollapseAccountReplicas"
       ]
     },
     {
@@ -345,7 +359,7 @@
       "group": "特征与选模",
       "capability": "确定性排序",
       "status": "部分实现",
-      "current": "旧版稳定输入顺序，同条件静态/在线一致。",
+      "current": "同输入/观测/seed 下静态与在线排序一致；分数六位量化、多键确定性 tie-break，P2C 以请求 ID 作 seed。",
       "target": "量化六位后多键排序须显式迁移。",
       "task": "A-01",
       "source": "reference/v1-design/05_ALGORITHM_STANDARD.md",
@@ -404,7 +418,10 @@
         "metrics.go",
         "stores_test.go"
       ],
-      "tests": ["TestCorrectnessCanceledRaceDoesNotDamageHealth", "TestCorrectnessHealthAttribution"]
+      "tests": [
+        "TestCorrectnessCanceledRaceDoesNotDamageHealth",
+        "TestCorrectnessHealthAttribution"
+      ]
     },
     {
       "id": "CAP-025",
@@ -440,15 +457,24 @@
       "id": "CAP-027",
       "group": "部署与观测",
       "capability": "同层 Weighted P2C",
-      "status": "目标待实现",
-      "current": "选择 helper 未构成实际 Model Pool 在线选择。",
+      "status": "部分实现",
+      "current": "最高可用 priority 层 + Weighted P2C 已接入实际非流式/流式派发；满载重选与本地租约拒绝重选已验收。半开探针与 TTFT 仍未实现。",
       "target": "最高可用优先层，权重采两点比较负载。",
       "task": "A-02",
       "source": "reference/v1-design/08_SCHEDULER_STANDARD.md",
       "files": [
-        "scheduler.go"
+        "scheduler.go",
+        "two_stage.go",
+        "two_stage_execute.go",
+        "executor.go"
       ],
-      "tests": []
+      "tests": [
+        "TestTwoStageHighestPriorityTierHitsHTTP",
+        "TestTwoStageFullCapacityReselectsSameTier",
+        "TestTwoStageLocalLeaseRejectionReselects",
+        "TestTwoStageReplayableOrdering",
+        "TestTwoStageStreamFailoverBeforeCommit"
+      ]
     },
     {
       "id": "CAP-028",
@@ -892,7 +918,9 @@
         "race.go",
         "responses.go"
       ],
-      "tests": ["TestCorrectnessRaceRejectsMalformedSuccess"]
+      "tests": [
+        "TestCorrectnessRaceRejectsMalformedSuccess"
+      ]
     },
     {
       "id": "CAP-056",
@@ -941,7 +969,7 @@
         "main.go"
       ],
       "tests": [
-        "TestAlgorithmStaticScoreMatchesLiveFormula"
+        "TestLegacyStaticScoreFormulaParity"
       ]
     },
     {
@@ -949,7 +977,7 @@
       "group": "计划与预算",
       "capability": "统一内部Typed Executor",
       "status": "部分实现",
-      "current": "Direct/Auto使用计划，MoV仍显式函数共用Lease。",
+      "current": "Direct/Auto（含动态部署节点）由计划执行器执行；MoV/MoA 仍显式函数并共用 Lease。",
       "target": "所有命名flow编译内部计划，不开放任意外部DAG。",
       "task": "A-04",
       "source": "reference/v1-design/07_FLOW_CONTRACTS.md",

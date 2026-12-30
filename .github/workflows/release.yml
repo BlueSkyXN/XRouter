@@ -30,13 +30,14 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  CGO_ENABLED: "0"
   RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}
 
 jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -48,6 +49,12 @@ jobs:
           go-version: stable
           check-latest: true
           cache-dependency-path: go.mod
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - name: Format check
         run: |
           files="$(gofmt -l ./*.go)"
@@ -63,12 +70,32 @@ jobs:
         run: make test
       - name: Race tests
         run: go test -race -count=1 ./...
+      - name: Platform module gates
+        run: |
+          cd platform
+          go vet ./...
+          go test ./...
+          go test -race -count=1 ./...
       - name: Build
-        run: make build VERSION="${RELEASE_TAG}" COMMIT="${GITHUB_SHA}" DATE=release-preflight
+        run: make build VERSION="${RELEASE_TAG}" COMMIT="$(git rev-parse HEAD)" DATE=release-preflight
       - name: Version smoke
         run: ./dist/xrouter -version
       - name: Local non-live smoke
         run: scripts/smoke-local.sh
+      - name: Platform binary version smoke
+        run: |
+          make build-platform VERSION="${RELEASE_TAG}" COMMIT="$(git rev-parse HEAD)" DATE=release-preflight
+          ./dist/xrouter-platform -version
+      - name: WebUI binary build smoke
+        run: |
+          make test-web
+          make build-console build-platform-web CGO_ENABLED=0 VERSION="${RELEASE_TAG}" COMMIT="$(git rev-parse HEAD)" DATE=release-preflight
+          ./dist/xrouter -version
+          ./dist/xrouter-platform -version
+          python3 scripts/smoke-platform.py --expect-web
+          python3 scripts/smoke-console.py
+          python3 scripts/smoke-recovery.py
+          python3 scripts/smoke-restore.py
 
   binaries:
     name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
@@ -99,37 +126,29 @@ jobs:
           go-version: stable
           check-latest: true
           cache-dependency-path: go.mod
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - name: Build and package
         env:
+          CGO_ENABLED: "0"
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
         run: |
           set -euo pipefail
           build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           build_commit="$(git rev-parse HEAD)"
-          pkg="xrouter_${RELEASE_TAG}_${GOOS}_${GOARCH}"
-          bin="xrouter"
-          if [ "$GOOS" = "windows" ]; then
-            bin="xrouter.exe"
-          fi
-          mkdir -p "dist/${pkg}"
-          go build -trimpath \
-            -ldflags="-s -w -X main.version=${RELEASE_TAG} -X main.commit=${build_commit} -X main.date=${build_date}" \
-            -o "dist/${pkg}/${bin}" .
-          cp README.md LICENSE config.example.json "dist/${pkg}/"
-          cp -R docs examples "dist/${pkg}/"
-          if [ "$GOOS" = "windows" ]; then
-            (cd dist && zip -qr "${pkg}.zip" "${pkg}")
-          else
-            tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
-          fi
+          make package-current VERSION="${RELEASE_TAG}" COMMIT="${build_commit}" DATE="${build_date}"
       - name: Upload package
         uses: actions/upload-artifact@v4
         with:
           name: xrouter-${{ matrix.goos }}-${{ matrix.goarch }}
           path: |
-            dist/*.tar.gz
-            dist/*.zip
+            dist/packages/*.tar.gz
+            dist/packages/*.zip
           if-no-files-found: error
 
   github-release:

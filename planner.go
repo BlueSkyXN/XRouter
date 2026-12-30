@@ -66,9 +66,9 @@ type HardEligibilityResult struct {
 	Filtered []FilteredCandidate // 被过滤掉的候选及原因
 }
 
-// ModelRoutingResult retains its legacy name; current IDs refer to scored Targets.
+// ModelRoutingResult 是逻辑 Model 排名；账号副本不是额外的选模候选。
 type ModelRoutingResult struct {
-	SelectedModels []string // Current selected Target IDs, ordered by score.
+	SelectedModels []string // Logical Model IDs, ordered by score.
 	Scores         map[string]float64
 	ScoreBreakdown map[string]ScoreBreakdown
 }
@@ -97,7 +97,9 @@ type DeploymentRoutingResult struct {
 
 // TypedPlan 类型化执行计划
 type TypedPlan struct {
-	Route          *RouteConfig `json:"-"`
+	routing        *TwoStageResult
+	controls       XRouterControls // 请求入口解析后的控制上下文；执行期刷新观测与亲和使用
+	Route          *RouteConfig    `json:"-"`
 	PlanID         string
 	RouteID        string
 	FlowID         string
@@ -117,15 +119,18 @@ type TypedPlan struct {
 
 // PlanNode 计划节点
 type PlanNode struct {
-	NodeID     string
-	NodeType   string // invoke/select/fanout/judge/verify/gate/reduce/race/fallback/shadow/emit
-	TargetID   string
-	ModelID    string
-	AccountID  string
-	WorkClass  string   // essential/enhancement/background
-	DependsOn  []string // 依赖的节点 ID
-	MaxRetries int
-	Timeout    int64
+	callLimit        int // 裁减后可用的派发次数，0 表示允许尝试每个候选部署一次。
+	NodeID           string
+	NodeType         string // invoke/select/fanout/judge/verify/gate/reduce/race/fallback/shadow/emit
+	TargetID         string
+	ModelID          string
+	PoolID           string   `json:",omitempty"`
+	CandidateTargets []string `json:",omitempty"` // Auto 执行范围；TargetID 只是规划快照的预测部署。
+	AccountID        string
+	WorkClass        string   // essential/enhancement/background
+	DependsOn        []string // 依赖的节点 ID
+	MaxRetries       int
+	Timeout          int64
 }
 
 // PlannerMode 规划模式
@@ -406,78 +411,6 @@ func (p *PurePlanner) CheckHardEligibility(candidates []string, features *Reques
 	return result
 }
 
-// ModelRouting 执行阶段一：模型路由
-func (p *PurePlanner) ModelRouting(eligible []string, route RouteConfig, features *RequestFeatures, sticky string) *ModelRoutingResult {
-	result := &ModelRoutingResult{
-		SelectedModels: make([]string, 0),
-		Scores:         make(map[string]float64),
-		ScoreBreakdown: make(map[string]ScoreBreakdown),
-	}
-
-	weights := defaultSmartWeights(route.Objective, route.Weights)
-	matches := matchingKeywordRules(route.KeywordRules, features.Text)
-	liveFeatures := requestFeatures{Text: features.Text, NeedsTools: features.NeedsTools, NeedsJSON: features.NeedsJSON, NeedsVision: features.NeedsVision, Complexity: features.Complexity}
-
-	maxCost, maxLatency := p.computeMaxCostLatency(eligible)
-
-	scored := make([]scoredTarget, 0, len(eligible))
-
-	for _, targetID := range eligible {
-		target, ok := p.catalog.Targets[targetID]
-		if !ok {
-			continue
-		}
-
-		// Static planning has no cache observation and never invokes a judge.
-		breakdown := sharedScoreBreakdown(target, weights, features.Complexity, maxCost, maxLatency, 0, 0, sticky == targetID, liveFeatures, route.ScoreNormalization)
-		breakdown.Keyword = scoreKeywordMatches(matches, target, targetID)
-		breakdown.Components["keyword"] = breakdown.Keyword
-		breakdown.Total += breakdown.Keyword
-		result.ScoreBreakdown[targetID] = breakdown
-		scored = append(scored, scoredTarget{Name: targetID, Score: breakdown.Total})
-	}
-
-	sort.SliceStable(scored, func(i, j int) bool {
-		return scored[i].Score > scored[j].Score
-	})
-
-	for _, st := range scored {
-		result.SelectedModels = append(result.SelectedModels, st.Name)
-		result.Scores[st.Name] = st.Score
-	}
-
-	return result
-}
-
-// computeMaxCostLatency 计算最大成本和延迟
-func (p *PurePlanner) computeMaxCostLatency(candidates []string) (float64, float64) {
-	maxCost := 0.0
-	maxLatency := 0.0
-
-	for _, targetID := range candidates {
-		target, ok := p.catalog.Targets[targetID]
-		if !ok {
-			continue
-		}
-		cost := target.CostIn + target.CostOut
-		if cost > maxCost {
-			maxCost = cost
-		}
-		if target.LatencyMS > maxLatency {
-			maxLatency = target.LatencyMS
-		}
-	}
-
-	if maxCost == 0 {
-		maxCost = 1
-	}
-	if maxLatency == 0 {
-		maxLatency = 1
-	}
-
-	return maxCost, maxLatency
-}
-
 // CompileTypedPlan 编译类型化执行计划
 func (p *PurePlanner) CompileTypedPlan(route RouteConfig, modelResult *ModelRoutingResult, mode PlannerMode) *TypedPlan {
 	plan := &TypedPlan{
@@ -500,11 +433,13 @@ func (p *PurePlanner) CompileTypedPlan(route RouteConfig, modelResult *ModelRout
 	case "direct":
 		p.compileDirectPlan(plan, route, modelResult)
 	case "auto":
-		p.compileAutoPlan(plan, route, modelResult)
+		// Auto 必须由已解析的两阶段结果编译，不能把 Model IDs 当作 Targets。
+		plan.Degraded, plan.DegradeReason = true, "auto requires CompileResolvedPlan and a two-stage decision"
+		plan.MaxCalls = 0
 	case "moa":
 		p.compileMoAPlan(plan, route, modelResult)
 	case "mov":
-		p.compileMoVPlan(plan, route, modelResult, mode)
+		linkedExtensions().CompileMoV(p, plan, route, modelResult, mode)
 	default:
 		p.compileDirectPlan(plan, route, modelResult)
 	}
@@ -544,18 +479,6 @@ func (p *PurePlanner) compileDirectPlan(plan *TypedPlan, route RouteConfig, mode
 			DependsOn: []string{"primary"},
 		})
 	}
-}
-
-func (p *PurePlanner) compileAutoPlan(plan *TypedPlan, route RouteConfig, modelResult *ModelRoutingResult) {
-	targets := uniqueStrings(append(append([]string{}, modelResult.SelectedModels...), route.Fallbacks...))
-	route.Target = ""
-	route.Fallbacks = nil
-	if len(targets) > 0 {
-		route.Target = targets[0]
-		route.Fallbacks = targets[1:]
-	}
-	p.compileDirectPlan(plan, route, modelResult)
-	plan.PlanType = "auto"
 }
 
 func (p *PurePlanner) compileMoAPlan(plan *TypedPlan, route RouteConfig, modelResult *ModelRoutingResult) {
@@ -620,7 +543,7 @@ func (p *PurePlanner) compileMoVPlan(plan *TypedPlan, route RouteConfig, models 
 		}
 	}
 	switch plan.FlowID {
-	case "parallel_synthesize_v1", "moa_parallel_synthesize_v1", "map_reduce_specialists_v1":
+	case "parallel_synthesize_v1", "moa_parallel_synthesize_v1", "parallel_synthesize_v2", "map_reduce_specialists_v1":
 		if len(route.References) == 0 {
 			route.References = route.Candidates
 		}
@@ -629,7 +552,34 @@ func (p *PurePlanner) compileMoVPlan(plan *TypedPlan, route RouteConfig, models 
 		}
 		p.compileMoAPlan(plan, route, models)
 		plan.PlanType = "mov"
-	case "parallel_judge_select_v1":
+	case "map_reduce_specialists_v2":
+		// 上界 = 1 split + max_subtasks 个 map（specialist 轮转）+ 1 reduce + fallbacks。
+		maxSubtasks := route.MaxSubtasks
+		if maxSubtasks > 8 {
+			break
+		}
+		if maxSubtasks <= 0 {
+			maxSubtasks = 4
+		}
+		if len(route.References) >= 2 {
+			splitter, specialists := route.References[0], route.References[1:]
+			add("split", "invoke", splitter, "essential", nil)
+			ids := []string{"split"}
+			for i := 0; i < maxSubtasks; i++ {
+				id := fmt.Sprintf("map_%d", i)
+				ids = append(ids, id)
+				add(id, "invoke", specialists[i%len(specialists)], "essential", []string{"split"})
+			}
+			reducer := firstNonEmpty(route.Aggregator, splitter)
+			add("reduce", "reduce", reducer, "essential", ids)
+			for i, fallback := range uniqueStrings(route.Fallbacks) {
+				if fallback != reducer {
+					add(fmt.Sprintf("fallback_%d", i), "fallback", fallback, "essential", []string{"reduce"})
+				}
+			}
+			plan.MaxParallel = effectiveParallelism(route.Parallelism, maxSubtasks)
+		}
+	case "parallel_judge_select_v1", "parallel_judge_select_v2":
 		refs := uniqueStrings(append(append([]string{}, route.Candidates...), route.References...))
 		ids := []string{}
 		for i, target := range refs {
@@ -639,6 +589,35 @@ func (p *PurePlanner) compileMoVPlan(plan *TypedPlan, route RouteConfig, models 
 		}
 		add("judge", "judge", firstNonEmpty(route.Judge.Target, route.Aggregator), "enhancement", ids)
 		plan.MaxParallel = effectiveParallelism(route.Parallelism, len(refs))
+	case "best_of_n_v2":
+		// 上界 = sample_max（默认 5，上界 16）个独立采样 + 无多数时的显式聚合 + fallbacks。
+		target := firstNonEmpty(route.Target, route.Aggregator)
+		if target == "" && len(route.Candidates) > 0 {
+			target = route.Candidates[0]
+		}
+		if target != "" {
+			nMax := route.SampleMax
+			if nMax <= 0 {
+				nMax = 5
+			}
+			if nMax > 16 {
+				nMax = 16
+			}
+			ids := []string{}
+			for i := 0; i < nMax; i++ {
+				id := fmt.Sprintf("sample_%d", i)
+				ids = append(ids, id)
+				add(id, "invoke", target, "essential", nil)
+			}
+			agg := firstNonEmpty(route.Aggregator, target)
+			add("majority_escalation", "reduce", agg, "essential", ids)
+			for i, fallback := range uniqueStrings(route.Fallbacks) {
+				if fallback != agg {
+					add(fmt.Sprintf("fallback_%d", i), "fallback", fallback, "essential", []string{"majority_escalation"})
+				}
+			}
+			plan.MaxParallel = effectiveParallelism(route.Parallelism, nMax)
+		}
 	case "best_of_n_self_consistency_v1":
 		refs := append([]string{}, route.References...)
 		if len(refs) == 0 {
@@ -673,8 +652,41 @@ func (p *PurePlanner) compileMoVPlan(plan *TypedPlan, route RouteConfig, models 
 		add("propose", "invoke", primary, "essential", nil)
 		add("critique", "verify", nthAvailable(1, route.Candidates, route.References), "enhancement", []string{"propose"})
 		add("revise", "invoke", firstNonEmpty(route.Aggregator, nthAvailable(2, route.Candidates, route.References), primary), "essential", []string{"critique"})
+	case "propose_critique_revise_v2":
+		// 上界 = 1 draft + 全部 critic（任一失败整体失败）+ 1 revise。
+		draftTarget := firstAvailable(route.Target, route.Candidates, route.References, []string{route.Aggregator})
+		critics := uniqueStrings(append(append([]string{}, route.Candidates...), route.References...))
+		if draftTarget != "" && len(critics) > 0 {
+			add("propose", "invoke", draftTarget, "essential", nil)
+			ids := []string{"propose"}
+			for i, critic := range critics {
+				id := fmt.Sprintf("critic_%d", i)
+				ids = append(ids, id)
+				add(id, "verify", critic, "enhancement", []string{"propose"})
+			}
+			add("revise", "invoke", firstNonEmpty(route.Aggregator, draftTarget), "essential", ids)
+		}
 	case "serial_chain_relay_v1":
 		sequence(append(append(append([]string{route.Target}, route.Candidates...), route.References...), route.Aggregator))
+	case "serial_chain_relay_v2":
+		// 与运行时一致不去重：同一 Target 可在多个 stage 重复并各计一次派发。
+		chain := append(append([]string{}, route.Candidates...), route.References...)
+		if route.Target != "" {
+			chain = append([]string{route.Target}, chain...)
+		}
+		if route.Aggregator != "" {
+			chain = append(chain, route.Aggregator)
+		}
+		prev := ""
+		for i, target := range chain {
+			deps := []string{}
+			if prev != "" {
+				deps = []string{prev}
+			}
+			id := fmt.Sprintf("stage_%d", i)
+			add(id, "invoke", target, "essential", deps)
+			prev = id
+		}
 	case "verify_then_escalate_v1":
 		primary := firstAvailable(route.Target, route.Candidates, route.References)
 		add("primary", "invoke", primary, "essential", nil)
@@ -683,10 +695,64 @@ func (p *PurePlanner) compileMoVPlan(plan *TypedPlan, route RouteConfig, models 
 			add("verify", "verify", verifier, "enhancement", []string{"primary"})
 			add("escalate", "invoke", firstNonEmpty(route.Aggregator, nthAvailable(2, route.Candidates, route.References), primary), "essential", []string{"verify"})
 		}
-	case "cascade_budget_v1":
+	case "verify_then_escalate_v2":
+		// 与运行时契约一致：verifier != primary；无升级目标时不编 escalate 节点
+		//（运行时在 fail/abstain 且无法升级时明确失败）。
+		primary := firstAvailable(route.Target, route.Candidates, route.References)
+		if primary != "" {
+			add("primary", "invoke", primary, "essential", nil)
+			verifier := route.Judge.Target
+			if verifier == "" || verifier == primary {
+				for _, candidate := range uniqueStrings(append(append([]string{}, route.Candidates...), route.References...)) {
+					if candidate != primary {
+						verifier = candidate
+						break
+					}
+				}
+			}
+			if verifier != "" && verifier != primary {
+				add("verify", "verify", verifier, "enhancement", []string{"primary"})
+				escalation := route.Aggregator
+				if escalation == "" {
+					for _, candidate := range uniqueStrings(append(append([]string{}, route.Candidates...), route.References...)) {
+						if candidate != primary && candidate != verifier {
+							escalation = candidate
+							break
+						}
+					}
+				}
+				if escalation != "" {
+					add("escalate", "invoke", escalation, "essential", []string{"verify"})
+				}
+			}
+		}
+	case "cascade_budget_v1", "cascade_budget_v2":
 		sequence(append(append([]string{route.Target}, route.Candidates...), route.Fallbacks...))
-	case "dual_path_tool_acting_v1", "shadow_evaluation_v1":
+	case "dual_path_tool_acting_v1", "shadow_evaluation_v1", "dual_path_tool_acting_v2":
+		// Observer 是 posthoc 后台旁路（独立 background 预算），不进 essential 上界。
 		add("primary", "invoke", firstAvailable(route.Target, route.Candidates, []string{route.Aggregator}), "essential", nil)
+	case "hedged_race_v1":
+		// 上界为主尝试加全部备用，备用只在阈值到达后才有资格启动。
+		targets := uniqueStrings(route.Race.Targets)
+		if len(targets) == 0 {
+			targets = uniqueStrings(append(append([]string{}, route.Candidates...), route.Target))
+		}
+		for i, target := range targets {
+			add(fmt.Sprintf("hedge_%d", i), "race", target, "essential", nil)
+		}
+		plan.MaxParallel = effectiveParallelism(route.Parallelism, len(targets))
+	case "judge_after_race_v1":
+		attempts := buildRacePlans(route)
+		ids := []string{}
+		for i, attempt := range attempts {
+			id := fmt.Sprintf("race_%d", i)
+			ids = append(ids, id)
+			add(id, "race", attempt.Target, "essential", nil)
+		}
+		if judge := firstNonEmpty(route.Judge.Target, route.Aggregator); judge != "" {
+			add("judge", "judge", judge, "enhancement", ids)
+		}
+		plan.MaxParallel = effectiveParallelism(route.Parallelism, len(attempts))
 	case "parallel_race_max_output_v1", "race_max_output_v1", "max_output_race_v1", "boundary_guard_race_v1", "parallel_boundary_guard_race_v1", "degradation_guard_race_v1", "effort_ladder_race_v1", "reasoning_effort_ladder_race_v1":
 		if (plan.FlowID == "effort_ladder_race_v1" || plan.FlowID == "reasoning_effort_ladder_race_v1") && len(route.Race.Efforts) == 0 {
 			route.Race.Efforts = []string{"medium", "high"}
@@ -736,61 +802,6 @@ type PlanResult struct {
 	Err              error
 }
 
-// Plan 执行纯规划（零外部调用）
-func (p *PurePlanner) Plan(req PlanRequest, route RouteConfig, sticky string) PlanResult {
-	result := PlanResult{}
-
-	result.CanonicalRequest = p.BuildCanonicalRequest(req.RequestID, req.ModelID, req.Body, req.APIKind, route.Kind)
-	result.Features = p.ExtractFeatures(result.CanonicalRequest)
-
-	candidates := append([]string(nil), route.Candidates...)
-	switch route.Type {
-	case "direct":
-		candidates = uniqueStrings(append(append([]string{route.Target}, route.Candidates...), route.Fallbacks...))
-	case "moa", "mov":
-		candidates = movPrimaryTargets(route)
-	}
-	if len(candidates) == 0 {
-		for name := range p.catalog.Targets {
-			candidates = append(candidates, name)
-		}
-		sort.Strings(candidates)
-	}
-
-	result.Eligibility = p.CheckHardEligibility(uniqueStrings(candidates), result.Features, req.APIKind)
-	if route.Type == "auto" {
-		matches := matchingKeywordRules(route.KeywordRules, result.Features.Text)
-		kept := make([]string, 0, len(result.Eligibility.Eligible))
-		for _, id := range result.Eligibility.Eligible {
-			if requiredKeywordMatchesSatisfied(matches, p.catalog.Targets[id], id) {
-				kept = append(kept, id)
-			} else {
-				result.Eligibility.Filtered = append(result.Eligibility.Filtered, FilteredCandidate{Target: id, Reason: "required_keyword_rule"})
-			}
-		}
-		result.Eligibility.Eligible = kept
-	}
-	if len(result.Eligibility.Eligible) == 0 {
-		result.Err = fmt.Errorf("no eligible candidates after hard filters")
-		return result
-	}
-
-	result.ModelRouting = p.ModelRouting(result.Eligibility.Eligible, route, result.Features, sticky)
-	if route.Type == "direct" {
-		primary := firstAvailable(route.Target, route.Candidates)
-		if !stringInSlice(primary, result.Eligibility.Eligible) {
-			result.Err = fmt.Errorf("direct primary target %q is ineligible", primary)
-			return result
-		}
-		result.ModelRouting.SelectedModels = uniqueStrings(append([]string{primary}, result.ModelRouting.SelectedModels...))
-	}
-	result.Plan = p.CompileTypedPlan(route, result.ModelRouting, req.Mode)
-	result.Decision = p.buildDecisionEvent(req, route, result)
-	result.PlanEvent = p.buildPlanEvent(req, result.Plan)
-
-	return result
-}
-
 func (p *PurePlanner) buildDecisionEvent(req PlanRequest, route RouteConfig, result PlanResult) *DecisionEvent {
 	evt := NewDecisionEvent(req.RequestID, route.Kind, req.ModelID)
 	evt.MatchReason = "route_configured"
@@ -821,9 +832,51 @@ func (p *PurePlanner) buildPlanEvent(req PlanRequest, plan *TypedPlan) *PlanEven
 	return evt
 }
 
+// Auto 节点的候选范围决定可选部署，预算另行限制实际尝试次数。
+func (n PlanNode) callBound() int {
+	if n.callLimit > 0 {
+		return n.callLimit
+	}
+	return max(1, len(n.CandidateTargets))
+}
+
+func planWorstCalls(plan *TypedPlan) int {
+	n := 0
+	for _, node := range plan.Nodes {
+		n += node.callBound()
+	}
+	return n
+}
+
+// direct/auto 可只保留 primary。保留同模型的部署选择权，避免固定到已满的账号。
+// 多模型 Flow 仍由各自的契约保护 reducer、verifier 等必要角色。
+func trimPlanToBudget(plan *TypedPlan, maxCalls int) (string, bool) {
+	if planWorstCalls(plan) <= maxCalls {
+		return plan.Variant, true
+	}
+	if maxCalls <= 0 || (plan.PlanType != "direct" && plan.PlanType != "auto") {
+		return plan.Variant, false
+	}
+	for _, primary := range plan.Nodes {
+		if primary.NodeID == "primary" {
+			primary.callLimit = min(maxCalls, primary.callBound())
+			plan.Nodes = []PlanNode{primary}
+			plan.MaxCalls = primary.callLimit
+			plan.Variant = "single_strong"
+			plan.Degraded = true
+			plan.DegradeReason = fmt.Sprintf("request budget kept the primary node with a call limit of %d", plan.MaxCalls)
+			return plan.Variant, true
+		}
+	}
+	return plan.Variant, false
+}
+
 // CompileResolvedPlan preserves the actual request decision (judge, keyword
 // requirements, sticky choice and explicit target overrides). Never score twice.
 func (p *PurePlanner) CompileResolvedPlan(d RouteDecision) *TypedPlan {
+	if d.Smart != nil {
+		return compileTwoStagePlan(d)
+	}
 	route := d.Route
 	route.Type = "direct"
 	route.Target = ""
@@ -835,6 +888,7 @@ func (p *PurePlanner) CompileResolvedPlan(d RouteDecision) *TypedPlan {
 	}
 	plan := p.CompileTypedPlan(route, &ModelRoutingResult{}, ModeExecute)
 	plan.RouteID = d.RouteName
+	plan.controls = d.Controls
 	if d.Route.Type == "auto" {
 		plan.PlanType = "auto"
 	}
@@ -850,6 +904,7 @@ func StaticPlan(cfg Config, req PlanRequest) (PlanResult, string) {
 	body := cloneJSONMap(req.Body)
 	body["model"] = req.ModelID
 	request, _ := http.NewRequest("POST", "http://xrouter.invalid/v1/chat/completions", nil)
+	request = withRequestID(request, firstNonEmpty(req.RequestID, "plan"))
 	controls, err := view.controlsFromRequest(request, body)
 	if err != nil {
 		return PlanResult{Err: err}, ""
@@ -861,38 +916,28 @@ func StaticPlan(cfg Config, req PlanRequest) (PlanResult, string) {
 	}
 	planner := view.planner
 	canonical := planner.BuildCanonicalRequest(req.RequestID, req.ModelID, body, req.APIKind, decision.RouteName)
-	result := PlanResult{CanonicalRequest: canonical, Features: planner.ExtractFeatures(canonical)}
-	if decision.Route.Type == "direct" || decision.Route.Type == "auto" {
+	result := PlanResult{CanonicalRequest: canonical}
+	if decision.Smart != nil {
+		result.Features = decision.Smart.Features.requestFeatures()
+	} else {
+		result.Features = planner.ExtractFeatures(canonical)
+	}
+	if decision.Route.Type == "mov" && canonical.Stream {
+		flow, err := view.prepareFlowStream(body, decision, req.APIKind)
+		if err != nil {
+			return PlanResult{Err: err}, decision.RouteName
+		}
+		result.Plan = flow.plan
+	} else if decision.Route.Type == "direct" || decision.Route.Type == "auto" {
 		result.Plan = planner.CompileResolvedPlan(decision)
 	} else {
 		result.Plan = planner.CompileTypedPlan(decision.Route, &ModelRoutingResult{}, ModePlan)
 	}
 	result.Eligibility = &HardEligibilityResult{Eligible: []string{}, Filtered: []FilteredCandidate{}}
 	result.ModelRouting = &ModelRoutingResult{SelectedModels: []string{}, Scores: map[string]float64{}, ScoreBreakdown: map[string]ScoreBreakdown{}}
-	if decision.Route.Type == "auto" {
-		route := decision.Route
-		if controls.Objective != "" {
-			route.Objective = controls.Objective
-		}
-		ids := append([]string{}, route.Candidates...)
-		if len(ids) == 0 {
-			for id := range cfg.Runtime.Targets {
-				ids = append(ids, id)
-			}
-			sort.Strings(ids)
-		}
-		result.Eligibility = planner.CheckHardEligibility(uniqueStrings(ids), result.Features, req.APIKind)
-		matches := matchingKeywordRules(route.KeywordRules, result.Features.Text)
-		kept := []string{}
-		for _, id := range result.Eligibility.Eligible {
-			if requiredKeywordMatchesSatisfied(matches, cfg.Runtime.Targets[id], id) {
-				kept = append(kept, id)
-			} else {
-				result.Eligibility.Filtered = append(result.Eligibility.Filtered, FilteredCandidate{Target: id, Reason: "required_keyword_rule"})
-			}
-		}
-		result.Eligibility.Eligible = kept
-		result.ModelRouting = planner.ModelRouting(kept, route, result.Features, "")
+	if decision.Smart != nil {
+		result.Eligibility = decision.Smart.Eligibility
+		result.ModelRouting = decision.Smart.ModelRouting
 	} else {
 		// Fixed direct / flow roles have no model-ranking decision.
 		result.Eligibility.Eligible = append([]string{}, decision.TargetNames...)

@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"math"
 	"sync"
 	"time"
 )
@@ -15,6 +15,7 @@ const (
 	WorkClassEssential   WorkClass = "essential"
 	WorkClassEnhancement WorkClass = "enhancement"
 	WorkClassBackground  WorkClass = "background"
+	WorkClassProbe       WorkClass = "probe" // 仅路由 Judge 类探测；受 max_probe_calls 约束
 )
 
 type AdmissionDecision struct {
@@ -52,6 +53,8 @@ func NewRequestAdmission(c AdmissionConfig) *RequestAdmission {
 func (ra *RequestAdmission) Acquire(ctx context.Context, id, profile, route string) (*AdmissionDecision, error) {
 	start := time.Now()
 	d := &AdmissionDecision{RequestID: id, AccessProfile: profile, Route: route}
+	// parent 用于区分"准入自身的队列超时"与"请求 deadline/客户端取消"。
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(ra.cfg.QueueTimeoutMS)*time.Millisecond)
 	defer cancel()
 	queued := false
@@ -66,6 +69,11 @@ func (ra *RequestAdmission) Acquire(ctx context.Context, id, profile, route stri
 		if err := ctx.Err(); err != nil {
 			ra.rejected++
 			d.Reason = "queue_timeout"
+			if parent.Err() == nil {
+				// 请求本身还活着：是准入队列自己的超时，调用方按 429 处理。
+				return d, fmt.Errorf("admission queue timeout: %w", ErrAdmissionQueueTimeout)
+			}
+			// 请求 deadline/取消先到期：原样上抛，由调用方映射 504。
 			return d, err
 		}
 		if below(ra.inflight, ra.cfg.GlobalConcurrency) && below(ra.profiles[profile], ra.cfg.ProfileConcurrency[profile]) && below(ra.routes[route], ra.cfg.RouteConcurrency[route]) {
@@ -121,7 +129,9 @@ func (ra *RequestAdmission) Stats() map[string]int64 {
 }
 func below(n, limit int) bool { return limit <= 0 || n < limit }
 
+var ErrAdmissionQueueTimeout = errors.New("admission queue timeout")
 var ErrRequestBudget = errors.New("request upstream-call budget exhausted")
+var ErrRequestCost = errors.New("attempt cost exceeds remaining request budget")
 var ErrRateLimit = errors.New("account rate budget exhausted")
 var ErrUpstreamCapacity = errors.New("upstream capacity unavailable")
 
@@ -132,9 +142,33 @@ type Lease struct {
 	Released                                                  bool
 	budget                                                    *requestBudget
 	reservedTokens                                            int
+	reservedCostMilli                                         int64
 	rateWindow                                                time.Time
+	heldProbe                                                 bool
 }
-type requestBudget struct{ maxCalls, maxParallel, calls, inflight, refs int }
+type requestBudget struct {
+	maxCalls, maxParallel, calls, inflight, refs int
+	maxProbe, probe                              int
+	maxBackground, background                    int
+	maxIntermediateBytes, reservedBytes          int64
+	maxCostMilli, committedCostMilli             int64
+	costCurrency                                 string
+}
+
+// 一次派发的限额在同一把锁下核准，本地拒绝不消耗调用次数或账号速率。
+type attemptReservation struct {
+	tokens    int
+	costMilli int64
+	currency  string
+}
+
+// RequestBudgetConfig 是请求级预算的版本化缺省交集：0 表示沿用全局默认。
+type RequestBudgetConfig struct {
+	MaxCalls, MaxParallel, MaxProbeCalls, MaxBackgroundCalls int
+	DeadlineMS                                               int
+	MaxIntermediateBytes                                     int64
+	MaxRequestCostMilli                                      int64
+}
 type rateWindow struct {
 	start         time.Time
 	calls, tokens int
@@ -187,6 +221,12 @@ func (us *UpstreamScheduler) Configure(c Config) {
 	us.changed = make(chan struct{})
 }
 func (us *UpstreamScheduler) AcquireRequest(id string, maxCalls int) {
+	us.AcquireRequestBudget(id, RequestBudgetConfig{MaxCalls: maxCalls})
+}
+
+// AcquireRequestBudget 建立请求账本：累计调用、并发、probe/background 与中间
+// 结果空间都记在同一账本上；失败或取消释放并发，不返还已派发的累计量。
+func (us *UpstreamScheduler) AcquireRequestBudget(id string, cfg RequestBudgetConfig) {
 	us.mu.Lock()
 	defer us.mu.Unlock()
 	if id == "" {
@@ -195,11 +235,115 @@ func (us *UpstreamScheduler) AcquireRequest(id string, maxCalls int) {
 	if _, ok := us.requests[id]; ok {
 		return
 	}
-	if maxCalls <= 0 {
-		maxCalls = us.cfg.RequestMaxCalls
+	if cfg.MaxCalls <= 0 {
+		cfg.MaxCalls = us.cfg.RequestMaxCalls
 	}
-	us.requests[id] = &requestBudget{maxCalls: maxCalls, maxParallel: maxCalls, refs: 1}
+	if cfg.MaxParallel <= 0 {
+		cfg.MaxParallel = cfg.MaxCalls
+	}
+	if cfg.MaxIntermediateBytes <= 0 {
+		cfg.MaxIntermediateBytes = 64 << 20
+	}
+	us.requests[id] = &requestBudget{maxCalls: cfg.MaxCalls, maxParallel: cfg.MaxParallel, maxProbe: cfg.MaxProbeCalls, maxBackground: cfg.MaxBackgroundCalls, maxIntermediateBytes: cfg.MaxIntermediateBytes, maxCostMilli: cfg.MaxRequestCostMilli, refs: 1}
 }
+
+// CostBudget 报告请求成本上限与已提交（预留+结算）金额；无账本时上限为 0。
+func (us *UpstreamScheduler) CostBudget(id string) (maxMilli, committedMilli int64) {
+	us.mu.RLock()
+	defer us.mu.RUnlock()
+	if b := us.requests[id]; b != nil {
+		return b.maxCostMilli, b.committedCostMilli
+	}
+	return 0, 0
+}
+
+// HasCostCap 报告请求是否配置了金额上限。
+func (us *UpstreamScheduler) HasCostCap(id string) bool {
+	us.mu.RLock()
+	defer us.mu.RUnlock()
+	if b := us.requests[id]; b != nil {
+		return b.maxCostMilli > 0
+	}
+	return false
+}
+
+// ReserveCost 在派发前原子预留估计成本；返回 false 表示预算已超。
+func (us *UpstreamScheduler) ReserveCost(id string, milli int64) bool {
+	us.mu.Lock()
+	defer us.mu.Unlock()
+	b := us.requests[id]
+	if b == nil {
+		return true
+	}
+	return b.reserveCost(milli)
+}
+
+func (b *requestBudget) reserveCost(milli int64) bool {
+	if milli < 0 || milli > math.MaxInt64-b.committedCostMilli || (b.maxCostMilli > 0 && milli > b.maxCostMilli-b.committedCostMilli) {
+		return false
+	}
+	b.committedCostMilli += milli
+	return true
+}
+
+// SettleCost 把估计预留替换为实际用量金额；缺 usage 时不返还预留（保守）。
+func (us *UpstreamScheduler) SettleCost(id string, reservedMilli, actualMilli int64) {
+	us.mu.Lock()
+	defer us.mu.Unlock()
+	b := us.requests[id]
+	if b == nil {
+		return
+	}
+	if reservedMilli < 0 || reservedMilli > b.committedCostMilli || actualMilli < 0 {
+		return
+	}
+	remaining := b.committedCostMilli - reservedMilli
+	b.committedCostMilli = remaining + min(actualMilli, math.MaxInt64-remaining)
+}
+
+// RemainingCalls 报告预算剩余可派发次数（变体裁减的依据）。
+func (us *UpstreamScheduler) RemainingCalls(id string) int {
+	us.mu.RLock()
+	defer us.mu.RUnlock()
+	if b := us.requests[id]; b != nil {
+		return b.maxCalls - b.calls
+	}
+	return 0
+}
+
+// 并发读取共用一个累计上限。超限块不得交给调用方，已读取的空间也不再退回。
+func (us *UpstreamScheduler) ReserveAttemptBytes(lease *Lease, n int64) bool {
+	if lease == nil || lease.budget == nil || lease.budget.maxIntermediateBytes <= 0 || n <= 0 {
+		return true
+	}
+	us.mu.Lock()
+	defer us.mu.Unlock()
+	b := lease.budget
+	if n > b.maxIntermediateBytes-b.reservedBytes {
+		b.reservedBytes = b.maxIntermediateBytes
+		return false
+	}
+	b.reservedBytes += n
+	return true
+}
+
+// RemainingIntermediateBytes 返回本请求剩余中间结果空间；未配置上限时返回
+// MaxInt64（该路径只受全局 MaxUpstreamBodyBytes 约束）。读路径用它做硬上界。
+func (us *UpstreamScheduler) RemainingIntermediateBytes(lease *Lease) int64 {
+	if lease == nil || lease.budget == nil || lease.budget.maxIntermediateBytes <= 0 {
+		return math.MaxInt64
+	}
+	us.mu.RLock()
+	defer us.mu.RUnlock()
+	remaining := lease.budget.maxIntermediateBytes - lease.budget.reservedBytes
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
+}
+
+var ErrIntermediateSpace = errors.New("request intermediate-output space exhausted")
+
 func (us *UpstreamScheduler) RetainRequest(id string) bool {
 	us.mu.Lock()
 	defer us.mu.Unlock()
@@ -228,6 +372,16 @@ func (us *UpstreamScheduler) AcquireLease(ctx context.Context, id, attempt, targ
 	return us.AcquireLeaseWithTokens(ctx, id, attempt, target, account, provider, class, 0)
 }
 func (us *UpstreamScheduler) AcquireLeaseWithTokens(ctx context.Context, id, attempt, target, account, provider string, class WorkClass, tokens int) (*Lease, error) {
+	return us.acquireLease(ctx, id, attempt, target, account, provider, class, attemptReservation{tokens: tokens}, true)
+}
+
+// TryAcquireLeaseWithTokens 原子复核容量，但不排队等待某个已满部署。
+func (us *UpstreamScheduler) TryAcquireLeaseWithTokens(ctx context.Context, id, attempt, target, account, provider string, class WorkClass, tokens int) (*Lease, error) {
+	return us.acquireLease(ctx, id, attempt, target, account, provider, class, attemptReservation{tokens: tokens}, false)
+}
+
+func (us *UpstreamScheduler) acquireLease(ctx context.Context, id, attempt, target, account, provider string, class WorkClass, reservation attemptReservation, wait bool) (*Lease, error) {
+	tokens := reservation.tokens
 	us.mu.Lock()
 	defer us.mu.Unlock()
 	reject := func(err error) (*Lease, error) { us.rejected++; return nil, err }
@@ -245,6 +399,16 @@ func (us *UpstreamScheduler) AcquireLeaseWithTokens(ctx context.Context, id, att
 		if b != nil && (b.refs == 0 || b.calls >= b.maxCalls) {
 			return reject(ErrRequestBudget)
 		}
+		if b != nil && b.maxIntermediateBytes > 0 && b.reservedBytes >= b.maxIntermediateBytes {
+			return reject(ErrIntermediateSpace)
+		}
+		// probe 上限只约束显式探测类；enhancement（critic/升级）由累计 calls 约束。
+		if b != nil && class == WorkClassProbe && b.maxProbe > 0 && b.probe >= b.maxProbe {
+			return reject(ErrRequestBudget)
+		}
+		if b != nil && class == WorkClassBackground && b.maxBackground > 0 && b.background >= b.maxBackground {
+			return reject(ErrRequestBudget)
+		}
 		now := time.Now()
 		rw := us.rates[account]
 		if rw == nil || now.Sub(rw.start) >= time.Minute {
@@ -256,7 +420,21 @@ func (us *UpstreamScheduler) AcquireLeaseWithTokens(ctx context.Context, id, att
 		}
 		ready := below(us.global, us.cfg.GlobalConcurrency) && below(us.providers[provider], us.cfg.ProviderConcurrency[provider]) && below(us.accounts[account], us.cfg.AccountConcurrency[account]) && below(us.targets[target], us.cfg.TargetConcurrency[target]) && (b == nil || below(b.inflight, b.maxParallel))
 		if ready {
+			if b != nil && reservation.costMilli > 0 {
+				// 首笔有价预留固定本请求的币种。无上限时仍允许异币调用，但不把金额相加。
+				if b.costCurrency != "" && reservation.currency != b.costCurrency {
+					if b.maxCostMilli > 0 {
+						return reject(errors.New("upstream currency does not match request cost budget"))
+					}
+					reservation.costMilli = 0
+				} else if !b.reserveCost(reservation.costMilli) {
+					return reject(ErrRequestCost)
+				} else {
+					b.costCurrency = reservation.currency
+				}
+			}
 			lease := &Lease{ID: attempt, RequestID: id, AttemptID: attempt, TargetID: target, AccountID: account, ProviderID: provider, WorkClass: class, AcquiredAt: now, budget: b, reservedTokens: tokens, rateWindow: rw.start}
+			lease.reservedCostMilli = reservation.costMilli
 			us.global++
 			us.providers[provider]++
 			us.accounts[account]++
@@ -266,12 +444,18 @@ func (us *UpstreamScheduler) AcquireLeaseWithTokens(ctx context.Context, id, att
 			if b != nil {
 				b.calls++
 				b.inflight++
+				if class == WorkClassProbe {
+					b.probe++
+				}
+				if class == WorkClassBackground {
+					b.background++
+				}
 			}
 			us.leases[attempt] = lease
 			us.acquired++
 			return lease, nil
 		}
-		if class == WorkClassBackground || class == WorkClassEnhancement {
+		if !wait || class == WorkClassBackground || class == WorkClassEnhancement || class == WorkClassProbe {
 			return reject(ErrUpstreamCapacity)
 		}
 		changed := us.changed
@@ -295,7 +479,8 @@ func (us *UpstreamScheduler) SettleTokens(lease *Lease, actual int) {
 		return
 	}
 	if rw := us.rates[lease.AccountID]; rw != nil && rw.start.Equal(lease.rateWindow) {
-		rw.tokens += actual - lease.reservedTokens
+		others := rw.tokens - lease.reservedTokens
+		rw.tokens = others + min(actual, math.MaxInt-others)
 		lease.reservedTokens = actual
 	}
 }
@@ -340,6 +525,9 @@ func (us *UpstreamScheduler) Stats() map[string]int64 {
 // AccountHealth 账号健康状态
 type AccountHealth struct {
 	mu sync.RWMutex
+
+	// 半开探针占用：冷却结束后只允许一个真实 HTTP 探测，成功关闭、失败重开。
+	probeHeld bool
 
 	AccountID  string
 	ProviderID string
@@ -387,15 +575,23 @@ func NewAccountHealth(accountID, providerID string) *AccountHealth {
 	}
 }
 
-// RecordSuccess 记录成功
+// RecordSuccess 记录普通成功。只有持有探针的租约可以关闭熔断。
 func (ah *AccountHealth) RecordSuccess(latency time.Duration) {
+	ah.recordSuccess(latency, false)
+}
+
+func (ah *AccountHealth) recordSuccess(latency time.Duration, heldProbe bool) {
 	ah.mu.Lock()
 	defer ah.mu.Unlock()
 
-	ah.SuccessCount++
-	ah.FailureCount = 0
 	ah.TotalSuccess++
 	ah.TotalRequests++
+	if ah.probeHeld != heldProbe {
+		// 冷却前发出的普通请求可能比半开探针更晚结束，只计入累计统计。
+		return
+	}
+	ah.SuccessCount++
+	ah.FailureCount = 0
 
 	// 更新 EWMA 延迟
 	latencyMS := float64(latency.Milliseconds())
@@ -405,63 +601,103 @@ func (ah *AccountHealth) RecordSuccess(latency time.Duration) {
 		ah.LatencyEWMA = ah.LatencyAlpha*latencyMS + (1-ah.LatencyAlpha)*ah.LatencyEWMA
 	}
 
-	// 如果熔断器打开且过了重置时间，尝试半开
-	if ah.BreakerOpen && time.Since(ah.BreakerOpenedAt) > time.Duration(ah.BreakerResetMS)*time.Millisecond {
+	if heldProbe {
+		ah.probeHeld = false
 		ah.BreakerOpen = false
-		ah.FailureCount = 0
+		ah.InCooldown = false
 	}
-
 	ah.IsHealthy = !ah.BreakerOpen && !ah.InCooldown
 }
 
-// RecordFailure 记录失败
-func (ah *AccountHealth) RecordFailure(isRetryable bool) {
+// RecordFailure 记录失败；可选 Retry-After 只延长冷却且封顶，不造成无限冷却。
+func (ah *AccountHealth) RecordFailure(isRetryable bool, retryAfter ...time.Duration) {
+	ah.recordFailure(false, isRetryable, retryAfter...)
+}
+
+func (ah *AccountHealth) recordFailure(heldProbe, isRetryable bool, retryAfter ...time.Duration) {
 	ah.mu.Lock()
 	defer ah.mu.Unlock()
 
+	ah.TotalFailures++
+	ah.TotalRequests++
+	if ah.probeHeld != heldProbe {
+		return
+	}
+	ah.probeHeld = false
 	if isRetryable {
 		ah.FailureCount++
 	} else {
 		ah.FailureCount = 0
 	}
-	ah.TotalFailures++
-	ah.TotalRequests++
-
 	if isRetryable {
-		// 可重试错误增加失败计数
-		if ah.FailureCount >= ah.BreakerThreshold {
+		cooldown := time.Duration(ah.CooldownMS) * time.Millisecond
+		if len(retryAfter) > 0 && retryAfter[0] > cooldown {
+			cooldown = retryAfter[0]
+		}
+		// 半开探针失败立即重开；连续可重试错误达到阈值也会打开。
+		if heldProbe || ah.FailureCount >= ah.BreakerThreshold {
 			ah.BreakerOpen = true
 			ah.BreakerOpenedAt = time.Now()
 			ah.InCooldown = true
-			ah.CooldownUntil = time.Now().Add(time.Duration(ah.CooldownMS) * time.Millisecond)
+			ah.CooldownUntil = time.Now().Add(cooldown)
+		} else if len(retryAfter) > 0 && retryAfter[0] > 0 {
+			// Retry-After 是上游显式退避信号：首次失败也进入冷却，但不计入熔断。
+			ah.InCooldown = true
+			ah.CooldownUntil = time.Now().Add(retryAfter[0])
 		}
 	}
 
 	ah.IsHealthy = !ah.BreakerOpen && !ah.InCooldown
 }
 
-// CheckCooldown 检查并更新冷却状态
-func (ah *AccountHealth) CheckCooldown() {
-	ah.mu.Lock()
-	defer ah.mu.Unlock()
-
-	if ah.InCooldown && time.Now().After(ah.CooldownUntil) {
-		ah.InCooldown = false
-		ah.BreakerOpen = false
-		ah.FailureCount = 0
-		ah.IsHealthy = true
+// probeReadyAt 返回冷却与熔断重置都到达、允许竞争探针的时间点。
+func (ah *AccountHealth) probeReadyAt() time.Time {
+	readyAt := ah.CooldownUntil
+	if reset := ah.BreakerOpenedAt.Add(time.Duration(ah.BreakerResetMS) * time.Millisecond); reset.After(readyAt) {
+		readyAt = reset
 	}
+	return readyAt
 }
 
-// IsAvailable 检查账号是否可用
-// 先 CheckCooldown（获取写锁），再 RLock 读状态，避免 RWMutex 死锁
-func (ah *AccountHealth) IsAvailable() bool {
-	ah.CheckCooldown()
+// BeginAttempt 原子占用冷却结束后的唯一半开探针；健康账号直接放行。
+// 第二个返回值标记本次是否真的占用了探针：只有持有者才允许 ReleaseProbe，
+// 否则并发请求会误清他人持有的探针，破坏半开单探针语义。
+func (ah *AccountHealth) BeginAttempt() (allowed bool, held bool) {
+	ah.mu.Lock()
+	defer ah.mu.Unlock()
+	if !ah.BreakerOpen && !ah.InCooldown {
+		return true, false
+	}
+	if time.Now().Before(ah.probeReadyAt()) || ah.probeHeld {
+		return false, false
+	}
+	ah.probeHeld = true
+	return true, true
+}
 
+// ReleaseProbe 释放未产生上游结果的探针占用（取消/本地拒绝），不惩罚账号。
+func (ah *AccountHealth) ReleaseProbe() {
+	ah.mu.Lock()
+	defer ah.mu.Unlock()
+	ah.probeHeld = false
+}
+
+// CheckCooldown 仅作只读状态判断；状态翻转由探针结果驱动，避免冷却到期
+// 直接放开绕过半开单探针。
+func (ah *AccountHealth) CheckCooldown() {
 	ah.mu.RLock()
 	defer ah.mu.RUnlock()
+}
 
-	return ah.IsHealthy && !ah.BreakerOpen && !ah.InCooldown
+// IsAvailable 报告账号是否可被选为部署；冷却结束后的"可用"表示允许竞争
+// 唯一半开探针，最终由 BeginAttempt 原子裁决。
+func (ah *AccountHealth) IsAvailable() bool {
+	ah.mu.RLock()
+	defer ah.mu.RUnlock()
+	if !ah.BreakerOpen && !ah.InCooldown {
+		return ah.IsHealthy
+	}
+	return !time.Now().Before(ah.probeReadyAt())
 }
 
 // Snapshot 返回健康状态快照
@@ -509,110 +745,8 @@ func NewDeploymentScheduler(catalog *RuntimeCatalog, scheduler *UpstreamSchedule
 	return ds
 }
 
-// SelectTarget 选择目标（阶段二：Deployment Routing）
-func (ds *DeploymentScheduler) SelectTarget(ctx context.Context, candidates []string, workClass WorkClass) (string, *Lease, error) {
-	ds.mu.RLock()
-	defer ds.mu.RUnlock()
-
-	// 过滤可用的 targets
-	type candidateScore struct {
-		targetID  string
-		accountID string
-		score     float64
-	}
-
-	var available []candidateScore
-
-	for _, targetID := range candidates {
-		target, ok := ds.catalog.Targets[targetID]
-		if !ok {
-			continue
-		}
-
-		// 检查账号健康
-		health, ok := ds.health[target.AccountID]
-		if !ok {
-			continue
-		}
-
-		if !health.IsAvailable() {
-			continue
-		}
-
-		// 计算部署分数
-		score := ds.computeDeploymentScore(target, health)
-		available = append(available, candidateScore{
-			targetID:  targetID,
-			accountID: target.AccountID,
-			score:     score,
-		})
-	}
-
-	if len(available) == 0 {
-		return "", nil, fmt.Errorf("no available targets after health filtering")
-	}
-
-	sort.SliceStable(available, func(i, j int) bool {
-		return available[i].score > available[j].score
-	})
-
-	// 尝试获取最高分目标的租约
-	for _, cand := range available {
-		target := ds.catalog.Targets[cand.targetID]
-		attemptID := randomID("att_")
-
-		lease, err := ds.scheduler.AcquireLease(ctx, "", attemptID, cand.targetID, cand.accountID, target.Provider, workClass)
-		if err != nil {
-			// 尝试下一个
-			continue
-		}
-
-		return cand.targetID, lease, nil
-	}
-
-	return "", nil, fmt.Errorf("failed to acquire lease for any target")
-}
-
-// computeDeploymentScore 计算部署分数
-func (ds *DeploymentScheduler) computeDeploymentScore(target ResolvedTarget, health *AccountHealth) float64 {
-	score := 0.0
-
-	health.mu.RLock()
-	defer health.mu.RUnlock()
-
-	// 账号优先级（从 endpoint）
-	if endpoint, ok := ds.catalog.Endpoints[target.AccountID]; ok {
-		score += float64(endpoint.Priority) * 0.5
-		score += float64(endpoint.Weight) * 0.1
-	}
-
-	// 健康状态
-	if health.IsHealthy {
-		score += 10
-	}
-	if health.BreakerOpen {
-		score -= 100
-	}
-	if health.InCooldown {
-		score -= 50
-	}
-
-	// 失败率惩罚
-	if health.TotalRequests > 0 {
-		failureRate := float64(health.TotalFailures) / float64(health.TotalRequests)
-		score -= failureRate * 20
-	}
-
-	// 延迟惩罚（EWMA）
-	if health.LatencyEWMA > 0 {
-		score -= health.LatencyEWMA / 1000 // 每秒延迟减 1 分
-	}
-
-	return score
-}
-
-// RecordResult 记录调用结果
-func (ds *DeploymentScheduler) RecordResult(accountID string, success bool, latency time.Duration, isRetryable bool) {
+// RecordResult 记录调用结果；retryAfter 仅在失败时有意义。
+func (ds *DeploymentScheduler) RecordResult(accountID string, success bool, latency time.Duration, isRetryable bool, retryAfter ...time.Duration) {
 	ds.mu.RLock()
 	health, ok := ds.health[accountID]
 	ds.mu.RUnlock()
@@ -624,7 +758,7 @@ func (ds *DeploymentScheduler) RecordResult(accountID string, success bool, late
 	if success {
 		health.RecordSuccess(latency)
 	} else {
-		health.RecordFailure(isRetryable)
+		health.RecordFailure(isRetryable, retryAfter...)
 	}
 }
 

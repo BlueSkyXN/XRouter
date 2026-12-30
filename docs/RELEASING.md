@@ -5,7 +5,7 @@ XRouter releases are tag-driven. A release publishes multi-platform binary archi
 ## Local preflight
 
 ```bash
-make fmt
+test -z "$(gofmt -l ./*.go ./platform/*.go)"
 make check-docs
 make vet
 make test
@@ -13,6 +13,11 @@ make race
 make build
 ./dist/xrouter -version
 make smoke
+# Platform module gates (release preflight runs these too):
+cd platform && go vet ./... && go test ./... && go test -race -count=1 ./... && cd ..
+make build-platform
+./dist/xrouter-platform -version
+make check-product
 ```
 
 Build local release archives for all supported platforms:
@@ -50,15 +55,19 @@ xrouter_<tag>_windows_amd64.zip
 SHA256SUMS
 ```
 
-Each archive contains:
+The workflow and local snapshots both use `make package-current` to create a pair of binaries from the same checkout. The gateway embeds the Console and the platform embeds its own web application. Linux race tests require CGO. Cross-compilation of the shipped binaries uses CGO disabled.
+
+Each archive includes both executables, the configuration example and the operator guides.
 
 ```text
 xrouter / xrouter.exe
+xrouter-platform / xrouter-platform.exe
 README.md
 LICENSE
 config.example.json
 docs/
 examples/
+web/USAGE.md
 ```
 
 The workflow also publishes:
@@ -67,7 +76,7 @@ The workflow also publishes:
 ghcr.io/blueskyxn/xrouter:<tag>
 ```
 
-The container image is built for `linux/amd64` and `linux/arm64`, includes CA certificates for HTTPS upstream providers, and runs the gateway as a non-root user. PR CI builds the same Dockerfile without pushing so Dockerfile regressions are caught before tag-driven publication.
+The gateway image is built for `linux/amd64` and `linux/arm64`, includes CA certificates for HTTPS upstream providers, and runs as a non-root user. PR CI builds both `Dockerfile` and `platform/Dockerfile` without pushing. Build the separate Platform image with `make docker-platform`. The release workflow publishes only the gateway image.
 
 ## Version metadata
 
