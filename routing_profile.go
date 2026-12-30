@@ -215,7 +215,7 @@ func (c Config) routingProblems() []string {
 		}
 		bounded := func(name string, value, max float64) {
 			if !finiteNonnegative(value) {
-				bad("routing profile %q weights/scales must be finite and non-negative", id)
+				bad("routing profile %q %s must be finite and non-negative", id, name)
 			} else if value > max {
 				bad("routing profile %q %s=%g exceeds the supported bound %g", id, name, value, max)
 			}
@@ -239,9 +239,11 @@ func (c Config) routingProblems() []string {
 		if math.IsInf(weightSum, 0) || math.IsNaN(weightSum) {
 			bad("routing profile %q weight sum must stay finite", id)
 		}
-		if profile.Features.OutputTokens > maxProfileTokens || profile.Features.ImageTokens > maxProfileImageTokens || profile.UnboundedLoadCapacity > maxProfileCapacity || profile.SoftAffinityLoadLimit > 1 || profile.RuleMaxAdjustment > 1 {
-			bad("routing profile %q has invalid token/capacity/adjustment limits", id)
-		}
+		bounded("features.output_tokens", float64(profile.Features.OutputTokens), maxProfileTokens)
+		bounded("features.image_tokens", float64(profile.Features.ImageTokens), maxProfileImageTokens)
+		bounded("unbounded_load_capacity", float64(profile.UnboundedLoadCapacity), maxProfileCapacity)
+		bounded("soft_affinity_load_limit", profile.SoftAffinityLoadLimit, 1)
+		bounded("rule_max_adjustment", profile.RuleMaxAdjustment, 1)
 	}
 	for id, model := range c.Models {
 		if model.QualitySamples < 0 {

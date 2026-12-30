@@ -33,8 +33,18 @@ func correctnessConfig(upstream string) Config {
 }
 
 func TestCorrectnessObjectiveOverride(t *testing.T) {
-	for _, input := range []string{"body", "header"} {
-		t.Run(input, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, want string
+		named, disabled   bool
+	}{
+		{"body", "body", "cheap", false, false},
+		{"header", "header", "cheap", false, false},
+		{"named-body", "body", "cheap", true, false},
+		{"named-header", "header", "cheap", true, false},
+		{"named-no-override", "", "strong", true, false},
+		{"named-disabled", "body", "strong", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var body map[string]any
 				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -45,24 +55,33 @@ func TestCorrectnessObjectiveOverride(t *testing.T) {
 			}))
 			defer up.Close()
 			c := correctnessConfig(up.URL)
+			c.RequestOverrides.Enabled = !tc.disabled
+			if tc.named {
+				c.RoutingProfiles = map[string]RoutingProfile{
+					"expert": {Version: twoStageVersion, Weights: SmartWeights{Quality: 1}},
+				}
+				route := c.Routes["auto"]
+				route.Profile = "expert"
+				c.Routes["auto"] = route
+			}
 			s := NewServer(c)
 			body := map[string]any{"model": "auto", "messages": []any{map[string]any{"role": "user", "content": "hello"}}}
-			if input == "body" {
+			if tc.input == "body" {
 				body["xrouter"] = map[string]any{"objective": "cost"}
 			}
 			raw, _ := json.Marshal(body)
 			r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(string(raw)))
-			if input == "header" {
+			if tc.input == "header" {
 				r.Header.Set("x-xrouter-objective", "cost")
 			}
 			w := httptest.NewRecorder()
 			s.routes().ServeHTTP(w, r)
-			if w.Code != 200 || w.Header().Get("x-xrouter-target") != "cheap" {
-				t.Fatalf("cost override selected %q, status=%d: %s", w.Header().Get("x-xrouter-target"), w.Code, w.Body.String())
+			if w.Code != 200 || w.Header().Get("x-xrouter-target") != tc.want {
+				t.Fatalf("selected %q, want %q, status=%d: %s", w.Header().Get("x-xrouter-target"), tc.want, w.Code, w.Body.String())
 			}
-			if input == "body" {
+			if tc.input != "header" {
 				p, _ := StaticPlan(s.cfg, PlanRequest{ModelID: "auto", Body: body, APIKind: APIChat})
-				if p.Err != nil || p.Decision.SelectedTarget != "cheap" {
+				if p.Err != nil || p.Decision.SelectedTarget != tc.want {
 					t.Fatalf("static cost override differs: %+v", p)
 				}
 			}

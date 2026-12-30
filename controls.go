@@ -103,7 +103,8 @@ func applyControlsToRoute(route RouteConfig, c XRouterControls) RouteConfig {
 	}
 	if c.Objective != "" {
 		route.Objective = c.Objective
-		// 请求 objective 显式选择预设；不能被加载期已展开的旧权重覆盖。
+		// 请求显式选择预设，只在本次路由副本上替换命名 Profile 和原权重。
+		route.Profile = ""
 		route.Weights = defaultSmartWeights(c.Objective, SmartWeights{})
 	}
 	if c.MultiModel != "" {

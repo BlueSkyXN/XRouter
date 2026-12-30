@@ -31,6 +31,15 @@ func TestRoutingProfileBoundaries(t *testing.T) {
 		{"nan-weight", func(p *RoutingProfile) { p.Weights.Quality = math.NaN() }, true},
 		{"inf-prior", func(p *RoutingProfile) { p.PriorStrength = math.Inf(1) }, true},
 		{"negative-prior", func(p *RoutingProfile) { p.PriorStrength = -1 }, true},
+		{"negative-output-tokens", func(p *RoutingProfile) { p.Features.OutputTokens = -1 }, true},
+		{"negative-image-tokens", func(p *RoutingProfile) { p.Features.ImageTokens = -2000 }, true},
+		{"negative-capacity", func(p *RoutingProfile) { p.UnboundedLoadCapacity = -1 }, true},
+		{"negative-affinity-limit", func(p *RoutingProfile) { p.SoftAffinityLoadLimit = -0.1 }, true},
+		{"negative-rule-adjustment", func(p *RoutingProfile) { p.RuleMaxAdjustment = -0.25 }, true},
+		{"valid-upper-bounds", func(p *RoutingProfile) {
+			p.Features.OutputTokens, p.Features.ImageTokens = 1000000, 100000000
+			p.UnboundedLoadCapacity, p.SoftAffinityLoadLimit, p.RuleMaxAdjustment = 1000000, 1, 1
+		}, false},
 		{"weight-over-bound", func(p *RoutingProfile) { p.Weights.Quality = 1001 }, true},
 		{"cost-scale-over-bound", func(p *RoutingProfile) { p.CostScale = 1000001 }, true},
 		{"latency-scale-over-bound", func(p *RoutingProfile) { p.LatencyScaleMS = 86400001 }, true},
