@@ -183,6 +183,8 @@ make smoke
 
 This starts a temporary localhost gateway with a temporary `smoke-key`, checks auth gating, `/healthz`, `/v1/models`, smart-router dry-run, unknown-model rejection, and debug prefix-cache access. It does not require provider credentials and does not call upstream providers.
 
+Run `make smoke-platform` to exercise both API binaries with a local mock provider and temporary SQLite database. The check grants an application access to a published `parallel_synthesize_v2` service. It verifies that the client can read the reducer's first SSE event while the mock holds the remaining events, and that closing a stream early cancels the upstream call. The Platform usage report must link both references and the reducer to the application's request ID and published revision, including attempts with unknown usage.
+
 For real upstream calls, use non-dry-run examples only after provider keys are present and the target provider is expected to be reachable.
 
 ## Logs And Debugging

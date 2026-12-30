@@ -21,8 +21,50 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class Synthesis:
+    """参考模型分别返回独立内容，汇总模型等客户端读到首帧后才继续。"""
+    first = b'data: {"choices":[{"delta":{"content":"writer-only"}}]}\n\n'
+    tail = b'data: {"choices":[],"usage":{"total_tokens":5}}\n\ndata: [DONE]\n\n'
+
+    def __init__(self):
+        self.calls = []
+        self.references = threading.Barrier(2, timeout=3)
+        self.release = threading.Event()
+        self.disconnected = threading.Event()
+
+    def respond(self, handler, body):
+        model = body['model']
+        if model in ('mock-left', 'mock-right'):
+            # 两个参考都到达后才返回，串行派发无法通过。
+            try:
+                self.references.wait()
+            except threading.BrokenBarrierError:
+                return
+        if not body.get('stream'):
+            answer = {'choices': [{'message': {'role': 'assistant', 'content': 'answer-' + model}, 'finish_reason': 'stop'}]}
+            if model != 'mock-right':
+                answer['usage'] = {'total_tokens': 5 if model == 'mock-writer' else 3}
+            handler.wfile.write(json.dumps(answer).encode())
+            return
+        handler.wfile.write(self.first)
+        handler.wfile.flush()
+        if body['user'] == 'cancel':
+            # 上游不再发送任何字节，直接观察客户端关闭是否一路传到此连接。
+            handler.connection.settimeout(10)
+            try:
+                if not handler.connection.recv(1):
+                    self.disconnected.set()
+            except ConnectionResetError:
+                self.disconnected.set()
+            except socket.timeout:
+                pass
+        elif self.release.wait(timeout=10):
+            handler.wfile.write(self.tail)
+
+
 class Provider(BaseHTTPRequestHandler):
     calls = 0
+    lock = threading.Lock()
     expected_key = None
 
     def log_message(self, *_):
@@ -39,7 +81,11 @@ class Provider(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-        Provider.calls += 1
+        synthesis = getattr(self.server, 'synthesis', None)
+        with Provider.lock:
+            Provider.calls += 1
+            if synthesis:
+                synthesis.calls.append(body)
         if self.headers.get('Authorization') != 'Bearer ' + Provider.expected_key:
             self.send_error(401, 'unexpected credential version')
             return
@@ -47,7 +93,9 @@ class Provider(BaseHTTPRequestHandler):
         stream = body.get('stream', False)
         self.send_header('Content-Type', 'text/event-stream' if stream else 'application/json')
         self.end_headers()
-        if self.path == '/v1/responses':
+        if synthesis and self.path == '/v1/chat/completions':
+            synthesis.respond(self, body)
+        elif self.path == '/v1/responses':
             outcome = body.get('metadata', {}).get('fixture_outcome', 'completed')
             response = {'id': 'resp_mock', 'object': 'response', 'status': outcome, 'output': []}
             if outcome != 'failed':
@@ -111,6 +159,103 @@ def check_embedded_ui(base, prefix='/'):
             mime = res.headers.get_content_type()
             expected = {'text/css'} if path.endswith('.css') else {'text/javascript', 'application/javascript'}
             assert res.status == 200 and mime in expected and res.read(1), (path, mime)
+
+
+def check_synthesis(mock, api, platform, key, team, app, revision):
+    manifest = api('/api/runtime/export')
+    targets = []
+    for name in ('left', 'right', 'writer', 'backup'):
+        manifest['models'][name] = {'capabilities': {'chat': True}, 'quality': 0.5}
+        targets.append('t-' + name)
+        manifest['targets']['t-' + name] = {'model': name, 'account': 'mock', 'upstream_model': 'mock-' + name, 'protocol': 'chat'}
+    manifest['routes']['compose'] = {'type': 'mov', 'flow': 'parallel_synthesize_v2', 'references': ['t-left', 't-right'],
+                                     'aggregator': 't-writer', 'fallbacks': ['t-backup'], 'parallelism': 2}
+    api('/api/services', 'POST', {'id': 'synthesis', 'name': 'Synthesis', 'route_id': 'compose', 'targets': targets, 'max_calls': 4}, 201)
+    api('/api/grants', 'POST', {'team_id': team, 'service_id': 'synthesis'}, 204)
+    release = api('/api/publish', 'POST', {'manifest': manifest, 'expected_revision': revision})
+    assert release['status'] == 'active' and release['revision'] != revision
+    assert api('/api/runtime')['revision_id'] == release['revision']
+    path = '/v1/chat/completions'
+    payload = {'model': 'synthesis', 'messages': [{'role': 'user', 'content': 'synthesis-question'}]}
+    opener = urllib.request.build_opener()
+    calls_before = Provider.calls
+    status, _ = call(opener, platform, path, 'POST', payload, key)
+    assert status == 403 and Provider.calls == calls_before, 'team grant alone dispatched synthesis'
+    api('/api/grants', 'POST', {'app_id': app, 'service_id': 'synthesis'}, 204)
+
+    mock.synthesis = fixture = Synthesis()
+    request_ids = {}
+    for mode in ('plain', 'cancel', 'stream'):
+        body = dict(payload, user=mode, stream=mode != 'plain')
+        if body['stream']:
+            body['stream_options'] = {'include_usage': True}
+        req = urllib.request.Request(platform + path, data=json.dumps(body).encode(),
+                                     headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'})
+        with opener.open(req, timeout=5) as res:
+            assert res.status == 200 and res.headers['X-XRouter-Target'] == 't-writer'
+            request_id = res.headers.get('X-Request-ID')
+            assert request_id and request_id not in request_ids
+            request_ids[request_id] = mode
+            if mode == 'plain':
+                assert json.load(res)['choices'][0]['message']['content'] == 'answer-mock-writer'
+            else:
+                assert res.headers.get_content_type() == 'text/event-stream'
+                assert res.read(len(fixture.first)) == fixture.first, 'missing live reducer event'
+                if mode == 'stream':
+                    fixture.release.set()
+                    assert res.read() == fixture.tail, 'unexpected writer or incomplete SSE'
+                else:
+                    assert not fixture.disconnected.is_set(), 'reducer closed before client cancellation'
+        if mode == 'cancel':
+            assert fixture.disconnected.wait(timeout=5), 'downstream cancellation did not reach reducer'
+
+        calls = [b for b in fixture.calls if b['user'] == mode]
+        assert sorted(b['model'] for b in calls) == ['mock-left', 'mock-right', 'mock-writer']
+        for b in calls:
+            writer = b['model'] == 'mock-writer'
+            assert b.get('stream', False) == (writer and mode != 'plain')
+            assert b.get('stream_options') == (body.get('stream_options') if writer else None)
+            messages = json.dumps(b['messages'])
+            assert 'synthesis-question' in messages
+            for ref in ('answer-mock-left', 'answer-mock-right'):
+                assert (ref in messages) == writer, 'wrong reference input to synthesis'
+    check_synthesis_usage(api, app, release['revision'], request_ids)
+    assert Provider.calls == calls_before + 9 and len(fixture.calls) == 9, 'synthesis was replayed or skipped'
+    del mock.synthesis
+    print('platform synthesis passed: 3 requests, 9 attempts / 19 known tokens / 4 unknown, live reducer SSE and downstream cancellation')
+    return release['revision']
+
+
+def check_synthesis_usage(api, app, revision, request_ids):
+    for _ in range(100):
+        usage = api('/api/usage?service_id=synthesis&app_id=' + app)
+        summary = usage['summary'][0]
+        if summary['attempts'] >= 9 and not summary['pending_attempts']:
+            break
+        time.sleep(0.05)
+    assert summary['attempts'] == 9 and summary['pending_attempts'] == 0, summary
+    assert summary['known_tokens'] == 19 and summary['unknown_attempts'] == 4, summary
+    assert len({row['attempt_id'] for row in usage['data']}) == 9
+    plans = set()
+    for request_id, mode in request_ids.items():
+        rows = [row for row in usage['data'] if row['request_id'] == request_id]
+        assert len(rows) == 3, (mode, 'missing or extra attempts')
+        records = [json.loads(row['record']) for row in rows]
+        plan_id = records[0]['plan_id']
+        assert plan_id and plan_id not in plans
+        plans.add(plan_id)
+        expected = {'t-left': ('ref_0', 3), 't-right': ('ref_1', None), 't-writer': ('aggregate', None if mode == 'cancel' else 5)}
+        assert {record['target_id'] for record in records} == set(expected)
+        for row, record in zip(rows, records):
+            node, tokens = expected[record['target_id']]
+            phase = 'failed' if mode == 'cancel' and node == 'aggregate' else 'completed'
+            assert record['request_id'] == request_id and record['attempt_id'] == row['attempt_id']
+            assert record['app_id'] == row['app_id'] == app and record['service_id'] == row['service_id'] == 'synthesis'
+            assert record['plan_id'] == plan_id and record['node_id'] == node and record['runtime_revision'] == revision
+            assert record['account_id'] == record['provider_id'] == 'mock'
+            assert record['status'] == 200 and record['phase'] == row['phase'] == phase
+            assert record.get('total_tokens') == row['total_tokens'] == tokens
+            assert record['usage_state'] == row['usage_state'] == ('unknown' if tokens is None else 'known')
 
 
 def main():
@@ -313,6 +458,12 @@ def main():
                 assert sorted(r['response_status'] for r in records) == ['completed', 'completed', 'failed', 'incomplete']
                 assert all(r['status'] == 200 and r['phase'] == 'completed' and r['runtime_revision'] == first_revision for r in records), 'HTTP and generation outcomes or revisions were conflated'
                 assert all('fixture_outcome' not in row['record'] for row in usage['data']), 'ordinary call content entered journal'
+                assert Provider.calls == 11, 'response outcome replayed inference'
+                first_revision = check_synthesis(mock, api, platform, key, team, app, first_revision)
+                usage = api('/api/usage')
+                summary = usage['summary'][0]
+                assert summary['attempts'] == 20 and summary['known_tokens'] == 89 and summary['unknown_attempts'] == 5, summary
+                assert usage['ingestion']['cursors'][0]['committed_sequence'] == 40
                 temporary_key = api('/api/keys', 'POST', {'name': 'revoke-smoke', 'app_id': app}, 201)
                 api('/api/keys/' + temporary_key['id'], 'DELETE', expected=204)
                 status, _ = call(opener, platform, '/v1/models', key=temporary_key['key'])
@@ -324,8 +475,8 @@ def main():
                 assert len(audit) == 4 and {row['outcome'] for row in audit} == {'intent', 'completed'}, 'secret audit lifecycle missing'
                 serialized_audit = json.dumps(api('/api/audit')['data'])
                 assert all(secret_value not in serialized_audit for secret_value in (first_secret, second_secret, key)), 'audit leaked credential'
-                assert Provider.calls == 11, 'response outcome or management query replayed inference'
-                print('platform non-live integration smoke passed: drafts, publish, discovery, explicit test, grants, chat, SSE, Responses shim/native, rotation, rollback, restart, receipt recovery / late-submit fence / legacy unknown, 11 attempts / 70 known tokens / 1 unknown, native completed/failed/incomplete, saved UTC timezone, stable usage pagination / filtering / cursors, revoke, disable, audited management')
+                assert Provider.calls == 20, 'management query replayed inference'
+                print('platform non-live integration smoke passed: drafts, publish, discovery, explicit test, grants, chat, SSE, Responses shim/native, rotation, rollback, restart, receipt recovery / late-submit fence / legacy unknown, 20 attempts / 89 known tokens / 5 unknown, native completed/failed/incomplete, saved UTC timezone, stable usage pagination / filtering / cursors, revoke, disable, audited management')
                 if '--serve' in sys.argv:
                     api('/api/teams/' + team, 'PATCH', {'enabled': True}, 204)
                     with sqlite3.connect(env['PLATFORM_DB']) as fixture:
