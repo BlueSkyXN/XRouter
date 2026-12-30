@@ -440,7 +440,13 @@ func (a *AdminAPI) handleValidate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result := a.server.compiler.Compile(body, "validation")
+	// Platform 提交的草稿可能来自迁移前的目录。发布时由当前 Core
+	// 提供启动设置，校验凭据也必须在同一目录中查找，不能改写原草稿。
+	stateDir := ""
+	if cfg := a.server.runtime().Config; cfg.Mode == "managed" && keyMatches(bearerToken(r), a.platformKeys) {
+		stateDir = cfg.Server.StateDir
+	}
+	result := a.server.compiler.compile(body, "validation", stateDir)
 
 	response := map[string]any{
 		"valid":    result.Err == nil,

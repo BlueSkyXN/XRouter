@@ -220,6 +220,8 @@ summary 覆盖整个筛选范围，不受分页影响；已知总量、估算总
 失败/不完整生成中可确认的 Token 仍计入已知用量。该可选字段在新 Core/Platform 中同时支持；
 旧版 Platform 的严格解析器会拒绝新增的事件字段。升级时先暂停新输入并按[成套回迁](RESTORE.md)保留可回退的配套状态，再升级 Platform 与 Core。若需要分开替换，先准备新版 Platform，确认归集兼容后再启用新版 Core。核对生产者标识、游标、运行版本和未确认事件后恢复请求。
 
+回迁时，历史草稿仍保留保存当时的路径。托管 Core 校验 Platform 的发布内容时使用本次启动的状态目录查找凭据；直接用普通 Admin 身份校验完整启动文件时仍检查文件指定的目录。校验不会把新路径写回草稿。
+
 归集校验 xrouter.call.v1 的版本、producer、连续序号、确定 event_id、身份、work_class、
 阶段及用量类型；不接受任意内容字段。同序号重读必须与原记录规范 JSON 一致，否则报冲突。
 尝试只允许 started→completed/failed/interrupted，终态不能更换应用/服务/资源/revision，

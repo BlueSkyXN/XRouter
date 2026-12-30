@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """在临时目录成套备份并回迁两个本地进程。无外部数据、路径或服务参数。"""
 from contextlib import closing
+import copy
 import hashlib
 import importlib.util
 import json
@@ -70,6 +71,15 @@ def run(f, root):
     first_value = f.provider.key
     manifest = f.api('/api/runtime/export')
     first_ref = manifest['accounts']['mock']['credential_ref']
+    # 在版本 A 留下一个真实变更，迁移并回滚至 A 后仍应能发布原稿。
+    pending_manifest = copy.deepcopy(manifest)
+    pending_manifest['models']['mock']['quality'] = 0.65
+    draft = f.api('/api/drafts', 'POST', {'manifest': pending_manifest, 'base_revision': f.revision})
+    draft_path = '/api/drafts/' + draft['id']
+    original = f.api(draft_path)
+    ref = {'draft_version': draft['version'], 'expected_revision': f.revision}
+    checked = f.api(draft_path + '/validate', 'POST', ref)
+    assert checked['valid'] and 'rev_' + checked['revision_digest'][:12] != f.revision
     f.call('first').finish(success=True)
     f.caught_up(2)
     # 留一个真实的早期快照，验证它不能配合稍后生成的 Core 状态使用。
@@ -173,8 +183,30 @@ def run(f, root):
         assert db.execute('SELECT count(*) FROM call_events').fetchone() == (10,)
         assert db.execute("SELECT total_tokens FROM attempts WHERE usage_state='unknown'").fetchall() == [(None,), (None,)]
     assert f.provider.count() == 5 and all(n == 1 for n in f.provider.calls.values())
+    # 旧目录已经离线。编辑态和草稿校验均应从新目录解析同一个凭据版本。
+    assert f.api(draft_path) == original
+    rechecked = f.api(draft_path + '/validate', 'POST', ref)
+    assert rechecked['valid'], 'relocated draft rejected'
+    assert rechecked['revision_digest'] == checked['revision_digest']
+    edited = f.api('/api/validate', 'POST', original['manifest'])
+    assert edited['valid'] and edited['revision_digest'] == checked['revision_digest']
+    # 普通管理员仍可按完整文件检查拟在其他目录启动的配置。
+    status, standalone = recovery.helpers.call(
+        f.opener, f.admin, '/admin/v1/validate', 'POST', original['manifest'], f.env['RECOVERY_ADMIN']
+    )
+    assert status == 200 and not standalone['valid']
+    f.api(draft_path + '/validate', 'POST', dict(ref, draft_version=draft['version'] + 1), 409)
+    invalid = copy.deepcopy(original['manifest'])
+    invalid['accounts']['mock']['credential_ref'] = {'secret': 'unavailable'}
+    assert not f.api('/api/validate', 'POST', invalid)['valid']
+    published = f.api('/api/publish', 'POST', dict(ref, draft_id=draft['id']))
+    assert published['status'] == 'active' and published['revision'] == 'rev_' + checked['revision_digest'][:12]
+    exported = f.api('/api/runtime/export')
+    assert exported['server']['state_dir'] == str(restored / 'core')
+    assert exported['models']['mock']['quality'] == 0.65 and exported['accounts']['mock']['credential_ref'] == first_ref
+    assert f.api(draft_path) == original and f.provider.count() == 5
     assert not source.exists() and checksums(backup) == digest
-    print('restore smoke passed: 5 attempts / 21 known tokens / 2 unknown / 10 events; WAL, receipts, credential rollback, no replay')
+    print('restore smoke passed: 5 attempts / 21 known tokens / 2 unknown / 10 events; WAL, receipts, credential rollback, relocated draft, no replay')
 
 
 def main():

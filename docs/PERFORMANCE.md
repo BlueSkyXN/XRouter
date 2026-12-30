@@ -16,7 +16,7 @@ go test -run '^TestStreamRaceCancelResources$' -v -cpu=4 -count=10 .
 | `Compile` | 从已生成的内存 JSON 调用 `ManifestCompiler.Compile`，包括严格解码、校验、资源解析、摘要与快照生成。排除输入构造和文件读取。 |
 | `Analyze` | 仅对固定消息调用 `analyzeTwoStage`。特征提取不遍历候选目录。 |
 | `Plan` | 复用已分析的特征，调用 `planTwoStageAnalyzed` 和 `CompileResolvedPlan`，包括观测快照、筛选、评分、排序与执行计划生成。 |
-| `SelectDeployment` | 在预建计划的首个模型节点调用 `selectAutoDeployment`。包含全目录运行观测刷新和节点内的部署选择，截止到申请租约之前。 |
+| `SelectDeployment` | 在预建计划的首个模型节点调用 `selectAutoDeployment`。只刷新该节点剩余候选及相关账号的运行观测，再选择部署，截止到申请租约之前。规划仍保留全目录快照。 |
 
 `BenchmarkTwoStagePlanScale` 保留双账号、两级优先级的在线 `resolve` 测量，包含特征分析和排序，止于路由决策。`TestStaticPlanScalePerformance` 单独检查完整的 `StaticPlan`，包括重建运行目录和生成解释。两者与表中各阶段的计时范围有重叠。
 

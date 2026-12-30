@@ -83,8 +83,8 @@ func (mc *ManifestCompiler) compile(data []byte, sourcePath, restoredStateDir st
 	}
 
 	// Step 4: Resolve References
-	// 仅在读取或复核持久版本时使用当前状态目录。旧文件可能仍记着备份前的路径；
-	// state_dir 属于启动设置，不参与版本摘要，普通发布仍按输入校验。
+	// 回迁后的持久版本和 Platform 草稿可能仍保存旧路径。
+	// state_dir 由进程启动时确定，不参与版本摘要；普通文件编译仍按输入校验。
 	if restoredStateDir != "" {
 		cfg.Server.StateDir = restoredStateDir
 	}
