@@ -62,7 +62,7 @@ New Platform fields:
 
   Service definitions carry the versioned per-request budget: `max_calls` (required), `max_parallel`, `max_probe_calls`, `max_background_calls`, `deadline_ms` (0..600000; the deadline starts before admission, so queue waiting consumes it, and expiry maps to 504), `max_intermediate_bytes` (0..1GiB; cumulative response bytes across all attempts of the request, enforced as a hard per-read cap — an upstream response that would push the request over the remaining budget fails the attempt with an intermediate-space error instead of being buffered and returned, while a committed stream is forwarded incrementally and only bounded telemetry is retained), and `max_request_cost_milli` (optional per-request cost cap in price-currency milli-units; when set, dispatch is refused while pricing is unknown or in a mismatched currency, and missing usage keeps the conservative reservation instead of refunding it — settlement recognizes Chat `prompt_tokens/completion_tokens` and Responses `input_tokens/output_tokens` usage). `max_probe_calls` bounds only the `probe` work class — router-Judge style probes; flow critics and race escalations are `enhancement` work bounded by the cumulative `max_calls`, never by the probe cap. A signed request cannot enlarge any of these; the service definition is the ceiling.
 
-  New-generation v2 flow semantics: `parallel_synthesize_v2` requires all references to succeed unless an explicit `quorum` is configured (the reducer receives only successful reference text); `map_reduce_specialists_v2` performs a real structured split (2..`max_subtasks` subtasks, default 4, bound 8; duplicates/empty/over-bound splits fail with zero map dispatch; every map receives a distinct subtask input and the single reducer sees stable ID-ordered outputs); `parallel_judge_select_v2` shows the judge anonymized stable candidate letters and falls back to the configured base ranking on low confidence, noise, or unknown picks (recorded as `judge_degraded:*` metadata); `best_of_n_v2` samples `sample_min` (default 3), appends batches of two up to `sample_max` (default 5, bound 16) until a strict majority of normalized answers exists, otherwise aggregates explicitly; `propose_critique_revise_v2` requires every critic to return structured `issues` (a failed critic fails the flow, it is never "no concerns"); `serial_chain_relay_v2` keeps per-stage accounting with distinct stage IDs (the same target may appear in several stages and is billed per stage); `verify_then_escalate_v2` uses a strict pass/fail/abstain verdict where anything other than `pass` escalates and a crashed verifier never counts as a pass; `cascade_budget_v2` retries each stage fresh (a rejected earlier answer is not injected into the next stage) and fails when no stage produces an acceptable result; `hedged_race_v1` dispatches one primary attempt and starts backups after `hedge_threshold_ms` (a non-streaming primary failure may start them sooner), with the first acceptable response winning; `judge_after_race_v1` lets the judge re-pick among successful race candidates as one enhancement probe and falls back to the race ranking on low confidence; `dual_path_tool_acting_v2` keeps the actor as the only tool owner — observers and shadows run posthoc with `tools` stripped. Non-streaming Race winners carry a three-state `guard` verdict (`pass`/`unknown`/`fail`) in `xrouter.race`; `unknown` (missing usage evidence) never silently passes over a known-good candidate.
+  New-generation v2 flow semantics: `parallel_synthesize_v2` requires all references to succeed unless an explicit `quorum` is configured (the reducer receives only successful reference text); `map_reduce_specialists_v2` performs a real structured split (2..`max_subtasks` subtasks, default 4, bound 8; duplicates/empty/over-bound splits fail with zero map dispatch; every map receives a distinct subtask input and the single reducer sees stable ID-ordered outputs); `parallel_judge_select_v2` shows the judge anonymized stable candidate letters and falls back to the configured base ranking on low confidence, noise, or unknown picks (recorded as `judge_degraded:*` metadata); `best_of_n_v2` samples `sample_min` (default 3), appends batches of two up to `sample_max` (default 5, bound 16) until a strict majority of normalized answers exists, otherwise aggregates explicitly; `propose_critique_revise_v2` requires every critic to return structured `issues` (a failed critic fails the flow, it is never "no concerns"); `serial_chain_relay_v2` keeps per-stage accounting with distinct stage IDs (the same target may appear in several stages and is billed per stage); `verify_then_escalate_v2` uses a strict pass/fail/abstain verdict where anything other than `pass` escalates and a crashed verifier never counts as a pass; `cascade_budget_v2` retries each stage fresh (a rejected earlier answer is not injected into the next stage) and fails when no stage produces an acceptable result; `hedged_race_v1` dispatches one primary attempt and starts backups only after `hedge_threshold_ms` when a dispatch slot is available, including when the primary fails early, with the first acceptable response winning; `judge_after_race_v1` lets the judge re-pick among successful race candidates as one enhancement probe and falls back to the race ranking on low confidence; `dual_path_tool_acting_v2` keeps the actor as the only tool owner — observers and shadows run posthoc with `tools` stripped. Non-streaming Race winners carry a three-state `guard` verdict (`pass`/`unknown`/`fail`) in `xrouter.race`; `unknown` (missing usage evidence) never silently passes over a known-good candidate.
 - `console`: `{enabled, password_env}`; served on the Admin listener at `/console/`.
 - `journal`: `{enabled, max_bytes}`; managed mode always enables it and requires state_dir. Default cap: 64 MiB.
 
@@ -208,14 +208,14 @@ An account binds a provider to a specific endpoint with credentials and capacity
 |---|---|
 | `provider` | Reference to a provider ID. |
 | `base_url` | Account-specific endpoint URL. |
-| `credential_ref` | Credential source: `env`, `value`, or `file` (exactly one). |
+| `credential_ref` | Set one source. Use `env` for an environment variable or `secret` for a version in Core's SecretStore. An inline `value` is limited to local startup configurations. Platform drafts reject it. `file` is unsupported. |
 | `headers` | Static headers forwarded to the upstream. |
 | `priority` | Higher priority accounts are preferred (default 100). |
 | `weight` | Weight for same-priority selection (default 100). |
 | `max_inflight` | Concurrent request limit for this account. |
-| `rpm` / `tpm` | Rate limits (optional, Phase 5 Scheduler). |
+| `rpm` / `tpm` | Optional account limits in a fixed 60-second window. |
 | `enabled` | Account enabled status (default true). |
-| `failure_domain` | Reserved grouping metadata. It does not currently enforce cross-domain placement or failover. |
+| `failure_domain` | Default failure domain for this account's deployments. Auto retries prefer a different domain within the highest available priority tier. |
 
 Disabling an account removes its targets from executable choices. Configured Direct/Auto targets, candidates and fallbacks backed by that account are skipped without invalidating other usable choices; a disabled Direct primary can use its remaining configured fallback. An all-disabled route still fails, and explicitly requesting a disabled target (including a request override) remains an error. Missing target references are not silently ignored. Required-role validation for MoA/MoV is unchanged.
 
@@ -288,7 +288,7 @@ A target binds a model to an account, creating an executable deployment unit.
 | `tags` | Tags for keyword rule matching. |
 | `extra_body` | Provider-specific request extensions. |
 | `max_inflight` | Target-level concurrency override. |
-| `failure_domain` | Target-level grouping metadata; cross-domain placement is not implemented. |
+| `failure_domain` | Overrides the account domain for this deployment. If neither is set, the account ID identifies the domain. |
 
 Target scores (quality, reliability, latency, cache_support_score) are inherited from the model. Pricing is specified at the target level.
 
@@ -296,7 +296,7 @@ Target scores (quality, reliability, latency, cache_support_score) are inherited
 
 ## Pools
 
-A pool groups models or targets for collective routing. **Phase 0: pools are validated but not yet consumed by routes (Phase 4).**
+Auto routes may reference a `model_pool` through `model_pool`. Each member model can use `deployment_pool` to restrict selection to its own `target_pool`. Eligibility and retries stay within these bounds. Account replicas contribute a single logical model to the ranking.
 
 ```json
 "pools": {
@@ -316,7 +316,7 @@ A pool groups models or targets for collective routing. **Phase 0: pools are val
 | `kind` | Pool type: `model_pool` or `target_pool`. |
 | `models` | Model IDs for `model_pool`. |
 | `targets` | Target IDs for `target_pool`. |
-| `fallback_order` | Ordered fallback list (optional). |
+| `fallback_order` | An optional list of pool members. The compiler checks membership. Runtime priority and retry selection use the route and eligible deployments. |
 
 ## Routing defaults
 

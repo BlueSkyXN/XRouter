@@ -1,17 +1,47 @@
-# Platform 开发实施状态
+# Core、Console 与 Platform 的功能和验证范围
 
-对应用户批准的 TASK-01–TASK-24，源码基线为 `9b8857d`。当前并非完整产品交付。
+运行 `make check-product` 可以验证两个 Go 模块、两套页面、前端单元测试和本机多进程演练。它使用合成账号、本地上游和临时数据库。浏览器交互、跨平台归档、容器、云端检查、真实模型和部署分别验收。
 
-| 里程碑 | 当前状态 | 已有结果 | 待完成 |
-|---|---|---|---|
-| M0 / 01–02 | 部分 | 版本化 JSON、托管/凭据/事件接口；能力清单与服务发布门禁；独立 Go module、React 双构建、开发卡片 | 完整 Profile/Budget schema、接口规范；旧算法替换随 M2/M3 完成 |
-| M1 / 03–09 | 当前 Direct 首版范围本地总验收通过 | 凭据在途热换/失败/回滚/重启/引用损坏、签名/范围、持久日志与归集故障、角色权限/审计、授权/Key/软配额、持久组织时区、Chat/native/shim/SSE、发布与回执恢复、多级并发、发现/测试；Console 独立管理；真实 SIGKILL/ACK 断点/日志容量和排空演练 | 这是 M1 当前契约的本地验收，不是整体目标完成；资源编辑主要使用 JSON，完整表单归 M4；新算法子调用需随 M2/M3 接线重验；成套备份回迁、物理存储故障、制品发布仍归 M5 |
-| M2 / 10–14 | 主体接通（2026-09-13 外部复查缺陷已修） | 两阶段路由/Pool/P2C/半开探针/新评分/激活/执行器/成本预算接通；错误路径修复：TPM 早退归还探针、auto 耗尽保留真实上游状态、成本结算双协议 usage、中间字节读路径硬上限 | 成本/预算数值默认待人工审定；内存维度性能测量 |
-| M3 / 15–19 | 新版实现 + 统一计划收口；流式未做 | 全部 v2 Flow/Race/Guard 三态/hedged/Judge-after-race 实现；11 个放行 flow 的静态计划分支补齐（门禁与 planner 一致）；abstain 无法升级显式失败 | flow 流式（F01 reducer 实时流式、TASK-18 唯一流式 writer）在入口统一拒绝，未实现；TASK-19 静态扩展接口 |
-| M4 / 20–22 | 初版 UI，未完成 | 概览、资源/服务、授权、Key、周期用量、Core 实际尝试检索、JSON 发布与回执核实、Plan | 完整算法表单、持久 TypedPlan/阶段时间线、批量评测、版本对比及完整 UI 自动化 |
-| M5 / 23–24 | 本地构建与恢复测试子集 | 带 UI 双制品进默认包（package-current/release.yml 均 -tags webui）、Core/Platform mock 集成、同目录进程强杀恢复与有界排空；docker-platform 上下文已修正 | Docker 实测（本机无 daemon）、成套备份回迁（加密凭据+持久日志+Platform 游标联合链路）、远端 CI/发布验收 |
+## 功能与核对入口
 
-## 验证证据
+| 任务 | 实现行为 | 检查入口与边界 |
+|---|---|---|
+| 01 配置与契约 | `xrouter/v1` 编译为运行快照，服务能力按实际路由及其可用角色检查 | `manifest_test.go`、`routing_profile_test.go`、`GET /admin/v1/capabilities`。只接受当前支持的配置字段 |
+| 02 工程入口 | Core、Platform、Web 可以分别检查。产品与发布预检都运行前端单测 | `make test`、`make test-platform`、`make test-web`、`make check-product` |
+| 03 凭据 | 上游可以引用环境变量或不可变的凭据版本，运行中的请求继续用原快照 | `secrets_test.go`、`scripts/smoke-console.py`。请备份匹配的主密钥与状态目录 |
+| 04 服务范围 | 托管模式由 Platform 负责用户、应用和服务授权，Core 检查服务范围和实际部署 | `platform/permissions_test.go`、`platform/inference_protocol_test.go`。托管 Console 不提供发布入口 |
+| 05 调用日志 | 实际尝试有开始和终态记录，消费游标与确认顺序支持中断后续办 | `journal_recovery_test.go`、`platform/collector_test.go`、`make smoke-recovery` |
+| 06 组织和账号 | 本地登录，按平台管理员、团队管理员、成员区分操作范围 | [角色与应用操作](../web/USAGE.md)、`platform/audit_test.go`。单实例 SQLite |
+| 07 配置发布 | 草稿校验与发布核对相同版本及基线。并发修改返回冲突，待核实操作可查询回执 | `platform/service_budget_test.go`、`platform/release_recovery_test.go`。直接校验未保存的编辑使用当前服务目录 |
+| 08 平台推理 | Chat、原生 Responses、受限协议转换、SSE 和取消。按应用归集已知与未知用量 | `scripts/smoke-platform.py`、`platform/usage_test.go`。月配额按已归集值判断，未结算请求会产生时间差 |
+| 09 独立 Console | 在 Core 管理端查看资源、试算、发布、核对前驱、回滚和追踪尝试 | `make smoke-console` 不需要 Platform 或平台数据库 |
+| 10 选模 | 按协议、能力、上下文、输出上限和允许的池过滤部署，同一模型的副本只占一个候选位置 | `two_stage_test.go`、`deployment_limits_test.go`。筛选考虑部署默认参数及客户端覆盖 |
+| 11 选择部署 | 优先在最高可用层选择，同层重试优先跨故障域。冷却结束后只允许一个半开探针 | `deployment_health_test.go`、`deployment_runtime_test.go`。普通请求晚返回不会替另一个探针结算 |
+| 12 排名与探测 | 以合格模型为单位排名。Judge 可按阈值探测，停用、失败或置信度不足时保留基础排序 | `router_judge_scope_test.go`、`judge_preview_test.go`。静态 Plan 零调用，Admin Preview 可能产生一次上游探测 |
+| 13 请求预算 | 总调用、并发、探测、后台、截止时间和累计中间响应字节分别约束 | `dispatch_budget_test.go`、`budget_bytes_test.go`。上游在写出前超时与已开始的流分别处理 |
+| 14 成本与亲和 | 按请求预留费用，未知用量保留预留额。可选 Judge 需要为主答保留额度。账号和应用范围内使用亲和证据 | `budget_cost_test.go`、`router_judge_cost_test.go`、`affinity_replay_test.go`。真实上游若超过估算，已有费用无法撤销 |
+| 15 汇总与拆分 | `parallel_synthesize_v2` 按成功数汇总；`map_reduce_specialists_v2` 先生成不同子任务，再交单一汇总者 | `flow_synthesize_test.go`、`flow_stream_test.go`。旧版 map-reduce 仍使用并行汇总路径 |
+| 16 择优 | 匿名候选评判，低置信时回到可用的基础选择。Best-of-N 默认先采 3 个，再按需补 2 个 | [策略说明](STRATEGIES.md)。固定种子和相同温度可能生成相同回答，一致性无法证明正确性 |
+| 17 顺序执行 | 提议、批评、修订，串行接力，验证和升级，按预算逐级尝试 | `flow_sequence_test.go`。同一 Target 可以承担不同阶段，验证失败或弃权不能标为通过 |
+| 18 竞速与流 | 延迟竞速等待阈值和空闲名额。选定输出者后取消落败尝试，已经发出的流不会拼接另一个模型 | `flow_stream_race_test.go`、`hedge_runtime_test.go`。需完整比较的流程要求非流式 |
+| 19 旁路 | Actor 独占工具调用，Observer 和 Shadow 计入用量。主流报错后不启动成功旁路 | `flow_observer_test.go`、`journal_plan_test.go`。旁路失败不改主答 |
+| 20 策略操作 | Console 提供资源表单与高级 JSON、策略配置、计划和前驱差异 | `web/tests/console.browser.js`。表单与 JSON 使用同一份配置 |
+| 21 团队操作 | 用户、项目、服务目录、授权、Key、额度和尝试回查 | `web/tests/platform.browser.js`、[界面指南](../web/USAGE.md)。浏览器测试与后端权限测试分别执行 |
+| 22 批量评测 | 按输入集和版本比较文本回答、实际尝试及用量。历史或归属不明的旧运行单列 | [批量评测](EVALUATIONS.md)、`web/tests/evaluations.py`。显式执行需要应用授权和用量确认 |
+| 23 制品与恢复 | 同一源码构建 Core 与 Platform，分别嵌入页面。配套状态可迁至新目录，复核游标及回滚 | [成套回迁](RESTORE.md)、`make smoke-restore`。升级时配套更新两个进程，旧归集器可能拒绝新增字段 |
+| 24 发布准备 | 五个系统与架构组合，每包包含两个程序及操作说明。校验和按归档生成 | [测试与 CI](TESTING_AND_CI.md)、[性能基准](PERFORMANCE.md)、[发布说明](RELEASING.md)。本地打包不会发布版本或镜像 |
+
+## 使用限制
+
+- 发布模型服务时，仅使用 Core 实际放行的 `direct_v1`、`auto_v1` 和 `mov_v2` 组合。独立路由与可发布的托管服务分别检查。
+- 独立 Auto 的多模型设置请按[配置说明](CONFIGURATION.md)选择。使用已实现模式并核对计划，不能依靠设计稿中的预留选项触发额外调用。
+- 如需判断真实模型质量或实际成本，需另行选定样本、模型和费用范围。构建包也不能替代目标机器上的运行验证。
+
+## 历史实施记录
+
+以下按原轮次保存起点、反例及当时的验收结果。各条“当前”“待做”均指该次记录的版本。查询现行行为请使用上表与对应接口文档。
+
+### 早期基础闭环
 
 - 基础闭环轮次 `make check-product` 完整通过，覆盖 Core / Platform / Web / mock 集成；`actionlint`、`git diff --check`、格式检查、版本命令和 Core-only `scripts/smoke-local.sh` 通过。后续发布回执变更的验证单列如下，不用历史整体验证自动覆盖新修改。
 - 根模块 `go test ./...`、`go test -race -count=1 ./...`。
@@ -22,7 +52,7 @@
 - 浏览器验证使用临时 mock：登录、草稿保存/发布、非法 JSON、发现模型、显式测试确认/结果、Key 空态/选择/回收确认、375px 窄屏和托管 Console 禁用写入。发现并修复 React 19 下静态确认弹窗不显示的问题，改用组件树内的 Ant Design App API。浏览器人工检查不是完整 UI 自动化。
 - 未自动更新 Golden 掩盖差异；未创建 commit/tag/Release，未部署生产或调用真实 provider。
 
-## 接续顺序
+### 当时的接续顺序
 
 ### 2026-09-12：能力发布门禁与持久操作回执
 

@@ -23,11 +23,11 @@
 | Provider | 用哪种上游接口？ | 声明协议/适配器类型。 | 声明一个适配器名称，不代表所有厂商原生 API 已实现。 |
 | Account | 从哪个地址、凭据和额度访问？ | Provider + base URL + credential reference + 限额。 | 不等于逻辑模型；账号失败不应自动认定模型质量低。 |
 | Model | 模型能做什么、先验如何？ | 能力、上下文、质量、可靠性、时延先验。 | 声明 context 或质量向量不等于已参与所有路由筛选。 |
-| Target | 一次请求最终发往哪里？ | Model + Account + upstream model + 协议/能力覆盖。 | 当前自动路由主要直接比较 Target。 |
-| Pool | 哪些部署可替换？ | 有配置对象及设计定义。 | 当前还不是完整执行中的两阶段部署池选择器。 |
+| Target | 一次请求最终发往哪里？ | Model、Account、上游模型和协议能力的绑定。 | 不同部署可以服务同一个逻辑模型。 |
+| Pool | 哪些部署可替换？ | 模型池约束选模范围，部署池约束账号及部署范围。 | 备用选择也必须服从池范围。 |
 | Route | 客户端 model ID 代表什么策略？ | direct / auto / moa / mov / passthrough。 | Route ID 是入口，不必等于上游模型名称。 |
 
-例子：逻辑 Model `writer` 可以有 `writer-a` 和 `writer-b` 两个 Target，各自绑定不同 Account。完整目标先判断要不要用 `writer`，再选可用部署；当前自动路由可能把这两个 Target 和其他模型的 Target 一起评分。
+例如，逻辑模型 `writer` 有 `writer-a` 和 `writer-b` 两个 Target，各自绑定不同账号。两阶段路由只给 `writer` 一个模型候选位置。选定模型后，再比较可用部署的优先级、负载和运行观测。
 
 ## 3. 当前请求主路径
 
@@ -43,7 +43,7 @@
           ▼
 统一 resolver ──► 固定直连 / 显式 passthrough
           │
-          ├────► auto：激活判断 → 候选筛选/评分 → 选定目标序列
+          ├────► auto：硬筛选 → 模型排名与激活判断 → 执行时选择部署
           │
           └────► MoA / MoV / Race：显式策略函数
                               │

@@ -218,7 +218,7 @@ summary 覆盖整个筛选范围，不受分页影响；已知总量、估算总
 `response_status=completed|failed|incomplete`，独立呈现观测到的生成终态；HTTP 200 内的 failed/incomplete
 不会被抹成成功，也不触发流式重放。终态或 usage 没观测到就保持缺失/未知，不回填旧记录。
 失败/不完整生成中可确认的 Token 仍计入已知用量。该可选字段在新 Core/Platform 中同时支持；
-旧 Platform 的严格解析器不接受新字段，因此配套升级两制品，不宣称混版兼容。
+旧版 Platform 的严格解析器会拒绝新增的事件字段。升级时先暂停新输入并按[成套回迁](RESTORE.md)保留可回退的配套状态，再升级 Platform 与 Core。若需要分开替换，先准备新版 Platform，确认归集兼容后再启用新版 Core。核对生产者标识、游标、运行版本和未确认事件后恢复请求。
 
 归集校验 xrouter.call.v1 的版本、producer、连续序号、确定 event_id、身份、work_class、
 阶段及用量类型；不接受任意内容字段。同序号重读必须与原记录规范 JSON 一致，否则报冲突。
