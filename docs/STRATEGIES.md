@@ -47,7 +47,9 @@ flowchart TD
 
 The capability filters are hard gates. A request that requires tools, JSON output, or vision will not be routed to a target that lacks that capability; if all candidates are filtered out, routing fails. Keyword rules are soft score adjustments unless `require: true` is set; matching required rules hard-filter candidates to the rule's `targets` or `tags`.
 
-Auto also checks positive model context/output limits using a conservative input estimate and the client's explicit output cap. Streaming/stateful Responses require native candidates. Optional `multi_model: auto` escalation is skipped for incompatible streaming/shim requests, preserving a serviceable single-model path. See [Configuration](CONFIGURATION.md#score-normalization-and-compatibility) for versioned normalization, request-objective precedence and the estimate's limitations.
+Auto checks each deployment against the model's output limit and available context. The output cap comes from the prepared upstream request, including Target defaults for fields the caller omitted. For a Responses request using the Chat shim, this check follows the conversion to Chat. A rejected deployment leaves other eligible replicas of the same model available. After a retryable failure, Auto prefers a different failure domain within the highest available account priority tier.
+
+Streaming and stateful Responses require native candidates. Optional `multi_model: auto` escalation is skipped for incompatible streaming or shim requests, preserving a serviceable single-model path. See [Configuration](CONFIGURATION.md#score-normalization-and-compatibility) for versioned normalization, request-objective precedence and the estimate's limitations.
 
 ### Weighted score
 
