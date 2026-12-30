@@ -236,17 +236,34 @@ func (m *Metrics) recordTargetStatsLocked(target string, status int, d time.Dura
 
 // RoutingSnapshot 返回真实窗口摘要；TTFT 没有观测时保持无样本，不用 EWMA 冒充。
 func (m *Metrics) RoutingSnapshot() map[string]DeploymentEvidence {
+	return m.routingSnapshot(nil)
+}
+
+func (m *Metrics) routingSnapshot(scope []string) map[string]DeploymentEvidence {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if scope != nil {
+		out := make(map[string]DeploymentEvidence, len(scope))
+		for _, id := range scope {
+			if st := m.targetStats[id]; st != nil {
+				out[id] = st.deploymentEvidence()
+			}
+		}
+		return out
+	}
 	out := make(map[string]DeploymentEvidence, len(m.targetStats))
 	for id, st := range m.targetStats {
-		e := DeploymentEvidence{Samples: st.windowSize, Successes: st.windowSuccesses, Failures: st.windowSize - st.windowSuccesses, TotalP95MS: st.totalP95MS, TTFTP95MS: st.ttftP95MS, TTFTSamples: st.ttftSamples}
-		if time.Now().Before(st.CircuitOpenUntil) {
-			e.Unavailable = "target.circuit_open"
-		}
-		out[id] = e
+		out[id] = st.deploymentEvidence()
 	}
 	return out
+}
+
+func (st *TargetRuntimeStats) deploymentEvidence() DeploymentEvidence {
+	e := DeploymentEvidence{Samples: st.windowSize, Successes: st.windowSuccesses, Failures: st.windowSize - st.windowSuccesses, TotalP95MS: st.totalP95MS, TTFTP95MS: st.ttftP95MS, TTFTSamples: st.ttftSamples}
+	if time.Now().Before(st.CircuitOpenUntil) {
+		e.Unavailable = "target.circuit_open"
+	}
+	return e
 }
 
 func (m *Metrics) TargetStats(target string) TargetRuntimeStats {

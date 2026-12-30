@@ -91,12 +91,12 @@ func compileTwoStagePlan(d RouteDecision) *TypedPlan {
 }
 
 // autoNodeObservation 在派发前刷新一次运行证据；容量与可用性以租约复核为准。
-func (s *Server) autoNodeObservation(plan *TypedPlan, body map[string]any, kind APIKind, incoming *http.Request) RoutingObservation {
+func (s *Server) autoNodeObservation(plan *TypedPlan, body map[string]any, kind APIKind, incoming *http.Request, scope []string) RoutingObservation {
 	route := RouteConfig{}
 	if plan.Route != nil {
 		route = *plan.Route
 	}
-	return s.routingObservation(route, body, kind, plan.controls, sessionIDWithControls(incoming, body, plan.controls))
+	return s.routingObservation(route, body, kind, plan.controls, sessionIDWithControls(incoming, body, plan.controls), scope)
 }
 
 var errNoAvailableDeployment = errors.New("no available deployment in the authorized scope")
@@ -201,7 +201,7 @@ func (s *Server) pickAutoTarget(plan *TypedPlan, n *PlanNode, kind APIKind, body
 	if len(scope) == 0 {
 		return ""
 	}
-	observation := s.autoNodeObservation(plan, body, kind, incoming)
+	observation := s.autoNodeObservation(plan, body, kind, incoming, scope)
 	seed := ""
 	if plan.routing != nil {
 		seed = plan.routing.Seed + ":exec:" + n.ModelID

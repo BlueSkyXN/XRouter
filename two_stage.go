@@ -270,14 +270,28 @@ func targetTwoStageEligibility(t ResolvedTarget, e ResolvedEndpoint, f TwoStageF
 	return ""
 }
 
-func (s *Server) routingObservation(route RouteConfig, body map[string]any, kind APIKind, controls XRouterControls, session string) RoutingObservation {
+// 规划传 nil 保留完整快照供重放，派发前只刷新节点尚可尝试的部署。
+func (s *Server) routingObservation(route RouteConfig, body map[string]any, kind APIKind, controls XRouterControls, session string, scope []string) RoutingObservation {
 	o := RoutingObservation{CapturedAt: time.Now(), Targets: map[string]DeploymentEvidence{}, Cache: map[string]float64{}}
 	if s.metrics != nil {
-		o.Targets = s.metrics.RoutingSnapshot()
+		o.Targets = s.metrics.routingSnapshot(scope)
+	}
+	ids := s.cfg.Runtime.Routing.Targets
+	unavailable := map[string]bool{}
+	if scope != nil {
+		// 透传目标可以有窗口样本，负载、账号状态与前缀证据仍只取静态目录。
+		ids = make([]string, 0, len(scope))
+		for _, id := range scope {
+			if target, ok := s.cfg.Runtime.Targets[id]; ok {
+				ids = append(ids, id)
+				unavailable[target.AccountID] = false
+			}
+		}
 	}
 	if s.scheduler != nil {
 		s.scheduler.mu.RLock()
-		for id, target := range s.cfg.Runtime.Targets {
+		for _, id := range ids {
+			target := s.cfg.Runtime.Targets[id]
 			v := o.Targets[id]
 			v.Inflight, v.AccountInflight = s.scheduler.targets[id], s.scheduler.accounts[target.AccountID]
 			if rate := s.scheduler.rates[target.AccountID]; rate != nil && time.Since(rate.start) < time.Minute {
@@ -291,15 +305,22 @@ func (s *Server) routingObservation(route RouteConfig, body map[string]any, kind
 		s.scheduler.mu.RUnlock()
 	}
 	if s.deployment != nil {
-		unavailable := map[string]bool{}
 		s.deployment.mu.RLock()
-		for id, health := range s.deployment.health {
-			// 冷却结束后不算不可用：计划仍可包含该部署，唯一半开探针由租约入口原子裁决。
-			unavailable[id] = !health.IsAvailable()
+		// 冷却结束后不算不可用：计划仍可包含该部署，唯一半开探针由租约入口原子裁决。
+		if scope == nil {
+			for id, health := range s.deployment.health {
+				unavailable[id] = !health.IsAvailable()
+			}
+		} else {
+			for id := range unavailable {
+				if health := s.deployment.health[id]; health != nil {
+					unavailable[id] = !health.IsAvailable()
+				}
+			}
 		}
 		s.deployment.mu.RUnlock()
-		for id, target := range s.cfg.Runtime.Targets {
-			if unavailable[target.AccountID] {
+		for _, id := range ids {
+			if unavailable[s.cfg.Runtime.Targets[id].AccountID] {
 				v := o.Targets[id]
 				v.Unavailable = "breaker.open"
 				o.Targets[id] = v
@@ -311,7 +332,7 @@ func (s *Server) routingObservation(route RouteConfig, body map[string]any, kind
 	}
 	if s.prefixBK != nil && s.prefixBK.Enabled(route, controls) {
 		if key, ok := s.prefixBK.PrefixKey(body, kind, route, controls); ok {
-			o.Cache = s.prefixBK.Scores(key, s.cfg.Runtime.Routing.Targets, s.cfg.Runtime.Targets, route)
+			o.Cache = s.prefixBK.Scores(key, ids, s.cfg.Runtime.Targets, route)
 		}
 	}
 	return o
@@ -353,7 +374,7 @@ func (s *Server) planTwoStage(route RouteConfig, body map[string]any, kind APIKi
 func (s *Server) planTwoStageAnalyzed(route RouteConfig, body map[string]any, kind APIKind, controls XRouterControls, session, seed string, r *http.Request, features TwoStageFeatures) (*TwoStageResult, error) {
 	compiled := s.cfg.Runtime.Routing
 	p := compiled.profile(route)
-	result := &TwoStageResult{Features: features, Profile: p, Observation: s.routingObservation(route, body, kind, controls, session), Seed: seed,
+	result := &TwoStageResult{Features: features, Profile: p, Observation: s.routingObservation(route, body, kind, controls, session, nil), Seed: seed,
 		Eligibility: &HardEligibilityResult{Eligible: []string{}, Filtered: []FilteredCandidate{}}, ModelRouting: &ModelRoutingResult{Scores: map[string]float64{}, ScoreBreakdown: map[string]ScoreBreakdown{}}}
 	if result.Seed == "" {
 		result.Seed = "plan"
