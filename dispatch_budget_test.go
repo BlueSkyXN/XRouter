@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,11 +9,19 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 func runBudgetRequest(t *testing.T, s *Server, kind APIKind, stream bool) *httptest.ResponseRecorder {
+	t.Helper()
+	w := httptest.NewRecorder()
+	s.routes().ServeHTTP(w, budgetRequest(t, s, kind, stream))
+	return w
+}
+
+func budgetRequest(t *testing.T, s *Server, kind APIKind, stream bool) *http.Request {
 	t.Helper()
 	path := "/v1/chat/completions"
 	body := map[string]any{"model": "flow", "stream": stream}
@@ -22,9 +31,73 @@ func runBudgetRequest(t *testing.T, s *Server, kind APIKind, stream bool) *httpt
 	} else {
 		body["messages"] = []any{map[string]any{"role": "user", "content": "question"}}
 	}
-	w := httptest.NewRecorder()
-	s.routes().ServeHTTP(w, signedManagedRequest(t, s, path, body, nil))
-	return w
+	return signedManagedRequest(t, s, path, body, nil)
+}
+
+func checkServiceDeadline(t *testing.T, r *http.Request, start time.Time, timeout time.Duration) {
+	t.Helper()
+	if d, ok := r.Context().Deadline(); !ok || d.Before(start.Add(timeout)) || d.After(time.Now().Add(timeout)) {
+		t.Errorf("missing or unexpected service deadline: %v", d)
+	}
+}
+
+// 服务计时从准入前开始，起始记录落盘和建立连接都可能耗尽时限。
+// 在传输边界等待真实的服务时限，确认超时不会转成一次新的上游请求。
+func TestServiceDeadlineBeforeUpstream(t *testing.T) {
+	route := RouteConfig{Type: "auto", Algorithm: twoStageVersion, Candidates: []string{"one", "two"}, MultiModel: "never"}
+	const timeout = 120 * time.Millisecond
+	s, calls := managedStreamFixture(t, route, map[string]APIKind{"one": APIChat, "two": APIChat}, ServiceSpec{MaxCalls: 2, DeadlineMS: int(timeout.Milliseconds())}, nil)
+	start := time.Now()
+	s.streamClient.Transport = cleanupTransport(func(r *http.Request) (*http.Response, error) {
+		defer r.Body.Close()
+		checkServiceDeadline(t, r, start, timeout)
+		select {
+		case <-r.Context().Done():
+			if r.Context().Err() != context.DeadlineExceeded {
+				t.Errorf("expected expiry, got %v", r.Context().Err())
+			}
+			return nil, r.Context().Err()
+		case <-time.After(3 * time.Second):
+			t.Error("service deadline did not reach the transport")
+			return nil, context.Canceled
+		}
+	})
+	w := runBudgetRequest(t, s, APIChat, true)
+	page, err := s.journal.Read(0, 10)
+	if w.Code != 504 || !strings.Contains(w.Body.String(), "request_deadline_exceeded") || calls.Load() != 0 ||
+		err != nil || len(page.Records) != 2 || page.Records[0].Phase != "started" || page.Records[1].Phase != "failed" ||
+		page.Records[0].AttemptID != page.Records[1].AttemptID || page.Records[1].Status != 0 || page.Records[1].UsageState != "unknown" {
+		t.Fatalf("HTTP %d calls=%d records=%+v err=%v", w.Code, calls.Load(), page.Records, err)
+	}
+}
+
+// 只在选定的 I/O 阶段触发父请求到期，避免把落盘、调度和建连时间当成上游等待。
+type stagedDeadline struct {
+	context.Context
+	done chan struct{}
+}
+
+func (d stagedDeadline) Done() <-chan struct{} { return d.done }
+func (d stagedDeadline) Err() error {
+	select {
+	case <-d.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	firstBytes int
+	expire     func()
+}
+
+func (w deadlineRecorder) Flush() {
+	w.ResponseRecorder.Flush()
+	if w.Body.Len() >= w.firstBytes {
+		w.expire()
+	}
 }
 
 func TestServiceDeadlineBeforeAndAfterCommit(t *testing.T) {
@@ -40,13 +113,18 @@ func TestServiceDeadlineBeforeAndAfterCommit(t *testing.T) {
 					if kind == APIResponses {
 						first = streamResponseStart
 					}
-					budget := ServiceSpec{MaxCalls: 2, DeadlineMS: 120}
+					done := make(chan struct{})
+					expire := sync.OnceFunc(func() { close(done) })
+					defer expire()
+					budget := ServiceSpec{MaxCalls: 2, DeadlineMS: 5000}
 					s, calls := managedStreamFixture(t, route, map[string]APIKind{"one": kind, "two": kind}, budget, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						_, _ = io.Copy(io.Discard, r.Body)
 						if state == "committed" {
 							w.Header().Set("Content-Type", "text/event-stream")
 							io.WriteString(w, first)
 							w.(http.Flusher).Flush()
+						} else {
+							expire()
 						}
 						select {
 						case <-r.Context().Done():
@@ -56,9 +134,29 @@ func TestServiceDeadlineBeforeAndAfterCommit(t *testing.T) {
 					}))
 					sink := NewBoundedRecordingSink(20)
 					s.SetEventSink(sink)
-					w := runBudgetRequest(t, s, kind, state != "buffered")
+					stream := state != "buffered"
+					request := budgetRequest(t, s, kind, stream)
+					request = request.WithContext(stagedDeadline{request.Context(), done})
+					w := deadlineRecorder{httptest.NewRecorder(), len(first), expire}
+					// 即使父请求先到期，每条路径仍必须将配置的服务时限传到 HTTP 客户端。
+					client := s.client
+					if stream {
+						client = s.streamClient
+					}
+					base := client.Transport
+					start := time.Now()
+					client.Transport = cleanupTransport(func(req *http.Request) (*http.Response, error) {
+						checkServiceDeadline(t, req, start, time.Duration(budget.DeadlineMS)*time.Millisecond)
+						return base.RoundTrip(req)
+					})
+					s.routes().ServeHTTP(w, request)
+					select {
+					case <-done:
+					default:
+						t.Error("request finished before the selected deadline stage")
+					}
 					if state == "committed" {
-						if w.Code != 200 || w.Body.String() != first {
+						if w.Code != 200 || !w.Flushed || w.Body.String() != first {
 							t.Errorf("committed stream changed: HTTP %d %q", w.Code, w.Body.String())
 						}
 					} else if w.Code != 504 || !strings.Contains(w.Body.String(), "request_deadline_exceeded") {
