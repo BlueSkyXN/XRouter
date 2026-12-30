@@ -138,7 +138,7 @@ function VersionDiff({ active, previousID, config }: { active: Revision; previou
   const [error, setError] = useState('');
   return <>
     {consoleMode && previousID && <Space className="toolbar" wrap>
-      <Button loading={busy} onClick={async () => {
+      <Button aria-label="比较前驱与生效版本" aria-busy={busy} loading={busy} onClick={async () => {
         setBusy(true); setError(''); setPrevious(undefined);
         try {
           const value = await api<Revision>('/runtime/previous');
