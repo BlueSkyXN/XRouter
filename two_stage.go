@@ -404,6 +404,24 @@ func (s *Server) planTwoStageAnalyzed(route RouteConfig, body map[string]any, ki
 	return result, nil
 }
 
+// judge.candidates 配置的是 Target ID。先与本次合格部署求交，再按逻辑模型计票。
+func (r *TwoStageResult) judgeModels(targets []string) []string {
+	allowed := make(map[string]bool, len(targets))
+	for _, id := range targets {
+		allowed[strings.TrimSpace(id)] = true
+	}
+	var models []string
+	for _, model := range r.Models {
+		for _, id := range model.Targets {
+			if allowed[id] {
+				models = append(models, model.ModelID)
+				break
+			}
+		}
+	}
+	return models
+}
+
 // maybeRouterJudge 决定是否触发条件化 Router Judge；返回触发轨迹与原因。
 func (s *Server) maybeRouterJudge(route RouteConfig, body map[string]any, controls XRouterControls, r *http.Request, result *TwoStageResult, modelIDs []string) *JudgeTrace {
 	trace := &JudgeTrace{Reason: "disabled"}
@@ -424,10 +442,21 @@ func (s *Server) maybeRouterJudge(route RouteConfig, body map[string]any, contro
 		trace.Reason = "complexity_below_threshold"
 		return trace
 	}
-	// DryRun（plan）零调用；Preview 与 live 允许 probe。
-	if controls.DryRun && !controls.Preview {
+	// Preview 判定是否激活多模型时也会先试算基础排名，这一步始终零调用。
+	if controls.DryRun {
 		trace.Reason = "plan_zero_call"
 		return trace
+	}
+	if !s.supportsProtocol(route.Judge.Target, APIChat) {
+		trace.Reason = "judge_unavailable"
+		return trace
+	}
+	if len(route.Judge.Candidates) > 0 {
+		route.Judge.Candidates = result.judgeModels(route.Judge.Candidates)
+		if len(route.Judge.Candidates) == 0 {
+			trace.Reason = "no_eligible_judge_candidates"
+			return trace
+		}
 	}
 	// 在线请求必须至少保留一次答题调用。Preview 只探测，无需为答题预留。
 	if !controls.Preview && r != nil {
