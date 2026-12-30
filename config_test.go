@@ -349,8 +349,17 @@ func TestCredentialRejectsFileOnly(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected file-only credential to fail validation")
 	}
-	if !strings.Contains(err.Error(), "unsupported") {
-		t.Fatalf("expected unsupported error, got: %v", err)
+	if !strings.Contains(err.Error(), "credential_ref.file is unsupported") || !strings.Contains(err.Error(), "env or secret") {
+		t.Fatalf("expected file error with supported references, got: %v", err)
+	}
+}
+
+func TestMissingCredentialListsSupportedSources(t *testing.T) {
+	cfg := testConfigBuilder()
+	cfg.Accounts["no-source"] = UpstreamAccountSpec{Provider: "p", BaseURL: "http://example.invalid/v1"}
+	cfg.applyDefaults()
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "exactly one of env, secret or value") {
+		t.Fatalf("expected supported credential sources, got: %v", err)
 	}
 }
 

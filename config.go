@@ -145,7 +145,6 @@ func (c Config) Validate() error {
 			problems = append(problems, fmt.Sprintf("account %q base_url is invalid", name))
 		}
 		// Multiple credential sources would make credential selection ambiguous.
-		// file is unsupported in this slice.
 		srcCount := 0
 		if account.Credential.Env != "" {
 			srcCount++
@@ -160,13 +159,13 @@ func (c Config) Validate() error {
 			srcCount++
 		}
 		if srcCount == 0 {
-			problems = append(problems, fmt.Sprintf("account %q credential_ref must specify exactly one of env or value", name))
+			problems = append(problems, fmt.Sprintf("account %q credential_ref must specify exactly one of env, secret or value", name))
 		}
 		if srcCount > 1 {
-			problems = append(problems, fmt.Sprintf("account %q credential_ref must specify exactly one source; got %d (env+value+file are mutually exclusive)", name, srcCount))
+			problems = append(problems, fmt.Sprintf("account %q credential_ref must specify exactly one source, got %d", name, srcCount))
 		}
 		if account.Credential.File != "" {
-			problems = append(problems, fmt.Sprintf("account %q credential_ref.file is unsupported in this version; use env or value", name))
+			problems = append(problems, fmt.Sprintf("account %q credential_ref.file is unsupported, use env or secret", name))
 		}
 		if account.Priority < 0 {
 			problems = append(problems, fmt.Sprintf("account %q priority must be non-negative", name))
