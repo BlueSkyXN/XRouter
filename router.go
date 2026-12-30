@@ -653,15 +653,20 @@ func (s *Server) handleDirectLike(w http.ResponseWriter, r *http.Request, body m
 }
 
 func (s *Server) handleStreamWithFallback(w http.ResponseWriter, r *http.Request, body map[string]any, decision RouteDecision, kind APIKind, sid string) {
-	if decision.Smart != nil {
-		s.handleTwoStageStream(w, r, body, decision, kind, sid)
+	plan := s.planner.CompileResolvedPlan(decision)
+	r, err := s.prepareExecutionPlan(r.Context(), r, plan)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "upstream_error", err.Error())
 		return
 	}
-	plan := s.planner.CompileResolvedPlan(decision)
-	r = s.bindExecutionPlan(r, plan)
+	if decision.Smart != nil {
+		s.handleTwoStageStream(w, r, body, decision, kind, sid, plan)
+		return
+	}
 	var last UpstreamResult
-	for i, targetName := range decision.TargetNames {
-		res := s.streamTarget(r.Context(), w, targetName, kind, body, withExecutionNode(r, plan.Nodes[i]))
+	for _, node := range plan.Nodes {
+		targetName := node.TargetID
+		res := s.streamTarget(r.Context(), w, targetName, kind, body, withExecutionNode(r, node))
 		s.metrics.RecordResult(r.Context(), decision.RouteName, targetName, res)
 		last = res
 		if res.Err == nil && res.Status >= 200 && res.Status < 300 && res.ResponseStatus != "failed" && res.ResponseStatus != "incomplete" {
@@ -703,7 +708,6 @@ func (s *Server) writeStreamFailure(w http.ResponseWriter, r *http.Request, deci
 
 func (s *Server) callWithFallback(ctx context.Context, body map[string]any, d RouteDecision, kind APIKind, incoming *http.Request) UpstreamResult {
 	plan := s.planner.CompileResolvedPlan(d)
-	incoming = s.bindExecutionPlan(incoming, plan)
 	result := s.executor.Execute(ctx, plan, body, kind, incoming, ExecModeNormal)
 	if result.FinalResult == nil {
 		return UpstreamResult{Err: result.Err}

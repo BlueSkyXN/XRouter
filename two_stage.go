@@ -371,7 +371,7 @@ func (s *Server) planTwoStageAnalyzed(route RouteConfig, body map[string]any, ki
 	}
 	sort.Slice(result.Models, func(i, j int) bool { return betterModelChoice(result.Models[i], result.Models[j]) })
 	// 条件化 Router Judge：先按固定尺度排序，只有分差小且复杂度达标才探测；
-	// probe 计入请求 probe 预算（enhancement 租约）。plan（DryRun）零调用。
+	// probe 计入探测预算和总调用数。plan（DryRun）零调用。
 	if trace := s.maybeRouterJudge(route, body, controls, r, result, modelIDs); trace != nil {
 		result.Judge = trace
 		if trace.Fired {
@@ -428,6 +428,13 @@ func (s *Server) maybeRouterJudge(route RouteConfig, body map[string]any, contro
 	if controls.DryRun && !controls.Preview {
 		trace.Reason = "plan_zero_call"
 		return trace
+	}
+	// 在线请求必须至少保留一次答题调用。Preview 只探测，无需为答题预留。
+	if !controls.Preview && r != nil {
+		if id := scheduleID(r.Context()); id != "" && s.scheduler.RemainingCalls(id) <= 1 {
+			trace.Reason = "answer_call_reserved"
+			return trace
+		}
 	}
 	adjusted := s.judgeRouterScores(r, body, route, modelIDs)
 	trace.Fired = true

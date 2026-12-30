@@ -1,10 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -63,6 +65,9 @@ func TestServiceDeadlineBeforeAndAfterCommit(t *testing.T) {
 						t.Errorf("uncommitted response: HTTP %d %q", w.Code, w.Body.String())
 					}
 					events := sink.Events()
+					if len(events) == 0 {
+						t.Fatal("missing request events")
+					}
 					final, ok := events[len(events)-1].(*RequestEvent)
 					if !ok || final.FinalStatus != w.Code {
 						t.Errorf("request status mismatch: %+v", final)
@@ -106,6 +111,143 @@ func TestSynthesisChecksCallBudgetBeforeReferences(t *testing.T) {
 					t.Fatal("missing final writer", page.Records)
 				}
 			})
+		}
+	}
+}
+
+func TestAutoDispatchCallBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		limit          int
+		localRejection bool
+		rateLimited    bool
+		judge          bool
+		wantTargets    []string
+		wantStatus     int
+		wantVariant    string
+	}{
+		{"priority", 1, false, false, false, []string{"preferred"}, 200, "single_strong"},
+		{"local rejection", 1, true, false, false, []string{"alternate"}, 200, "single_strong"},
+		{"last upstream error", 1, false, true, false, []string{"preferred"}, 429, "single_strong"},
+		{"retry allowed", 2, false, true, false, []string{"preferred", "alternate"}, 200, "full"},
+		{"reserve answer", 1, false, false, true, []string{"preferred"}, 200, "single_strong"},
+		{"probe then answer", 2, false, false, true, []string{"judge", "alternate"}, 200, "single_strong"},
+		{"probe then full plan", 3, false, false, true, []string{"judge", "alternate"}, 200, "full"},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				s, cfg, _, calls := consoleFixture(t, true, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var b map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+						t.Error(err)
+						return
+					}
+					model := getString(b, "model")
+					switch {
+					case model == "judge":
+						reviewCompletion(w, model, `{"target":"other","confidence":1}`)
+					case model == "preferred" && tc.rateLimited:
+						http.Error(w, "try later", 429)
+					case getBool(b, "stream"):
+						w.Header().Set("Content-Type", "text/event-stream")
+						fmt.Fprint(w, streamChatStart, streamChatEnd)
+					default:
+						reviewCompletion(w, model, "answer")
+					}
+				}))
+				// 低优先级部署排在列表首位，裁减时仍需按运行时状态选择部署。
+				route := RouteConfig{Type: "auto", Algorithm: twoStageVersion, Candidates: []string{"alternate", "preferred"}, MultiModel: "never"}
+				account := cfg.Accounts["p-main"]
+				account.Priority = 50
+				cfg.Accounts["second"] = account
+				if tc.localRejection {
+					primary := cfg.Accounts["p-main"]
+					primary.TPM = 1
+					cfg.Accounts["p-main"] = primary
+				}
+				for _, name := range []string{"preferred", "alternate", "judge"} {
+					target := cfg.Targets["t"]
+					target.UpstreamModel = name
+					if name == "alternate" {
+						target.Account = "second"
+						if tc.judge {
+							cfg.Models["other"] = cfg.Models["model"]
+							target.Model = "other"
+						}
+					}
+					cfg.Targets[name] = target
+				}
+				if tc.judge {
+					one, zero := 1.0, 0.0
+					route.Judge = JudgeConfig{Enabled: true, Target: "judge", MarginThreshold: &one, ComplexityThreshold: &zero}
+				}
+				cfg.Routes["flow"] = route
+				cfg.Services = map[string]ServiceSpec{"public": {Route: "flow", Targets: []string{"alternate", "preferred", "judge"}, MaxCalls: tc.limit, MaxProbeCalls: 1}}
+				data, err := json.Marshal(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := s.ApplyManifest(data, "budget"); err != nil {
+					t.Fatal(err)
+				}
+				sink := NewBoundedRecordingSink(20)
+				s.SetEventSink(sink)
+				w := runBudgetRequest(t, s, APIChat, stream)
+				page, err := s.journal.Read(0, 12)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var targets []string
+				var plan *PlanEvent
+				for _, event := range sink.Events() {
+					if p, ok := event.(*PlanEvent); ok {
+						if plan != nil {
+							t.Fatal("duplicate plan event")
+						}
+						plan = p
+					}
+				}
+				for _, row := range page.Records {
+					if plan == nil || row.PlanID != plan.PlanID {
+						t.Fatalf("unlinked attempt %+v plan=%+v", row, plan)
+					}
+					if row.Phase == "started" {
+						targets = append(targets, row.TargetID)
+					}
+				}
+				if w.Code != tc.wantStatus || int(calls.Load()) != len(tc.wantTargets) || !slices.Equal(targets, tc.wantTargets) {
+					t.Errorf("HTTP %d calls=%d targets=%v want %v body=%s", w.Code, calls.Load(), targets, tc.wantTargets, w.Body.String())
+				}
+				trimmed := tc.wantVariant == "single_strong"
+				if plan == nil || plan.PlanVariant != tc.wantVariant || plan.Degraded != trimmed {
+					t.Fatalf("wrong executed plan %+v, want %s", plan, tc.wantVariant)
+				}
+				if trimmed {
+					if plan.DegradeReason == "" || plan.MaxCalls != 1 || !slices.Equal(plan.Nodes, []string{"primary"}) {
+						t.Errorf("inconsistent trimmed plan %+v", plan)
+					}
+				} else if plan.MaxCalls != 2 {
+					t.Errorf("unexpected full plan bound %+v", plan)
+				}
+			})
+		}
+	}
+}
+
+func TestAutoPlanCallBoundKeepsEligibleDeployments(t *testing.T) {
+	targets := []string{"one", "two", "three"}
+	plan := compileTwoStagePlan(RouteDecision{Smart: &TwoStageResult{
+		Models: []ModelChoice{{ModelID: "model", PlannedTarget: "two", Targets: targets}},
+	}})
+	if _, ok := trimPlanToBudget(plan, 0); ok || plan.Variant != "full" || plan.MaxCalls != 3 {
+		t.Fatalf("zero budget modified the plan: %+v", plan)
+	}
+	for _, limit := range []int{2, 1} {
+		if _, ok := trimPlanToBudget(plan, limit); !ok || plan.MaxCalls != limit || planWorstCalls(plan) != limit {
+			t.Fatalf("wrong dispatch bound for budget %d: %+v", limit, plan)
+		}
+		if !slices.Equal(plan.Nodes[0].CandidateTargets, targets) || plan.Nodes[0].TargetID != "two" {
+			t.Fatalf("budget changed deployment selection: %+v", plan.Nodes[0])
 		}
 	}
 }
