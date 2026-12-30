@@ -337,15 +337,15 @@ func TestFlowJudgeSelectV2(t *testing.T) {
 		}
 	}
 	cases := []struct {
-		name         string
-		judgeBody    string
-		wantTarget   string
-		wantDegraded bool
+		name       string
+		judgeBody  string
+		wantTarget string
+		reason     string
 	}{
-		{"judge-picks-b", `{"pick":"B","confidence":0.9}`, "b", false},
-		{"low-confidence-degrades-to-base", `{"pick":"B","confidence":0.2}`, "a", true},
-		{"noise-degrades-to-base", `I like candidate B.`, "a", true},
-		{"unknown-pick-degrades", `{"pick":"Z","confidence":0.9}`, "a", true},
+		{"judge-picks-b", `{"pick":"B","confidence":0.9}`, "b", ""},
+		{"low-confidence-degrades-to-base", `{"pick":"B","confidence":0.2}`, "a", "judge_degraded:low_confidence"},
+		{"noise-degrades-to-base", `I like candidate B.`, "a", "judge_degraded:invalid_response"},
+		{"unknown-pick-degrades", `{"pick":"Z","confidence":0.9}`, "a", "judge_degraded:unknown_pick"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -359,6 +359,8 @@ func TestFlowJudgeSelectV2(t *testing.T) {
 			cfg.Routes["js"] = RouteConfig{Type: "mov", Flow: "parallel_judge_select_v2", Candidates: []string{"a", "b"}, Judge: JudgeConfig{Target: "judge"}}
 			cfg.Runtime = cfg.Resolve()
 			s := NewServer(cfg)
+			sink := NewBoundedRecordingSink(30)
+			s.SetEventSink(sink)
 			w := postFlow(t, s, "js")
 			if w.Code != 200 {
 				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
@@ -366,11 +368,30 @@ func TestFlowJudgeSelectV2(t *testing.T) {
 			if got := w.Header().Get("x-xrouter-target"); got != tc.wantTarget {
 				t.Fatalf("target=%s want %s (body=%s)", got, tc.wantTarget, w.Body.String())
 			}
-			degraded := tc.wantDegraded && !strings.Contains(w.Body.String(), "answer-from-"+tc.wantTarget)
-			if tc.wantDegraded && !strings.Contains(w.Body.String(), "judge_degraded") {
-				// 降级通过 xrouter 元数据标注；此处校验选中的是基础排名候选即可。
-				_ = degraded
+			check := func(w *httptest.ResponseRecorder) {
+				t.Helper()
+				var obj struct {
+					Router struct {
+						Reason string `json:"degrade_reason"`
+					} `json:"xrouter"`
+				}
+				if json.Unmarshal(w.Body.Bytes(), &obj) != nil || w.Code != 200 || obj.Router.Reason != tc.reason || !strings.Contains(w.Body.String(), "answer-from-"+tc.wantTarget) {
+					t.Fatalf("wrong fallback metadata or answer: %s", w.Body.String())
+				}
 			}
+			check(w)
+			var recorded string
+			for _, raw := range sink.Events() {
+				if ev, ok := raw.(*EvaluationEvent); ok && ev.EvaluationType == "judge_select" && ev.PlanID != "" && ev.TargetID == tc.wantTarget {
+					recorded = ev.Reason
+				}
+			}
+			if recorded != tc.reason {
+				t.Fatalf("recorded=%q want=%q", recorded, tc.reason)
+			}
+			shim := httptest.NewRecorder()
+			s.routes().ServeHTTP(shim, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"js","input":"test"}`)))
+			check(shim)
 		})
 	}
 }

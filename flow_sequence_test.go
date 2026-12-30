@@ -423,7 +423,7 @@ func TestFlowJudgeAfterRace(t *testing.T) {
 	cfg2.Routes["jar"] = cfg.Routes["jar"]
 	cfg2.Runtime = cfg2.Resolve()
 	s2 := NewServer(cfg2)
-	if w := postFlow(t, s2, "jar"); w.Code != 200 || w.Header().Get("x-xrouter-target") != "b" {
+	if w := postFlow(t, s2, "jar"); w.Code != 200 || w.Header().Get("x-xrouter-target") != "b" || !strings.Contains(w.Body.String(), "judge_degraded:low_confidence") {
 		t.Fatalf("low-confidence fallback broken: status=%d target=%s", w.Code, w.Header().Get("x-xrouter-target"))
 	}
 }

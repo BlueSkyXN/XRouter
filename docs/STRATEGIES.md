@@ -166,7 +166,7 @@ flowchart TD
   E --> F[Selected best answer]
 ```
 
-Use for: answer quality tournaments, style variants, safety-sensitive answer selection.
+`parallel_judge_select_v2` assigns stable letters to successful candidates in configured order. A selection needs a listed letter and a confidence in the range 0.5 to 1. Otherwise Core returns the first successful candidate in that order. Both Chat and the Responses shim expose the reason in `xrouter.degrade_reason`. The `judge_select` evaluation event records the same reason and selected result ID. Codes include `judge_degraded:low_confidence`, `judge_degraded:invalid_response`, `judge_degraded:unknown_pick`, `judge_degraded:call_failed` and `judge_degraded:no_target`. A fallback after `judge_after_race_v1` retains the Race winner and uses the same reason codes.
 
 ### 3. Best-of-N self-consistency
 

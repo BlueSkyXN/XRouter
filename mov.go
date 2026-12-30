@@ -91,6 +91,9 @@ func (s *Server) handleMoVResponses(w http.ResponseWriter, r *http.Request, body
 		writeError(w, http.StatusBadGateway, "responses_wrap_error", err.Error())
 		return
 	}
+	if chatRes.judgeDegradation != "" {
+		wrapped = attachXRouterMetadata(wrapped, map[string]any{"degrade_reason": chatRes.judgeDegradation})
+	}
 	wrappedResult := UpstreamResult{TargetName: chatRes.TargetName, Target: chatRes.Target, Status: http.StatusOK, Headers: map[string]string{"Content-Type": "application/json"}, Body: wrapped, Duration: chatRes.Duration}
 	wrappedResult.Headers["x-xrouter-responses-shim"] = "true"
 	s.launchShadowCalls(r, chatBody, decision, APIChat, chatRes)
@@ -681,7 +684,7 @@ func (s *Server) movHedgedRace(ctx context.Context, r *http.Request, body map[st
 }
 
 // movJudgeAfterRace 在 race 完成后用 Judge 对成功候选做一次 probe 裁决（F10）：
-// Judge 计 enhancement 租约与 probe 预算；裁决失败/低置信弃权回退 race 原排名。
+// Judge 计 enhancement 租约与总调用预算，裁决失败或置信度不足时回退 Race 原排名。
 func (s *Server) movJudgeAfterRace(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
 	route := decision.Route
 	if strings.TrimSpace(route.Race.Selection) == "" {
@@ -719,28 +722,13 @@ func (s *Server) movJudgeAfterRace(ctx context.Context, r *http.Request, body ma
 	inheritProviderAPIKeys(judgeBody, body)
 	judgeRes := s.callTargetWithLease(ctx, judgeTarget, APIChat, judgeBody, withFlowNode(r, "judge", "judge"), WorkClassEnhancement)
 	s.metrics.RecordResult(ctx, decision.RouteName+"/judge-after", judgeTarget, judgeRes)
-	if judgeRes.Err != nil || judgeRes.Status < 200 || judgeRes.Status >= 300 {
-		return res, nil // 弃权：保留 race 排名
+	index, reason := judgeSelection(judgeRes, letters[:min(len(letters), len(successes))])
+	if reason != "" {
+		return s.judgeFallback(r, res, reason), nil
 	}
-	var obj map[string]any
-	if err := json.Unmarshal(judgeRes.Body, &obj); err != nil {
-		return res, nil
-	}
-	var parsed struct {
-		Pick       string  `json:"pick"`
-		Confidence float64 `json:"confidence"`
-	}
-	if err := json.Unmarshal([]byte(extractChatText(obj)), &parsed); err != nil || parsed.Confidence < 0.5 {
-		return res, nil
-	}
-	for i := range successes {
-		if i < len(letters) && letters[i] == parsed.Pick {
-			winner := successes[i]
-			winner.Result.Body = addRaceMetadata(winner.Result.Body, decision.RouteName, winner, attempts, route.Race)
-			return winner.Result, nil
-		}
-	}
-	return res, nil
+	winner := successes[index]
+	winner.Result.Body = addRaceMetadata(winner.Result.Body, decision.RouteName, winner, attempts, route.Race)
+	return winner.Result, nil
 }
 
 // movDualPathToolActingV2 是双路径工具执行的新版契约（F11）：Actor 是唯一
@@ -769,10 +757,9 @@ func (s *Server) movParallelJudgeSelectV2(ctx context.Context, r *http.Request, 
 	route.References = candidates
 	refs := s.collectReferences(ctx, r, body, route, decision.RouteName+"/judge-select-v2")
 	// 固定基础排名：候选配置顺序中第一个成功者；不依赖完成时序。
-	base := firstUsableReference(refs)
 	successes := make([]referenceOutput, 0, len(refs))
 	for _, ref := range refs {
-		if ref.Err == "" && strings.TrimSpace(ref.Text) != "" {
+		if ref.Err == "" && ref.Result != nil && strings.TrimSpace(ref.Text) != "" {
 			successes = append(successes, ref)
 		}
 	}
@@ -782,7 +769,7 @@ func (s *Server) movParallelJudgeSelectV2(ctx context.Context, r *http.Request, 
 	judgeTarget := firstNonEmpty(route.Judge.Target, route.Aggregator)
 	if judgeTarget == "" {
 		// 无 Judge：按固定基础排名选择，记录原因。
-		return s.selectedReferenceResult(base, decision, "judge_degraded:no_target")
+		return s.judgeFallback(r, *successes[0].Result, "judge_degraded:no_target"), nil
 	}
 	// 匿名稳定编号：Judge 只看到 Candidate A/B/C...，看不到 target 身份。
 	letters := []string{"A", "B", "C", "D", "E", "F", "G", "H"}
@@ -803,55 +790,46 @@ func (s *Server) movParallelJudgeSelectV2(ctx context.Context, r *http.Request, 
 	inheritProviderAPIKeys(judgeBody, body)
 	judgeRes := s.callTargetWithLease(ctx, judgeTarget, APIChat, judgeBody, withFlowNode(r, "judge", "judge"), WorkClassEnhancement)
 	s.metrics.RecordResult(ctx, decision.RouteName+"/judge", judgeTarget, judgeRes)
-	pick := ""
-	confidence := 0.0
-	if judgeRes.Err == nil && judgeRes.Status >= 200 && judgeRes.Status < 300 {
-		var obj map[string]any
-		if err := json.Unmarshal(judgeRes.Body, &obj); err == nil {
-			var parsed struct {
-				Pick       string  `json:"pick"`
-				Confidence float64 `json:"confidence"`
-			}
-			// two_stage_v1 Judge 同款严格整体解析：混杂文本不接受。
-			if err := json.Unmarshal([]byte(extractChatText(obj)), &parsed); err == nil && parsed.Pick != "" {
-				if parsed.Confidence < 0.5 {
-					return s.selectedReferenceResult(base, decision, "judge_degraded:low_confidence")
-				}
-				for i := range successes {
-					if i < len(letters) && letters[i] == parsed.Pick {
-						pick = parsed.Pick
-						confidence = parsed.Confidence
-						break
-					}
-				}
-				if pick == "" {
-					return s.selectedReferenceResult(base, decision, "judge_degraded:unknown_pick")
-				}
-			}
-		}
+	index, reason := judgeSelection(judgeRes, letters[:min(len(letters), len(successes))])
+	if reason != "" {
+		return s.judgeFallback(r, *successes[0].Result, reason), nil
 	}
-	if pick == "" {
-		return s.selectedReferenceResult(base, decision, "judge_degraded:call_failed")
-	}
-	_ = confidence
-	for i := range successes {
-		if i < len(letters) && letters[i] == pick {
-			return s.selectedReferenceResult(successes[i], decision, "")
-		}
-	}
-	return s.selectedReferenceResult(base, decision, "judge_degraded:unknown_pick")
+	return *successes[index].Result, nil
 }
 
-// selectedReferenceResult 返回被选参考的原始完成；degraded 非空时附加 xrouter 元数据。
-func (s *Server) selectedReferenceResult(ref referenceOutput, decision RouteDecision, degraded string) (UpstreamResult, error) {
-	if ref.Result != nil {
-		res := *ref.Result
-		if degraded != "" {
-			res.Body = addXRouterBodyMetadata(res.Body, decision.RouteName, res.TargetName, res.Target.Model)
-		}
-		return res, nil
+// 只在实际展示给 Judge 的成功候选中选取。整体解码失败时不从说明文字猜答案。
+func judgeSelection(judge UpstreamResult, letters []string) (int, string) {
+	if judge.Err != nil || judge.Status < 200 || judge.Status >= 300 {
+		return -1, "judge_degraded:call_failed"
 	}
-	return syntheticChatResult(ref.Target, ref.Model, ref.Text, decision.RouteName), nil
+	var obj map[string]any
+	var parsed struct {
+		Pick       string   `json:"pick"`
+		Confidence *float64 `json:"confidence"`
+	}
+	if json.Unmarshal(judge.Body, &obj) != nil || json.Unmarshal([]byte(extractChatText(obj)), &parsed) != nil ||
+		parsed.Pick == "" || parsed.Confidence == nil || *parsed.Confidence < 0 || *parsed.Confidence > 1 {
+		return -1, "judge_degraded:invalid_response"
+	}
+	if *parsed.Confidence < 0.5 {
+		return -1, "judge_degraded:low_confidence"
+	}
+	for i, letter := range letters {
+		if letter == parsed.Pick {
+			return i, ""
+		}
+	}
+	return -1, "judge_degraded:unknown_pick"
+}
+
+func (s *Server) judgeFallback(r *http.Request, selected UpstreamResult, reason string) UpstreamResult {
+	selected.judgeDegradation = reason
+	selected.Body = attachXRouterMetadata(selected.Body, map[string]any{"degrade_reason": reason})
+	event := NewEvaluationEvent(requestIDFromContext(r), "judge_select", selected.TargetName)
+	event.PlanID, event.Reason = requestTrace(r).planID, reason
+	event.Metadata = map[string]any{"result_id": selected.attemptID}
+	s.emitEvent(event)
+	return selected
 }
 
 // movMapReduceSpecialists 是真正的 Map-Reduce（F02）：拆分器把请求拆成

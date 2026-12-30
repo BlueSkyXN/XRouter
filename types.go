@@ -413,6 +413,7 @@ type UpstreamResult struct {
 	attemptID         string        // 租约 ID，仅用于关联后台评价。
 	observer          *actorExcerpt // 仅显式双路径请求短暂持有，禁止写入事件或调用日志。
 	streamError       bool
+	judgeDegradation  string // 仅转交本次裁决的固定原因码，不从上游或用户内容回读。
 	TargetName        string
 	Target            ResolvedTarget
 	Status            int
