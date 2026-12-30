@@ -64,7 +64,7 @@ function DatasetDetail({ id, manage, setBusy }: { id: string; manage: boolean; s
   if (detail.data.id !== id) return <Spin aria-label="正在读取数据集" />;
   return <>
     {manage && <EvaluationRunner path={path} onBusy={setBusy} onFinished={run => { setSelected(run); void refresh(); }} />}
-    <EvaluationResults samples={detail.data.samples} runs={detail.data.runs} selected={selected} onSelect={setSelected}
+    <EvaluationResults samples={detail.data.samples} runs={detail.data.runs} historical={detail.data.historical_runs} selected={selected} onSelect={setSelected}
       canManage={manage} refresh={refresh} refreshKey={refreshKey} />
   </>;
 }

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import runpy
 import secrets
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -165,9 +166,24 @@ def browser_checks(url, env, api, publish):
                            {"service_id": "chat", "algorithm": "external", "target_revision": second}, 201)
         api("/api/eval_runs/" + registration["id"],
             {"sample_id": dataset["samples"][0]["id"], "output": "external answer", "verdict": "pass"}, 201)
+        # 在脚本独占的临时库模拟 v8 遗留运行。它与当前数据集同名，只有已删除样本的结果。
+        with sqlite3.connect(env["PLATFORM_DB"]) as db:
+            db.execute("""INSERT INTO eval_runs(id,dataset_id,team_id,service_id,base_revision,target_revision,
+                       algorithm,status,created_by,created_at)
+                       SELECT 'legacy',dataset_id,team_id,service_id,base_revision,target_revision,algorithm,
+                       status,created_by,created_at FROM eval_runs WHERE id=?""", (registration["id"],))
+            db.execute("""INSERT INTO eval_results(id,run_id,sample_id,output,verdict)
+                       VALUES('legacy-result','legacy','deleted-sample','prior answer','pass')""")
+        db.close()
         page.reload()
         expect(page.get_by_text("external answer", exact=True)).to_be_visible()
         expect(page.get_by_text("登记判定 · 通过", exact=True)).to_be_visible()
+        expect(page.get_by_text("prior answer", exact=True)).to_have_count(0)
+        button("查看历史").click()
+        drawer = page.get_by_role("dialog", name="历史运行详情")
+        expect(drawer).to_contain_text("prior answer")
+        expect(drawer).to_contain_text("deleted-sample")
+        expect(drawer).not_to_contain_text("法国首都")
         assert not errors and len(Provider.calls) == 5
         browser.close()
 

@@ -330,18 +330,21 @@ func (s *Server) evalOne(r *http.Request, p *evalPlan, svc evalService, sample m
 	var chat struct {
 		Choices []struct {
 			Message struct {
-				Content string            `json:"content"`
-				Refusal string            `json:"refusal"`
-				Tools   []json.RawMessage `json:"tool_calls"`
+				Role         json.RawMessage   `json:"role"`
+				Content      string            `json:"content"`
+				Refusal      string            `json:"refusal"`
+				Tools        []json.RawMessage `json:"tool_calls"`
+				FunctionCall *json.RawMessage  `json:"function_call"`
 			} `json:"message"`
-			Finish string `json:"finish_reason"`
+			Finish json.RawMessage `json:"finish_reason"`
 		} `json:"choices"`
 	}
 	if err != nil || len(raw) > 4<<20 || json.Unmarshal(raw, &chat) != nil || len(chat.Choices) != 1 {
 		return "响应不完整、格式错误或超过大小限制"
 	}
 	choice := chat.Choices[0]
-	if choice.Finish != "" && choice.Finish != "stop" || choice.Message.Refusal != "" || len(choice.Message.Tools) > 0 ||
+	if !evalFieldMatches(choice.Message.Role, "assistant") || !evalFieldMatches(choice.Finish, "stop") ||
+		choice.Message.Refusal != "" || len(choice.Message.Tools) > 0 || choice.Message.FunctionCall != nil ||
 		strings.TrimSpace(choice.Message.Content) == "" || len(choice.Message.Content) > maxEvalOutput {
 		return "未收到完整文本回答，或回答超过 64 KiB"
 	}
@@ -354,6 +357,12 @@ func (s *Server) evalOne(r *http.Request, p *evalPlan, svc evalService, sample m
 		return "运行已结束"
 	}
 	return ""
+}
+
+// 部分兼容服务省略文本回答的元数据。显式 null、空串或其他值不能当作省略。
+func evalFieldMatches(raw json.RawMessage, want string) bool {
+	var value string
+	return raw == nil || (json.Unmarshal(raw, &value) == nil && value == want)
 }
 
 func (s *Server) finishEval(id, status, reason string) error {

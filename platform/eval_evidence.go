@@ -20,8 +20,23 @@ func recordEvalAttempt(ctx context.Context, tx *sql.Tx, c callRecord) error {
 	return err
 }
 
+// v8 允许删除后复用数据集 ID，旧运行没有代际标识。所有已登记的样本都必须属于
+// 现有数据集。v8 的时间只精确到秒，同秒又没有结果的运行不能单凭 ID 认领。
+// v9 新登记的运行有独立审计，且创建数据集时已禁止复用有历史的 ID。
+const evalDatasetBinding = `COALESCE((SELECT CASE
+	WHEN julianday(eval_runs.created_at) < julianday(d.created_at) THEN 'historical'
+	WHEN EXISTS (SELECT 1 FROM eval_results x WHERE x.run_id=eval_runs.id AND NOT EXISTS (
+		SELECT 1 FROM eval_samples s WHERE s.id=x.sample_id AND s.dataset_id=d.id)) THEN 'unverified'
+	WHEN eval_runs.app_id<>'' OR julianday(eval_runs.created_at) > julianday(d.created_at)
+		OR EXISTS (SELECT 1 FROM eval_results x WHERE x.run_id=eval_runs.id)
+		OR EXISTS (SELECT 1 FROM audit a WHERE a.action='register_evaluation' AND a.object_id=eval_runs.id AND a.outcome='committed')
+		THEN 'current'
+	ELSE 'unverified' END
+	FROM eval_datasets d WHERE d.id=eval_runs.dataset_id AND d.team_id=eval_runs.team_id), 'historical')`
+
 const evalRunColumns = `id,dataset_id,team_id,service_id,app_id,base_revision,target_revision,algorithm,
-	status,error,created_at,finished_at,CASE WHEN app_id='' THEN 'external' ELSE 'platform' END AS source`
+	status,error,created_at,finished_at,CASE WHEN app_id='' THEN 'external' ELSE 'platform' END AS source,` +
+	evalDatasetBinding + ` AS dataset_binding`
 
 // 外部登记只有 attempt ID。要求可唯一定位同一请求，不能把跨团队、跨版本或
 // 无法核实的历史明细展示为本次用量。登记的回答和判定由提交人提供。
