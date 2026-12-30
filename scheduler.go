@@ -131,6 +131,7 @@ func below(n, limit int) bool { return limit <= 0 || n < limit }
 
 var ErrAdmissionQueueTimeout = errors.New("admission queue timeout")
 var ErrRequestBudget = errors.New("request upstream-call budget exhausted")
+var ErrRequestCost = errors.New("attempt cost exceeds remaining request budget")
 var ErrRateLimit = errors.New("account rate budget exhausted")
 var ErrUpstreamCapacity = errors.New("upstream capacity unavailable")
 
@@ -427,7 +428,7 @@ func (us *UpstreamScheduler) acquireLease(ctx context.Context, id, attempt, targ
 					}
 					reservation.costMilli = 0
 				} else if !b.reserveCost(reservation.costMilli) {
-					return reject(ErrRequestBudget)
+					return reject(ErrRequestCost)
 				} else {
 					b.costCurrency = reservation.currency
 				}
@@ -574,15 +575,23 @@ func NewAccountHealth(accountID, providerID string) *AccountHealth {
 	}
 }
 
-// RecordSuccess 记录成功；半开探针成功即关闭熔断。
+// RecordSuccess 记录普通成功。只有持有探针的租约可以关闭熔断。
 func (ah *AccountHealth) RecordSuccess(latency time.Duration) {
+	ah.recordSuccess(latency, false)
+}
+
+func (ah *AccountHealth) recordSuccess(latency time.Duration, heldProbe bool) {
 	ah.mu.Lock()
 	defer ah.mu.Unlock()
 
-	ah.SuccessCount++
-	ah.FailureCount = 0
 	ah.TotalSuccess++
 	ah.TotalRequests++
+	if ah.probeHeld != heldProbe {
+		// 冷却前发出的普通请求可能比半开探针更晚结束，只计入累计统计。
+		return
+	}
+	ah.SuccessCount++
+	ah.FailureCount = 0
 
 	// 更新 EWMA 延迟
 	latencyMS := float64(latency.Milliseconds())
@@ -592,7 +601,7 @@ func (ah *AccountHealth) RecordSuccess(latency time.Duration) {
 		ah.LatencyEWMA = ah.LatencyAlpha*latencyMS + (1-ah.LatencyAlpha)*ah.LatencyEWMA
 	}
 
-	if ah.probeHeld {
+	if heldProbe {
 		ah.probeHeld = false
 		ah.BreakerOpen = false
 		ah.InCooldown = false
@@ -602,26 +611,31 @@ func (ah *AccountHealth) RecordSuccess(latency time.Duration) {
 
 // RecordFailure 记录失败；可选 Retry-After 只延长冷却且封顶，不造成无限冷却。
 func (ah *AccountHealth) RecordFailure(isRetryable bool, retryAfter ...time.Duration) {
+	ah.recordFailure(false, isRetryable, retryAfter...)
+}
+
+func (ah *AccountHealth) recordFailure(heldProbe, isRetryable bool, retryAfter ...time.Duration) {
 	ah.mu.Lock()
 	defer ah.mu.Unlock()
 
-	wasProbe := ah.probeHeld
+	ah.TotalFailures++
+	ah.TotalRequests++
+	if ah.probeHeld != heldProbe {
+		return
+	}
 	ah.probeHeld = false
 	if isRetryable {
 		ah.FailureCount++
 	} else {
 		ah.FailureCount = 0
 	}
-	ah.TotalFailures++
-	ah.TotalRequests++
-
 	if isRetryable {
 		cooldown := time.Duration(ah.CooldownMS) * time.Millisecond
 		if len(retryAfter) > 0 && retryAfter[0] > cooldown {
 			cooldown = retryAfter[0]
 		}
 		// 半开探针失败立即重开；连续可重试错误达到阈值也会打开。
-		if wasProbe || ah.FailureCount >= ah.BreakerThreshold {
+		if heldProbe || ah.FailureCount >= ah.BreakerThreshold {
 			ah.BreakerOpen = true
 			ah.BreakerOpenedAt = time.Now()
 			ah.InCooldown = true

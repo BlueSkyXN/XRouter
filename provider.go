@@ -251,12 +251,11 @@ func (s *Server) finishTargetLease(ctx context.Context, lease *Lease, res Upstre
 		s.deployment.mu.RUnlock()
 		if h != nil {
 			if shouldRecordUpstreamHealth(ctx, res) {
-				success := res.Err == nil && res.Status >= 200 && res.Status < 300
-				var retryAfter time.Duration
-				if !success {
-					retryAfter = retryAfterDuration(res.Headers, time.Now())
+				if res.Err == nil && res.Status >= 200 && res.Status < 300 {
+					h.recordSuccess(res.Duration, lease.heldProbe)
+				} else {
+					h.recordFailure(lease.heldProbe, res.Err != nil || retryableStatus(res.Status), retryAfterDuration(res.Headers, time.Now()))
 				}
-				s.deployment.RecordResult(lease.AccountID, success, res.Duration, res.Err != nil || retryableStatus(res.Status), retryAfter)
 			} else if lease.heldProbe {
 				// 取消/本地拒绝：只由探针持有者释放，不惩罚账号。
 				h.ReleaseProbe()

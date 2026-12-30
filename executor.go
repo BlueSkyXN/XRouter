@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -106,6 +107,12 @@ func (pe *PlanExecutor) Execute(ctx context.Context, plan *TypedPlan, body map[s
 				pe.server.metrics.RecordResult(ctx, plan.RouteID, res.TargetName, res)
 			}
 			result.NodeResults = append(result.NodeResults, NodeResult{NodeID: n.NodeID, NodeType: n.NodeType, TargetID: res.TargetName, Status: res.Status, Duration: res.Duration, Body: res.Body, Err: res.Err, UpstreamResult: &res})
+			// 不同模型可能共用刚收到 429 的账号。仅本地拒绝的候选仍记入计划，
+			// 但不能覆盖已经收到的上游状态、正文与 Retry-After。
+			if result.FinalResult != nil && result.FinalResult.Status > 0 && ctx.Err() == nil &&
+				(errors.Is(res.Err, errNoAvailableDeployment) || errors.Is(res.Err, ErrRequestCost)) {
+				continue
+			}
 			result.FinalResult = &res
 			result.Err = res.Err
 			if (res.Err == nil && res.Status >= 200 && res.Status < 300) || (res.Status > 0 && !retryableStatus(res.Status)) || ctx.Err() != nil {

@@ -99,6 +99,8 @@ func (s *Server) autoNodeObservation(plan *TypedPlan, body map[string]any, kind 
 	return s.routingObservation(route, body, kind, plan.controls, sessionIDWithControls(incoming, body, plan.controls))
 }
 
+var errNoAvailableDeployment = errors.New("no available deployment in the authorized scope")
+
 // executeAutoNode 在单个逻辑 Model 节点的获准部署范围内完成实际派发。
 // 租约复核失败是容量竞争或本地拒绝，可在同范围重选尚未尝试的部署，不算真实上游失败；
 // 真实 retryable 失败返回给调用方进入下一节点。每目标至多派发一次，不会无限忙循环。
@@ -112,7 +114,7 @@ func (s *Server) executeAutoNode(ctx context.Context, plan *TypedPlan, n *PlanNo
 		if last.Status > 0 || last.Err != nil {
 			return last
 		}
-		return UpstreamResult{TargetName: n.TargetID, Err: fmt.Errorf("model %q has no available deployment in the authorized scope", n.ModelID)}
+		return UpstreamResult{TargetName: n.TargetID, Err: fmt.Errorf("model %q has %w", n.ModelID, errNoAvailableDeployment)}
 	}
 	for calls := 0; calls < n.callBound(); {
 		if ctx.Err() != nil {
@@ -127,6 +129,10 @@ func (s *Server) executeAutoNode(ctx context.Context, plan *TypedPlan, n *PlanNo
 			tried[targetName] = true
 			if errors.Is(err, ErrRequestBudget) || errors.Is(err, ErrIntermediateSpace) || errors.Is(err, context.Canceled) || ctx.Err() != nil {
 				return UpstreamResult{TargetName: targetName, Target: target, Err: err}
+			}
+			// 金额不足只排除本部署，下一部署可能更便宜。没有新 HTTP 结果时保留已收到的响应。
+			if errors.Is(err, ErrRequestCost) && !last.UpstreamAttempted {
+				last = UpstreamResult{TargetName: targetName, Target: target, Err: err}
 			}
 			continue
 		}
@@ -144,17 +150,14 @@ func (s *Server) executeAutoNode(ctx context.Context, plan *TypedPlan, n *PlanNo
 		last = res
 		tried[targetName] = true
 		// 真实 retryable 失败后优先跨 failure domain 重选，但不越出获准范围。
-		failedDomain = s.targetFailureDomain(targetName)
+		failedDomain = deploymentDomain(target)
 	}
 	return exhausted()
 }
 
-// targetFailureDomain 返回已编译的 failure domain；未配置时按账号区分，不折叠。
-func (s *Server) targetFailureDomain(targetName string) string {
-	if t, ok := s.targetByName(targetName); ok {
-		return firstNonEmpty(t.FailureDomain, "account:"+t.AccountID)
-	}
-	return targetName
+// 临时透传目标可能没有编译后的故障域，沿用按账号区分的规则。
+func deploymentDomain(t ResolvedTarget) string {
+	return firstNonEmpty(t.FailureDomain, "account:"+t.AccountID)
 }
 
 // selectAutoDeployment 刷新观测后在节点范围内选部署，并按实际目标协议决定
@@ -198,24 +201,12 @@ func (s *Server) pickAutoTarget(plan *TypedPlan, n *PlanNode, kind APIKind, body
 	if len(scope) == 0 {
 		return ""
 	}
-	if avoidDomain != "" {
-		cross := make([]string, 0, len(scope))
-		for _, id := range scope {
-			if s.targetFailureDomain(id) != avoidDomain {
-				cross = append(cross, id)
-			}
-		}
-		// 同层内优先跨域；全部同域时退回完整获准范围。
-		if len(cross) > 0 {
-			scope = cross
-		}
-	}
 	observation := s.autoNodeObservation(plan, body, kind, incoming)
 	seed := ""
 	if plan.routing != nil {
 		seed = plan.routing.Seed + ":exec:" + n.ModelID
 	}
-	if pick := chooseDeployment(s.cfg, scope, s.resolveScopedTargets(scope), observation, plan.routing.Profile, seed); pick != "" {
+	if pick := chooseDeployment(s.cfg, scope, s.resolveScopedTargets(scope), observation, plan.routing.Profile, seed, avoidDomain); pick != "" {
 		return pick
 	}
 	return scope[0]
@@ -248,7 +239,10 @@ attempts:
 			lease, target, err := s.acquireTargetLeaseMode(r.Context(), targetName, kind, body, WorkClassEssential, false)
 			if err != nil {
 				tried[targetName] = true
-				if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+				if !last.UpstreamAttempted && (errors.Is(err, ErrRequestCost) || errors.Is(err, ErrRequestBudget) || errors.Is(err, ErrIntermediateSpace)) {
+					last = UpstreamResult{TargetName: targetName, Target: target, Err: err}
+				}
+				if errors.Is(err, ErrRequestBudget) || errors.Is(err, ErrIntermediateSpace) || errors.Is(err, context.Canceled) || r.Context().Err() != nil {
 					break attempts
 				}
 				continue
@@ -276,7 +270,7 @@ attempts:
 				break attempts
 			}
 			tried[targetName] = true
-			failedDomain = s.targetFailureDomain(targetName)
+			failedDomain = deploymentDomain(target)
 		}
 	}
 	s.writeStreamFailure(w, r, decision, last)

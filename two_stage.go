@@ -61,6 +61,7 @@ type ModelChoice struct {
 }
 
 type TwoStageResult struct {
+	targetOutput map[string]int // 仅记录各部署合并默认参数后的上限，不改请求特征。
 	Features     TwoStageFeatures
 	Models       []ModelChoice
 	Fallbacks    []ModelChoice
@@ -98,8 +99,11 @@ func (r *TwoStageResult) plannedTargets() []string {
 	return uniqueStrings(ids)
 }
 
-func analyzeTwoStage(body map[string]any, kind APIKind, p FeatureProfile) (TwoStageFeatures, error) {
-	f := TwoStageFeatures{Version: "features_v1", Text: requestText(body, kind), NeedsTools: requestNeedsTools(body), NeedsVision: requestNeedsVision(body), NeedsJSON: requestNeedsJSON(body), Stream: getBool(body, "stream"), OutputTokens: p.OutputTokens, OutputBasis: "profile_default", InputBasis: "visible_input_json_utf8_bytes + configured_image_allowance; not exact tokenization"}
+// 与派发预留一致，Chat 同时有两个上限时取较大值。单条生成的模型上限
+// 不乘候选数 n；只有累计费用、TPM 需要计算所有候选。
+func explicitOutputLimit(body map[string]any, kind APIKind) (int, string, error) {
+	var limit int
+	var source string
 	keys := []string{"max_completion_tokens", "max_tokens"}
 	if kind == APIResponses {
 		keys = []string{"max_output_tokens"}
@@ -111,10 +115,23 @@ func analyzeTwoStage(body map[string]any, kind APIKind, p FeatureProfile) (TwoSt
 		}
 		n := numberFromAny(value)
 		if n < 1 || n > math.MaxInt32 || n != math.Trunc(n) || math.IsNaN(n) || math.IsInf(n, 0) {
-			return f, fmt.Errorf("%s must be a positive bounded integer", key)
+			return 0, "", fmt.Errorf("%s must be a positive bounded integer", key)
 		}
-		f.ExplicitOutput, f.OutputTokens, f.OutputBasis = int(n), int(n), "request."+key
-		break
+		if int(n) > limit {
+			limit, source = int(n), key
+		}
+	}
+	return limit, source, nil
+}
+
+func analyzeTwoStage(body map[string]any, kind APIKind, p FeatureProfile) (TwoStageFeatures, error) {
+	f := TwoStageFeatures{Version: "features_v1", Text: requestText(body, kind), NeedsTools: requestNeedsTools(body), NeedsVision: requestNeedsVision(body), NeedsJSON: requestNeedsJSON(body), Stream: getBool(body, "stream"), OutputTokens: p.OutputTokens, OutputBasis: "profile_default", InputBasis: "visible_input_json_utf8_bytes + configured_image_allowance; not exact tokenization"}
+	cap, key, err := explicitOutputLimit(body, kind)
+	if err != nil {
+		return f, err
+	}
+	if cap > 0 {
+		f.ExplicitOutput, f.OutputTokens, f.OutputBasis = cap, cap, "request."+key
 	}
 	format := nestedMap(body, "response_format")
 	if kind == APIResponses {
@@ -193,6 +210,31 @@ func analyzeTwoStage(body map[string]any, kind APIKind, p FeatureProfile) (TwoSt
 	}
 	f.Complexity = clamp01(f.Complexity)
 	return f, nil
+}
+
+// 资格检查与实际派发走同一协议准备函数。原生 Responses 读 max_output_tokens，
+// 受限 shim 先映射为 Chat，再按同名字段覆盖 Target 的默认值。
+func (r *TwoStageResult) deploymentEligibility(t ResolvedTarget, e ResolvedEndpoint, kind APIKind, body map[string]any) string {
+	f := r.Features
+	if len(t.ExtraBody) != 0 {
+		protocol := kind
+		if kind == APIResponses && !f.NativeRequired && !targetSupportsKind(t, e, APIResponses) && f.ShimBody != nil {
+			protocol, body = APIChat, f.ShimBody
+		}
+		prepared := linkedExtensions().Provider.Prepare(body, t, e, protocol)
+		limit, _, err := explicitOutputLimit(prepared, protocol)
+		if err != nil {
+			return "max_output_tokens.invalid"
+		}
+		if limit > 0 {
+			if r.targetOutput == nil {
+				r.targetOutput = make(map[string]int)
+			}
+			r.targetOutput[t.Name] = limit
+			f.ExplicitOutput, f.OutputTokens = limit, limit
+		}
+	}
+	return targetTwoStageEligibility(t, e, f, kind)
 }
 
 func targetTwoStageEligibility(t ResolvedTarget, e ResolvedEndpoint, f TwoStageFeatures, kind APIKind) string {
@@ -323,7 +365,7 @@ func (s *Server) planTwoStageAnalyzed(route RouteConfig, body map[string]any, ki
 		t, ok := s.targetByName(id)
 		reason := "target_not_found_or_disallowed"
 		if ok {
-			reason = targetTwoStageEligibility(t, s.cfg.Runtime.Endpoints[t.AccountID], features, kind)
+			reason = result.deploymentEligibility(t, s.cfg.Runtime.Endpoints[t.AccountID], kind, body)
 			model := compiled.Models[t.ModelID]
 			if model.DeploymentPool != "" && !stringInSlice(id, compiled.Pools[model.DeploymentPool].Members) {
 				reason = "deployment_pool.outside_scope"
@@ -526,7 +568,11 @@ func scoreModelChoice(c Config, model CompiledModel, targets []string, resolved 
 		if f.Stream && obs.TTFTSamples > 0 {
 			latency = (p.PriorStrength*latency + float64(obs.TTFTSamples)*obs.TTFTP95MS) / (p.PriorStrength + float64(obs.TTFTSamples))
 		}
-		cost := expectedTargetCost(t, f, p.Currency)
+		costFeatures := f
+		if limit := r.targetOutput[id]; limit > 0 {
+			costFeatures.ExplicitOutput, costFeatures.OutputTokens = limit, limit
+		}
+		cost := expectedTargetCost(t, costFeatures, p.Currency)
 		costFit := 0.0
 		if cost != nil {
 			costFit = math.Exp(-*cost / p.CostScale)
@@ -550,7 +596,7 @@ func scoreModelChoice(c Config, model CompiledModel, targets []string, resolved 
 				Components: map[string]float64{"quality": p.Weights.Quality * quality, "capability": p.Weights.Capability * headroom, "task_match": p.TaskMatchWeight * taskMatch, "model_uncertainty": -p.ModelUncertaintyWeight * uncertainty, "reliability": p.Weights.Reliability * reliability, "cost": p.Weights.Cost * costFit, "latency": p.Weights.Latency * latencyFit, "cache": p.Weights.Cache * cache, "sticky": p.Weights.Sticky * sticky, "load": -p.LoadWeight * math.Min(load, 1), "deployment_uncertainty": -p.DeploymentUncertaintyWeight * deploymentUncertainty, "keyword": rule, "judge": judgeAdjustment}}
 		}
 	}
-	choice.PlannedTarget = chooseDeployment(c, targets, resolved, r.Observation, p, r.Seed+":"+model.ID)
+	choice.PlannedTarget = chooseDeployment(c, targets, resolved, r.Observation, p, r.Seed+":"+model.ID, "")
 	return choice
 }
 
@@ -626,7 +672,7 @@ func highestPriorityTargets(c Config, targets []string, resolved map[string]Reso
 	return out
 }
 
-func chooseDeployment(c Config, targets []string, resolved map[string]ResolvedTarget, observation RoutingObservation, p RoutingProfile, seed string) string {
+func chooseDeployment(c Config, targets []string, resolved map[string]ResolvedTarget, observation RoutingObservation, p RoutingProfile, seed, avoidDomain string) string {
 	available := []string{}
 	for _, id := range targets {
 		t, ok := resolved[id]
@@ -642,6 +688,18 @@ func chooseDeployment(c Config, targets []string, resolved map[string]ResolvedTa
 	available = highestPriorityTargets(c, available, resolved)
 	if len(available) == 0 {
 		return ""
+	}
+	// 只在最高可用层内优先跨域。若这一层全在同一故障域，保留该层的所有部署。
+	if avoidDomain != "" {
+		cross := make([]string, 0, len(available))
+		for _, id := range available {
+			if deploymentDomain(resolved[id]) != avoidDomain {
+				cross = append(cross, id)
+			}
+		}
+		if len(cross) > 0 {
+			available = cross
+		}
 	}
 	stickyLoad := 1.5
 	if t, ok := resolved[observation.Sticky]; ok {
