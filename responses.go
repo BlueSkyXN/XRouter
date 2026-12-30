@@ -32,6 +32,9 @@ func (s *Server) handleResponsesDirectLike(w http.ResponseWriter, r *http.Reques
 	// Smart 请求只执行一份两阶段计划；实际部署的协议决定原生转发还是受限 shim。
 	if decision.Smart != nil {
 		result := s.callWithFallback(r.Context(), body, decision, APIResponses, r)
+		if writeRequestDeadline(w, r) {
+			return
+		}
 		if result.Err != nil && result.Status == 0 {
 			writeError(w, http.StatusBadGateway, "upstream_error", result.Err.Error())
 			return
@@ -89,6 +92,9 @@ func (s *Server) handleResponsesDirectLike(w http.ResponseWriter, r *http.Reques
 		d := decision
 		d.TargetNames = []string{name}
 		result = s.callWithFallback(r.Context(), payload, d, kind, withExecutionNode(r, plan.Nodes[i]))
+		if writeRequestDeadline(w, r) {
+			return
+		}
 		attempted = true
 		if result.Err != nil || result.Status < 200 || result.Status >= 300 {
 			if (result.Status > 0 && !retryableStatus(result.Status)) || r.Context().Err() != nil {

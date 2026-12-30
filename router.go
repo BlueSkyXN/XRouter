@@ -133,6 +133,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, kind AP
 	}()
 
 	decision, err := s.resolve(model, body, kind, r)
+	if writeRequestDeadline(rec, r) {
+		return
+	}
 	if err != nil {
 		evt := NewRequestEvent(requestID, "failed", "", model)
 		evt.Error = &TypedError{Code: "route_error", Message: err.Error(), Type: "validation"}
@@ -611,6 +614,15 @@ func (s *Server) moaRouteForAuto(autoRouteName string, route RouteConfig, contro
 	return moa, autoRouteName + "#moa", nil
 }
 
+// 仅在尚未提交响应时检查请求时限。Flow 可能把上游超时汇总成 quorum 等业务错误。
+func writeRequestDeadline(w http.ResponseWriter, r *http.Request) bool {
+	if !errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+		return false
+	}
+	writeError(w, http.StatusGatewayTimeout, "request_deadline_exceeded", "request deadline exhausted before upstream completion")
+	return true
+}
+
 func (s *Server) handleDirectLike(w http.ResponseWriter, r *http.Request, body map[string]any, decision RouteDecision, kind APIKind) {
 	stream := getBool(body, "stream")
 	sid := sessionIDWithControls(r, body, decision.Controls)
@@ -641,15 +653,20 @@ func (s *Server) handleDirectLike(w http.ResponseWriter, r *http.Request, body m
 }
 
 func (s *Server) handleStreamWithFallback(w http.ResponseWriter, r *http.Request, body map[string]any, decision RouteDecision, kind APIKind, sid string) {
-	if decision.Smart != nil {
-		s.handleTwoStageStream(w, r, body, decision, kind, sid)
+	plan := s.planner.CompileResolvedPlan(decision)
+	r, err := s.prepareExecutionPlan(r.Context(), r, plan)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "upstream_error", err.Error())
 		return
 	}
-	plan := s.planner.CompileResolvedPlan(decision)
-	r = s.bindExecutionPlan(r, plan)
+	if decision.Smart != nil {
+		s.handleTwoStageStream(w, r, body, decision, kind, sid, plan)
+		return
+	}
 	var last UpstreamResult
-	for i, targetName := range decision.TargetNames {
-		res := s.streamTarget(r.Context(), w, targetName, kind, body, withExecutionNode(r, plan.Nodes[i]))
+	for _, node := range plan.Nodes {
+		targetName := node.TargetID
+		res := s.streamTarget(r.Context(), w, targetName, kind, body, withExecutionNode(r, node))
 		s.metrics.RecordResult(r.Context(), decision.RouteName, targetName, res)
 		last = res
 		if res.Err == nil && res.Status >= 200 && res.Status < 300 && res.ResponseStatus != "failed" && res.ResponseStatus != "incomplete" {
@@ -667,9 +684,16 @@ func (s *Server) handleStreamWithFallback(w http.ResponseWriter, r *http.Request
 			}
 			return
 		}
-		if res.Status > 0 && !retryableStatus(res.Status) {
+		if r.Context().Err() != nil || (res.Status > 0 && !retryableStatus(res.Status)) {
 			break
 		}
+	}
+	s.writeStreamFailure(w, r, decision, last)
+}
+
+func (s *Server) writeStreamFailure(w http.ResponseWriter, r *http.Request, decision RouteDecision, last UpstreamResult) {
+	if writeRequestDeadline(w, r) || r.Context().Err() != nil {
+		return
 	}
 	if last.Body != nil && last.Status > 0 {
 		s.writeUpstreamResult(w, decision, last)
@@ -684,7 +708,6 @@ func (s *Server) handleStreamWithFallback(w http.ResponseWriter, r *http.Request
 
 func (s *Server) callWithFallback(ctx context.Context, body map[string]any, d RouteDecision, kind APIKind, incoming *http.Request) UpstreamResult {
 	plan := s.planner.CompileResolvedPlan(d)
-	incoming = s.bindExecutionPlan(incoming, plan)
 	result := s.executor.Execute(ctx, plan, body, kind, incoming, ExecModeNormal)
 	if result.FinalResult == nil {
 		return UpstreamResult{Err: result.Err}

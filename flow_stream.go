@@ -139,8 +139,8 @@ func (s *Server) handleMoVStream(w http.ResponseWriter, r *http.Request, body ma
 func (s *Server) streamSynthesis(w http.ResponseWriter, r *http.Request, body map[string]any, kind APIKind, flow *flowStreamPlan) UpstreamResult {
 	ctx := r.Context()
 	route := *flow.plan.Route
-	if s.scheduler.RemainingCalls(scheduleID(ctx)) < len(route.References)+1 {
-		return UpstreamResult{Err: fmt.Errorf("%w: synthesis requires references and a reducer", ErrRequestBudget)}
+	if err := s.checkSynthesisBudget(ctx, route); err != nil {
+		return UpstreamResult{Err: err}
 	}
 	refs := s.collectReferenceCalls(ctx, r, route, flow.plan.RouteID+"/synthesize-v2", func(i int, target string) (map[string]any, APIKind) {
 		if kind == APIChat {

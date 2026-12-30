@@ -27,6 +27,9 @@ func (s *Server) handleMoVChat(w http.ResponseWriter, r *http.Request, body map[
 		return
 	}
 	res, err := s.executeMoVChat(r.Context(), r, body, decision)
+	if writeRequestDeadline(w, r) {
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "mov_error", err.Error())
 		return
@@ -53,6 +56,9 @@ func (s *Server) handleMoVResponses(w http.ResponseWriter, r *http.Request, body
 		if primary != "" && s.supportsProtocol(primary, APIResponses) {
 			decision.TargetNames = []string{primary}
 			res := s.callWithFallback(r.Context(), body, decision, APIResponses, r)
+			if writeRequestDeadline(w, r) {
+				return
+			}
 			if res.Err != nil || res.Status < 200 || res.Status >= 300 {
 				s.writeResponsesFailure(w, decision, res)
 				return
@@ -74,6 +80,9 @@ func (s *Server) handleMoVResponses(w http.ResponseWriter, r *http.Request, body
 	}
 	chatBody["model"] = body["model"]
 	chatRes, err := s.executeMoVChat(r.Context(), r, chatBody, decision)
+	if writeRequestDeadline(w, r) {
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "mov_error", err.Error())
 		return
@@ -221,6 +230,9 @@ func (s *Server) movParallelSynthesize(ctx context.Context, r *http.Request, bod
 func (s *Server) movParallelSynthesizeV2(ctx context.Context, r *http.Request, body map[string]any, decision RouteDecision) (UpstreamResult, error) {
 	route, err := synthesisRoute(decision.Route)
 	if err != nil {
+		return UpstreamResult{}, err
+	}
+	if err := s.checkSynthesisBudget(ctx, route); err != nil {
 		return UpstreamResult{}, err
 	}
 	refs := s.collectReferences(ctx, r, body, route, decision.RouteName+"/synthesize-v2")

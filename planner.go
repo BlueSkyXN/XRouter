@@ -119,6 +119,7 @@ type TypedPlan struct {
 
 // PlanNode 计划节点
 type PlanNode struct {
+	callLimit        int // 裁减后可用的派发次数，0 表示允许尝试每个候选部署一次。
 	NodeID           string
 	NodeType         string // invoke/select/fanout/judge/verify/gate/reduce/race/fallback/shadow/emit
 	TargetID         string
@@ -731,7 +732,7 @@ func (p *PurePlanner) compileMoVPlan(plan *TypedPlan, route RouteConfig, models 
 		// Observer 是 posthoc 后台旁路（独立 background 预算），不进 essential 上界。
 		add("primary", "invoke", firstAvailable(route.Target, route.Candidates, []string{route.Aggregator}), "essential", nil)
 	case "hedged_race_v1":
-		// 上界 = 主尝试 + 全部备用（阈值到或主失败后都会派发）。
+		// 上界为主尝试加全部备用，备用只在阈值到达后才有资格启动。
 		targets := uniqueStrings(route.Race.Targets)
 		if len(targets) == 0 {
 			targets = uniqueStrings(append(append([]string{}, route.Candidates...), route.Target))
@@ -831,46 +832,43 @@ func (p *PurePlanner) buildPlanEvent(req PlanRequest, plan *TypedPlan) *PlanEven
 	return evt
 }
 
-// planWorstCalls 统计计划的最坏派发调用数：Auto 节点按其全部获准部署计。
+// Auto 节点的候选范围决定可选部署，预算另行限制实际尝试次数。
+func (n PlanNode) callBound() int {
+	if n.callLimit > 0 {
+		return n.callLimit
+	}
+	return max(1, len(n.CandidateTargets))
+}
+
 func planWorstCalls(plan *TypedPlan) int {
 	n := 0
 	for _, node := range plan.Nodes {
-		worst := len(node.CandidateTargets)
-		if worst == 0 {
-			worst = 1
-		}
-		n += worst
+		n += node.callBound()
 	}
 	return n
 }
 
-// trimPlanToBudget 在预算不足时裁剪计划。full→single 阶梯只作用于 direct/auto
-// （最终写手=primary 永不裁掉）；Flow 的安全裁剪（保 verifier/reducer）由
-// M3 执行器实现前，超预算明确失败，不做假裁剪。
+// direct/auto 可只保留 primary。保留同模型的部署选择权，避免固定到已满的账号。
+// 多模型 Flow 仍由各自的契约保护 reducer、verifier 等必要角色。
 func trimPlanToBudget(plan *TypedPlan, maxCalls int) (string, bool) {
 	if planWorstCalls(plan) <= maxCalls {
-		return "full", true
+		return plan.Variant, true
 	}
-	if plan.PlanType != "direct" && plan.PlanType != "auto" {
-		return "full", false
+	if maxCalls <= 0 || (plan.PlanType != "direct" && plan.PlanType != "auto") {
+		return plan.Variant, false
 	}
-	for i := range plan.Nodes {
-		if plan.Nodes[i].NodeID == "primary" {
-			primary := plan.Nodes[i]
+	for _, primary := range plan.Nodes {
+		if primary.NodeID == "primary" {
+			primary.callLimit = min(maxCalls, primary.callBound())
 			plan.Nodes = []PlanNode{primary}
-			plan.MaxCalls = len(primary.CandidateTargets)
-			if plan.MaxCalls == 0 {
-				plan.MaxCalls = 1
-			}
+			plan.MaxCalls = primary.callLimit
 			plan.Variant = "single_strong"
-			plan.DegradeReason = "request budget trim kept only the primary deployment"
-			if plan.MaxCalls <= maxCalls {
-				return plan.Variant, true
-			}
-			return plan.Variant, false
+			plan.Degraded = true
+			plan.DegradeReason = fmt.Sprintf("request budget kept the primary node with a call limit of %d", plan.MaxCalls)
+			return plan.Variant, true
 		}
 	}
-	return "full", false
+	return plan.Variant, false
 }
 
 // CompileResolvedPlan preserves the actual request decision (judge, keyword

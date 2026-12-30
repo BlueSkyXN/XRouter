@@ -83,9 +83,7 @@ func compileTwoStagePlan(d RouteDecision) *TypedPlan {
 			DependsOn:        deps,
 		})
 	}
-	for _, node := range plan.Nodes {
-		plan.MaxCalls += len(node.CandidateTargets)
-	}
+	plan.MaxCalls = planWorstCalls(plan)
 	if plan.MaxCalls == 0 {
 		plan.Degraded, plan.DegradeReason = true, "two-stage decision has no executable deployment"
 	}
@@ -116,7 +114,7 @@ func (s *Server) executeAutoNode(ctx context.Context, plan *TypedPlan, n *PlanNo
 		}
 		return UpstreamResult{TargetName: n.TargetID, Err: fmt.Errorf("model %q has no available deployment in the authorized scope", n.ModelID)}
 	}
-	for {
+	for calls := 0; calls < n.callBound(); {
 		if ctx.Err() != nil {
 			return UpstreamResult{Err: ctx.Err()}
 		}
@@ -133,6 +131,9 @@ func (s *Server) executeAutoNode(ctx context.Context, plan *TypedPlan, n *PlanNo
 			continue
 		}
 		res := s.callLeasedTarget(ctx, lease, target, payloadKind, payload, incoming)
+		if res.UpstreamAttempted {
+			calls++
+		}
 		if kind == APIResponses && payloadKind == APIChat {
 			res.ResponsesShim = true
 		}
@@ -145,6 +146,7 @@ func (s *Server) executeAutoNode(ctx context.Context, plan *TypedPlan, n *PlanNo
 		// 真实 retryable 失败后优先跨 failure domain 重选，但不越出获准范围。
 		failedDomain = s.targetFailureDomain(targetName)
 	}
+	return exhausted()
 }
 
 // targetFailureDomain 返回已编译的 failure domain；未配置时按账号区分，不折叠。
@@ -221,32 +223,20 @@ func (s *Server) pickAutoTarget(plan *TypedPlan, n *PlanNode, kind APIKind, body
 
 // handleTwoStageStream 流式路径复用同一范围选择与租约逻辑，不复制第二个评分器。
 // 响应一旦提交不再更换 writer；客户端取消与超时向下传递，缺 usage 记为 unknown。
-func (s *Server) handleTwoStageStream(w http.ResponseWriter, r *http.Request, body map[string]any, decision RouteDecision, kind APIKind, sid string) {
-	plan := s.planner.CompileResolvedPlan(decision)
-	r = s.bindExecutionPlan(r, plan)
+func (s *Server) handleTwoStageStream(w http.ResponseWriter, r *http.Request, body map[string]any, decision RouteDecision, kind APIKind, sid string, plan *TypedPlan) {
 	var last UpstreamResult
 	shadowsLaunched := false
 	failedDomain := ""
-	fail := func() {
-		if last.Body != nil && last.Status > 0 {
-			s.writeUpstreamResult(w, decision, last)
-			return
-		}
-		if last.Err != nil {
-			writeError(w, http.StatusBadGateway, "upstream_error", last.Err.Error())
-			return
-		}
-		writeError(w, http.StatusBadGateway, "upstream_error", "all upstreams failed")
-	}
+attempts:
 	for i := range plan.Nodes {
 		n := &plan.Nodes[i]
 		if n.NodeID != "primary" && n.NodeType != "fallback" {
 			continue
 		}
 		tried := map[string]bool{}
-		for {
+		for calls := 0; calls < n.callBound(); {
 			if r.Context().Err() != nil {
-				return
+				break attempts
 			}
 			// 流式不做协议降级：只尝试真正支持当前协议的目标。
 			targetName := s.pickAutoTarget(plan, n, kind, body, r, tried, func(t ResolvedTarget, e ResolvedEndpoint) bool {
@@ -259,11 +249,14 @@ func (s *Server) handleTwoStageStream(w http.ResponseWriter, r *http.Request, bo
 			if err != nil {
 				tried[targetName] = true
 				if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
-					return
+					break attempts
 				}
 				continue
 			}
 			res := s.streamLeasedTarget(r.Context(), w, lease, target, kind, body, withExecutionNode(r, *n))
+			if res.UpstreamAttempted {
+				calls++
+			}
 			s.metrics.RecordResult(r.Context(), plan.RouteID, res.TargetName, res)
 			last = res
 			succeeded := res.Err == nil && res.Status >= 200 && res.Status < 300
@@ -280,12 +273,11 @@ func (s *Server) handleTwoStageStream(w http.ResponseWriter, r *http.Request, bo
 				return
 			}
 			if res.Status > 0 && !retryableStatus(res.Status) {
-				fail()
-				return
+				break attempts
 			}
 			tried[targetName] = true
 			failedDomain = s.targetFailureDomain(targetName)
 		}
 	}
-	fail()
+	s.writeStreamFailure(w, r, decision, last)
 }

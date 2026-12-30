@@ -36,6 +36,20 @@ type PlanExecutor struct{ server *Server }
 
 func NewPlanExecutor(s *Server) *PlanExecutor { return &PlanExecutor{server: s} }
 
+// 先按 Judge 等已发生的调用裁减，再发布实际执行计划。流式与非流式共用此入口。
+func (s *Server) prepareExecutionPlan(ctx context.Context, r *http.Request, plan *TypedPlan) (*http.Request, error) {
+	if id := scheduleID(ctx); id != "" {
+		remaining := s.scheduler.RemainingCalls(id)
+		if _, ok := trimPlanToBudget(plan, remaining); !ok {
+			return r, fmt.Errorf("%w: %s plan cannot fit its %d potential calls into the remaining %d", ErrRequestBudget, plan.PlanType, planWorstCalls(plan), remaining)
+		}
+		if plan.Degraded && plan.PlanType == "direct" {
+			s.planner.estimatePlanCostLatency(plan)
+		}
+	}
+	return s.bindExecutionPlan(r, plan), nil
+}
+
 func (pe *PlanExecutor) Execute(ctx context.Context, plan *TypedPlan, body map[string]any, kind APIKind, incoming *http.Request, mode ExecutionMode) *PlanExecutionResult {
 	start := time.Now()
 	result := &PlanExecutionResult{Mode: mode, NodeResults: []NodeResult{}, Events: []any{}}
@@ -68,13 +82,11 @@ func (pe *PlanExecutor) Execute(ctx context.Context, plan *TypedPlan, body map[s
 			incoming = incoming.WithContext(ctx)
 		}
 	}
-	// 预算上界检查：最坏派发数超过剩余预算时按变体裁剪；无法安全裁剪明确失败。
-	if remaining := pe.server.scheduler.RemainingCalls(scheduleID(ctx)); planWorstCalls(plan) > remaining {
-		if _, ok := trimPlanToBudget(plan, remaining); !ok {
-			result.Err = fmt.Errorf("plan worst-case %d calls exceed remaining request budget %d; no safe trim for %s plans", planWorstCalls(plan), remaining, plan.PlanType)
-			return result
-		}
+	incoming, result.Err = pe.server.prepareExecutionPlan(ctx, incoming, plan)
+	if result.Err != nil {
+		return result
 	}
+	result.PlanID = plan.PlanID
 	switch plan.PlanType {
 	case "direct", "auto":
 		for i := range plan.Nodes {
