@@ -64,6 +64,7 @@ Provider credentials 应优先通过环境变量注入，例如 `OPENAI_API_KEY`
 ├── scripts/
 │   ├── check-docs.sh              # docs/examples/workflow contract checks
 │   ├── smoke-local.sh             # non-live local HTTP smoke test
+│   ├── smoke-container.py         # local amd64 image startup and restart checks
 │   ├── smoke-console.py           # standalone Core + Console binary smoke
 │   ├── smoke-platform.py          # Core + Platform binary integration smoke
 │   ├── smoke-recovery.py          # disposable process crash / ACK / drain checks
@@ -254,6 +255,7 @@ make build and ./dist/xrouter -version
 scripts/smoke-local.sh non-live HTTP smoke
 make release-snapshot VERSION=v0.0.0-ci
 Docker buildx for linux/amd64 and linux/arm64 without pushing
+Linux amd64 container smoke for both Core and Platform
 upload binary and release snapshot artifacts
 ```
 

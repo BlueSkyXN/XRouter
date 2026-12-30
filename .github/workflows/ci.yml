@@ -178,10 +178,20 @@ jobs:
     name: Docker / ${{ matrix.file }}
     needs: go
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BUILD_ARGS: |
+        VERSION=ci-${{ github.sha }}
+        COMMIT=${{ github.sha }}
+        DATE=ci
     strategy:
       fail-fast: false
       matrix:
-        file: [Dockerfile, platform/Dockerfile]
+        include:
+          - file: Dockerfile
+            image: xrouter
+          - file: platform/Dockerfile
+            image: xrouter-platform
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -196,7 +206,16 @@ jobs:
           file: ${{ matrix.file }}
           platforms: linux/amd64,linux/arm64
           push: false
-          build-args: |
-            VERSION=ci-${{ github.sha }}
-            COMMIT=${{ github.sha }}
-            DATE=ci
+          build-args: ${{ env.BUILD_ARGS }}
+      - name: Load the amd64 image from the same builder
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: ${{ matrix.image }}:ci-${{ github.sha }}
+          build-args: ${{ env.BUILD_ARGS }}
+      - name: Smoke test the local image
+        run: python3 scripts/smoke-container.py "${{ matrix.image }}" "$GITHUB_SHA"

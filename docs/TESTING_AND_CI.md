@@ -117,16 +117,19 @@ Docs / examples contract
 Go / race tests
 Local / non-live smoke
 Release snapshot / packages
-Docker / build
+Docker / Dockerfile
+Docker / platform/Dockerfile
 ```
 
-The Docker build job runs after the Go build job:
+The two Docker matrix jobs run after the Go build job. Each uses the repository root as its context and the same commit and version arguments for both builds.
 
 ```text
 checkout
 setup-qemu
 setup-buildx
 docker buildx build for linux/amd64 and linux/arm64 without pushing
+load linux/amd64 into the runner's local engine using the same Buildx builder
+python3 scripts/smoke-container.py for the matching product and GitHub SHA
 ```
 
 There is no Rust job and no Cargo toolchain dependency.
@@ -185,10 +188,7 @@ curl http://127.0.0.1:8080/debug/prefix-cache
 
 ## Docker check
 
-```bash
-docker build -t xrouter:go .
-docker run --rm -p 8080:8080 xrouter:go
-```
+Follow the [local image checks](OPERATIONS.md#check-both-images-locally) to reproduce the CI startup and restart tests. The matrix runs the amd64 images. The arm64 images receive build coverage only. The separate product job runs the Core and Platform integration tests with a mock provider.
 
 ## Regression suite and fixture behavior
 

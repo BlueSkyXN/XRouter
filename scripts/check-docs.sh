@@ -34,6 +34,7 @@ required_files=(
   "examples/responses.smart-router.json"
   "scripts/check-docs.sh"
   "scripts/smoke-local.sh"
+  "scripts/smoke-container.py"
   "scripts/smoke-console.py"
   "scripts/smoke-platform.py"
   "scripts/smoke-recovery.py"
@@ -124,6 +125,7 @@ ci = pathlib.Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
 for needle in (
     "scripts/check-docs.sh",
     "scripts/smoke-local.sh",
+    "scripts/smoke-container.py",
     "actionlint",
     "make check-product",
     "platform/Dockerfile",

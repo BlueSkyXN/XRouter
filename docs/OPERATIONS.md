@@ -151,6 +151,21 @@ Both Dockerfiles use the repository root as the build context. Each builds its o
 
 Both binaries print their injected build identity with `-version`. Each release archive contains `xrouter` and `xrouter-platform`. The release includes one `SHA256SUMS` file covering all archives.
 
+### Check both images locally
+
+Run these commands from a clean checkout on a Linux amd64 host with Python 3 and a local Docker engine at `/var/run/docker.sock`. The build uses the base images and locked dependencies. The smoke test only runs images already in the local engine.
+
+```bash
+sha="$(git rev-parse HEAD)"
+make docker docker-platform VERSION="ci-$sha" COMMIT="$sha" DATE=ci
+python3 scripts/smoke-container.py xrouter "$sha"
+python3 scripts/smoke-container.py xrouter-platform "$sha"
+```
+
+Each test checks the running process's user, build identity, health, API and embedded HTML, JavaScript and CSS. Core first starts with its default command. A second container enables Console and writes a new journal and a synthetic credential under `/tmp/core-state`. Platform uses its default SQLite path on a new anonymous volume and creates a team. After stopping and starting the same containers, the tests check the journal producer ID, credential metadata and team ID.
+
+The tests use generated credentials and random host ports bound to loopback. They mount no host directories and make no inference requests. Cleanup removes only the test containers and their anonymous volumes. The Core test directory lasts for that container's lifetime. For replacement or upgrades, mount persistent storage and follow the [restore guide](RESTORE.md).
+
 ## Smoke Checks
 
 Health check:
