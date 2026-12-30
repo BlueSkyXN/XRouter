@@ -21,6 +21,7 @@ sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location('helpers', ROOT / 'scripts/smoke-platform.py')
 helpers = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(helpers)
+OWNER_LABEL = 'io.xrouter.smoke-owner'
 
 
 def docker(*args, env=None):
@@ -31,17 +32,36 @@ def docker(*args, env=None):
     ).strip()
 
 
+def owned_container(name, owner, image, reported):
+    # 按本次生成的完整名称查询，既不枚举已有容器，也不读回环境中的凭据。
+    fields = '{{.Id}} {{.Name}} {{.Image}} {{index .Config.Labels "%s"}}' % OWNER_LABEL
+    identity = docker('container', 'inspect', '--format', fields, name)
+    cid = identity.partition(' ')[0]
+    if (not re.fullmatch('[0-9a-f]{64}', cid) or identity != f'{cid} /{name} {image} {owner}'
+            or (reported is not None and reported != cid)):
+        raise RuntimeError(f'Cannot confirm container ownership for {name}')
+    return cid
+
+
 @contextmanager
 def container(image, ports, env, config=None):
-    options = ['--pull=never', '--cap-drop=ALL', '--security-opt=no-new-privileges']
+    name = 'xrouter-smoke-' + secrets.token_hex(16)
+    owner = secrets.token_hex(16)
+    options = ['--pull=never', '--cap-drop=ALL', '--security-opt=no-new-privileges',
+               '--name', name, '--label', f'{OWNER_LABEL}={owner}']
     for port in ports:
         options.extend(['--publish', f'127.0.0.1::{port}'])
-    for name in env:
-        options.extend(['--env', name])
+    for key in env:
+        options.extend(['--env', key])
     command = [] if config is None else ['-config', '/tmp/smoke.json']
-    cid = docker('create', *options, image, *command, env=env)
-    assert re.fullmatch('[0-9a-f]{64}', cid), 'unexpected container ID'
+    reported = None
+    failed = True
     try:
+        receipt = docker('create', *options, image, *command, env=env)
+        if not re.fullmatch('[0-9a-f]{64}', receipt):
+            raise AssertionError('unexpected container ID')
+        reported = receipt
+        cid = owned_container(name, owner, image, reported)
         if config is not None:
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp, 'smoke.json')
@@ -49,9 +69,16 @@ def container(image, ports, env, config=None):
                 path.chmod(0o644)  # 非 root 只读，文件里仅有凭据引用。
                 docker('cp', str(path), cid + ':/tmp/smoke.json')
         yield cid
+        failed = False
     finally:
-        # -v 同时清掉该容器新建的匿名卷，不接受现有容器、命名卷或宿主目录。
-        docker('rm', '--force', '--volumes', cid)
+        # create 超时或回执损坏时引擎仍可能已创建容器及匿名卷。只按核实过的完整 ID 删除。
+        try:
+            cid = owned_container(name, owner, image, reported)
+            docker('rm', '--force', '--volumes', cid)
+        except Exception as exc:
+            if not failed:
+                raise
+            print(f'Cleanup unconfirmed for {name} ({type(exc).__name__})', file=sys.stderr)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -128,10 +155,11 @@ def check_core(image, sha):
         env[name] = secrets.token_urlsafe(32)
     env['SMOKE_MASTER'] = base64.b64encode(secrets.token_bytes(32)).decode()
     with container(image, [8080, 8081], env, config) as cid:
+        ui = None
         for fresh in (True, False):
             start(cid, 8080)
             admin = origin(cid, 8081)
-            helpers.check_embedded_ui(admin, '/console/')
+            ui = helpers.check_embedded_ui(admin, '/console/', previous=ui)
             console = api(admin + '/console/api')
             console('/login', {'password': env['SMOKE_CONSOLE']})
             assert console('/runtime/status')['persistent_state'] is True
@@ -153,6 +181,7 @@ def check_platform(image, sha):
     )}
     # 保持镜像的默认入口、监听地址、SQLite 路径和 VOLUME。Core 地址仅指向容器自身。
     with container(image, [8090], env) as cid:
+        ui = None
         for fresh in (True, False):
             base = start(cid, 8090)
             version = docker('exec', cid, '/app/xrouter-platform', '-version')
@@ -161,7 +190,7 @@ def check_platform(image, sha):
             assert any(m['Type'] == 'volume' and m['Destination'] == '/app/platform-data' and m['RW']
                        for m in mounts), 'missing writable SQLite volume'
             docker('exec', cid, '/bin/sh', '-c', 'test -s /app/platform-data/platform.db')
-            helpers.check_embedded_ui(base)
+            ui = helpers.check_embedded_ui(base, previous=ui)
             platform = api(base + '/api')
             platform('/me', expected=401)
             platform('/login', {'username': 'admin', 'password': env['PLATFORM_ADMIN_PASSWORD']})
@@ -188,7 +217,7 @@ def main():
     assert platform == 'linux/amd64', 'expected a local linux/amd64 image'
     check = check_core if args.product == 'xrouter' else check_platform
     check(image, args.sha)
-    print(f'{tag} passed: linux/amd64, non-root, version, health, bundled UI, API and restart')
+    print(f'{tag} passed: linux/amd64, non-root, version, health, HTTP assets, API and restart')
 
 
 if __name__ == '__main__':

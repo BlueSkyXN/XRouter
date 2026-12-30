@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """本地二进制集成验收；只访问临时 mock provider，不访问真实服务。"""
 import base64
+import hashlib
 import http.cookiejar
 import json
 import os
@@ -146,19 +147,31 @@ def ready(base, process):
     raise AssertionError('temporary service did not become ready')
 
 
-def check_embedded_ui(base, prefix='/'):
-    """读回两套制品各自的入口与静态资源，防止缺文件时只收到 SPA 兜底页。"""
-    with urllib.request.urlopen(base + prefix, timeout=5) as res:
-        assert res.status == 200 and res.headers.get_content_type() == 'text/html'
-        page = res.read().decode()
+def check_embedded_ui(base, prefix='/', *, previous=None):
+    """完整读回入口及其引用的 JS/CSS，可跨重启比对内容。浏览器交互另行验证。"""
+    fingerprints = {}
+
+    def read(path, expected):
+        with urllib.request.urlopen(base + path, timeout=5) as res:
+            mime = res.headers.get_content_type()
+            assert res.status == 200 and mime in expected, (path, mime)
+            raw = res.read()
+            size = res.headers.get('Content-Length')
+            assert size is None or len(raw) == int(size), (path, 'content length mismatch')
+            text = raw.decode('utf-8')
+            assert text.strip(), (path, 'empty response')
+            fingerprints[path] = hashlib.sha256(raw).digest()
+            return text
+
+    page = read(prefix, {'text/html'})
     assets = re.findall(r'(?:src|href)="([^"]+\.(?:js|css))"', page)
     assert {Path(path).suffix for path in assets} == {'.js', '.css'}, 'missing UI assets'
     for path in assets:
         assert path.startswith(prefix + 'assets/'), 'wrong UI base path'
-        with urllib.request.urlopen(base + path, timeout=5) as res:
-            mime = res.headers.get_content_type()
-            expected = {'text/css'} if path.endswith('.css') else {'text/javascript', 'application/javascript'}
-            assert res.status == 200 and mime in expected and res.read(1), (path, mime)
+        read(path, {'text/css'} if path.endswith('.css') else {'text/javascript', 'application/javascript'})
+    if previous is not None:
+        assert fingerprints == previous, 'HTTP assets changed after restart'
+    return fingerprints
 
 
 def check_synthesis(mock, api, platform, key, team, app, revision):

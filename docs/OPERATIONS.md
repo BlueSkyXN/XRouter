@@ -162,9 +162,13 @@ python3 scripts/smoke-container.py xrouter "$sha"
 python3 scripts/smoke-container.py xrouter-platform "$sha"
 ```
 
-Each test checks the running process's user, build identity, health, API and embedded HTML, JavaScript and CSS. Core first starts with its default command. A second container enables Console and writes a new journal and a synthetic credential under `/tmp/core-state`. Platform uses its default SQLite path on a new anonymous volume and creates a team. After stopping and starting the same containers, the tests check the journal producer ID, credential metadata and team ID.
+Each test checks the running process's user, build identity, health and API. Core first starts with its default command. A second container enables Console and writes a new journal and a synthetic credential under `/tmp/core-state`. Platform uses its default SQLite path on a new anonymous volume and creates a team. After stopping and starting the same containers, the tests check the journal producer ID, credential metadata and team ID.
 
-The tests use generated credentials and random host ports bound to loopback. They mount no host directories and make no inference requests. Cleanup removes only the test containers and their anonymous volumes. The Core test directory lasts for that container's lifetime. For replacement or upgrades, mount persistent storage and follow the [restore guide](RESTORE.md).
+The HTTP checks read the HTML and its linked JavaScript and CSS in full. They verify MIME types, nonempty UTF-8 content and any declared content length, then compare the asset paths and SHA-256 digests across the restart. These checks do not execute JavaScript or render a page, so a consistently broken bundle can pass. Verify rendering and interaction in a browser using the [UI guide](../web/USAGE.md).
+
+The tests use generated credentials and random host ports bound to loopback. They mount no host directories and make no inference requests. If Docker loses the creation receipt, the test still fails and checks the exact random container name, ownership label, image and full ID before removing the container and its anonymous volumes. If ownership cannot be confirmed, the test reports the name for inspection and skips removal.
+
+The Core test directory lasts for that container's lifetime. For replacement or upgrades, mount persistent storage and follow the [restore guide](RESTORE.md).
 
 ## Smoke Checks
 

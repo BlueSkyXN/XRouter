@@ -35,6 +35,7 @@ required_files=(
   "scripts/check-docs.sh"
   "scripts/smoke-local.sh"
   "scripts/smoke-container.py"
+  "scripts/test_smoke_container.py"
   "scripts/smoke-console.py"
   "scripts/smoke-platform.py"
   "scripts/smoke-recovery.py"
@@ -166,4 +167,5 @@ PY
 python3 scripts/check-design-docs.py
 python3 scripts/test_check_design_docs.py
 python3 scripts/test_web_build.py
+python3 scripts/test_smoke_container.py
 echo "docs and repository contracts passed"
