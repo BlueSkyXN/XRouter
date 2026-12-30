@@ -1,4 +1,36 @@
-# 代码瘦身与性能测量 · 2026-09-05
+# Core 性能测量
+
+## 两阶段路由、请求预算和流式取消
+
+在仓库根目录分开执行基准和取消检查，避免其他测试、构建或压测干扰计时。命令把 Go 并行度固定为 4，全部使用本地合成输入。
+
+```bash
+go test -run '^$' -bench '^(BenchmarkCoreScale|BenchmarkRequestBudgetContention|BenchmarkTwoStagePlanScale|BenchmarkStreamRaceFanout)$' -benchmem -benchtime=200ms -cpu=4 -count=5 .
+go test -run '^TestStreamRaceCancelResources$' -v -cpu=4 -count=10 .
+```
+
+`BenchmarkCoreScale` 使用固定的 Chat 请求（`hello`）、路由种子 `bench` 和 `two_stage_v1`。10、100、1000 个逻辑 Model 分别部署到 1 或 4 个同优先级、等权账号，每组有 10 至 4000 个 Target。按模型和账号顺序生成候选，关闭 Judge 和多模型升级。各行独立计时。
+
+| 项目 | 每次操作覆盖的步骤 |
+|---|---|
+| `Compile` | 从已生成的内存 JSON 调用 `ManifestCompiler.Compile`，包括严格解码、校验、资源解析、摘要与快照生成。排除输入构造和文件读取。 |
+| `Analyze` | 仅对固定消息调用 `analyzeTwoStage`。特征提取不遍历候选目录。 |
+| `Plan` | 复用已分析的特征，调用 `planTwoStageAnalyzed` 和 `CompileResolvedPlan`，包括观测快照、筛选、评分、排序与执行计划生成。 |
+| `SelectDeployment` | 在预建计划的首个模型节点调用 `selectAutoDeployment`。包含全目录运行观测刷新和节点内的部署选择，截止到申请租约之前。 |
+
+`BenchmarkTwoStagePlanScale` 保留双账号、两级优先级的在线 `resolve` 测量，包含特征分析和排序，止于路由决策。`TestStaticPlanScalePerformance` 单独检查完整的 `StaticPlan`，包括重建运行目录和生成解释。两者与表中各阶段的计时范围有重叠。
+
+并发样本使用 2、4、8 路扇出。
+
+- `BenchmarkRequestBudgetContention` 每次创建一份请求账本，并发尝试获取租约。分别将累计调用或并发上限设为扇出的一半，等所有申请返回再释放。计时包含 goroutine 启动、同步、准入、拒绝、释放和结账，按每批请求报告。
+- `BenchmarkStreamRaceFanout` 从 Chat 流式入口到选胜和回收，所有内存上游同时就绪，包含同步开销，无网络等待。
+- `TestStreamRaceCancelResources` 等全部尝试进入内存上游后取消请求。记录取消到 handler 返回的时间，再核对所有尝试退出、带该请求标签的 goroutine 消失、租约和请求账本归零。仅对回收结果做断言，超时用于发现阻塞。
+
+对比时记录 Git 提交、根模块源文件摘要、Go 版本、操作系统、CPU 和并行度。按样本分别报告多轮中位数。`B/op` 和 `allocs/op` 表示每次操作的累计堆分配。取消检查另记进程级 `HeapAlloc`，分别在开始前 GC 后、全部尝试到齐时和回收后 GC 后采样。三个快照只反映采样时刻的堆占用，不能据此推断峰值或常驻内存。
+
+---
+
+## 历史记录 · 代码瘦身与性能测量 · 2026-09-05
 
 本轮以 `0445e8134bf338d23e555a29ca05e049abb44ab1` 为基线，在**复制的新目录**工作。生产代码提交为 `890c60e`。本轮不增加路由策略，不改评分权重，不删既有测试，不更换依赖；完整目标仍见 [算法手册](design/README.md)。
 
