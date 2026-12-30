@@ -144,17 +144,14 @@ func (s *Server) executeAutoNode(ctx context.Context, plan *TypedPlan, n *PlanNo
 		last = res
 		tried[targetName] = true
 		// 真实 retryable 失败后优先跨 failure domain 重选，但不越出获准范围。
-		failedDomain = s.targetFailureDomain(targetName)
+		failedDomain = deploymentDomain(target)
 	}
 	return exhausted()
 }
 
-// targetFailureDomain 返回已编译的 failure domain；未配置时按账号区分，不折叠。
-func (s *Server) targetFailureDomain(targetName string) string {
-	if t, ok := s.targetByName(targetName); ok {
-		return firstNonEmpty(t.FailureDomain, "account:"+t.AccountID)
-	}
-	return targetName
+// 临时透传目标可能没有编译后的故障域，沿用按账号区分的规则。
+func deploymentDomain(t ResolvedTarget) string {
+	return firstNonEmpty(t.FailureDomain, "account:"+t.AccountID)
 }
 
 // selectAutoDeployment 刷新观测后在节点范围内选部署，并按实际目标协议决定
@@ -198,24 +195,12 @@ func (s *Server) pickAutoTarget(plan *TypedPlan, n *PlanNode, kind APIKind, body
 	if len(scope) == 0 {
 		return ""
 	}
-	if avoidDomain != "" {
-		cross := make([]string, 0, len(scope))
-		for _, id := range scope {
-			if s.targetFailureDomain(id) != avoidDomain {
-				cross = append(cross, id)
-			}
-		}
-		// 同层内优先跨域；全部同域时退回完整获准范围。
-		if len(cross) > 0 {
-			scope = cross
-		}
-	}
 	observation := s.autoNodeObservation(plan, body, kind, incoming)
 	seed := ""
 	if plan.routing != nil {
 		seed = plan.routing.Seed + ":exec:" + n.ModelID
 	}
-	if pick := chooseDeployment(s.cfg, scope, s.resolveScopedTargets(scope), observation, plan.routing.Profile, seed); pick != "" {
+	if pick := chooseDeployment(s.cfg, scope, s.resolveScopedTargets(scope), observation, plan.routing.Profile, seed, avoidDomain); pick != "" {
 		return pick
 	}
 	return scope[0]
@@ -276,7 +261,7 @@ attempts:
 				break attempts
 			}
 			tried[targetName] = true
-			failedDomain = s.targetFailureDomain(targetName)
+			failedDomain = deploymentDomain(target)
 		}
 	}
 	s.writeStreamFailure(w, r, decision, last)

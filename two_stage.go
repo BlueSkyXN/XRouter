@@ -550,7 +550,7 @@ func scoreModelChoice(c Config, model CompiledModel, targets []string, resolved 
 				Components: map[string]float64{"quality": p.Weights.Quality * quality, "capability": p.Weights.Capability * headroom, "task_match": p.TaskMatchWeight * taskMatch, "model_uncertainty": -p.ModelUncertaintyWeight * uncertainty, "reliability": p.Weights.Reliability * reliability, "cost": p.Weights.Cost * costFit, "latency": p.Weights.Latency * latencyFit, "cache": p.Weights.Cache * cache, "sticky": p.Weights.Sticky * sticky, "load": -p.LoadWeight * math.Min(load, 1), "deployment_uncertainty": -p.DeploymentUncertaintyWeight * deploymentUncertainty, "keyword": rule, "judge": judgeAdjustment}}
 		}
 	}
-	choice.PlannedTarget = chooseDeployment(c, targets, resolved, r.Observation, p, r.Seed+":"+model.ID)
+	choice.PlannedTarget = chooseDeployment(c, targets, resolved, r.Observation, p, r.Seed+":"+model.ID, "")
 	return choice
 }
 
@@ -626,7 +626,7 @@ func highestPriorityTargets(c Config, targets []string, resolved map[string]Reso
 	return out
 }
 
-func chooseDeployment(c Config, targets []string, resolved map[string]ResolvedTarget, observation RoutingObservation, p RoutingProfile, seed string) string {
+func chooseDeployment(c Config, targets []string, resolved map[string]ResolvedTarget, observation RoutingObservation, p RoutingProfile, seed, avoidDomain string) string {
 	available := []string{}
 	for _, id := range targets {
 		t, ok := resolved[id]
@@ -642,6 +642,18 @@ func chooseDeployment(c Config, targets []string, resolved map[string]ResolvedTa
 	available = highestPriorityTargets(c, available, resolved)
 	if len(available) == 0 {
 		return ""
+	}
+	// 只在最高可用层内优先跨域。若这一层全在同一故障域，保留该层的所有部署。
+	if avoidDomain != "" {
+		cross := make([]string, 0, len(available))
+		for _, id := range available {
+			if deploymentDomain(resolved[id]) != avoidDomain {
+				cross = append(cross, id)
+			}
+		}
+		if len(cross) > 0 {
+			available = cross
+		}
 	}
 	stickyLoad := 1.5
 	if t, ok := resolved[observation.Sticky]; ok {
