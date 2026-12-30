@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -34,10 +35,23 @@ func budgetRequest(t *testing.T, s *Server, kind APIKind, stream bool) *http.Req
 	return signedManagedRequest(t, s, path, body, nil)
 }
 
-func checkServiceDeadline(t *testing.T, r *http.Request, start time.Time, timeout time.Duration) {
+func checkServiceDeadline(t *testing.T, r *http.Request, start time.Time, timeout time.Duration, sink *BoundedRecordingSink) {
 	t.Helper()
-	if d, ok := r.Context().Deadline(); !ok || d.Before(start.Add(timeout)) || d.After(time.Now().Add(timeout)) {
-		t.Errorf("missing or unexpected service deadline: %v", d)
+	// 服务时限在进入处理器之后、请求 started 事件创建之前建立。
+	// 事件投递、路由和落盘的耗时不能计入允许的时限偏差。
+	events := sink.Events()
+	if len(events) == 0 {
+		t.Error("missing request start before transport")
+		return
+	}
+	started, ok := events[0].(*RequestEvent)
+	if !ok || started.Phase != "started" {
+		t.Error("expected request start before transport")
+		return
+	}
+	earliest, latest := start.Add(timeout), started.Timestamp.Add(timeout)
+	if d, ok := r.Context().Deadline(); !ok || d.Before(earliest) || d.After(latest) {
+		t.Errorf("missing or unexpected service deadline: %v, want [%v, %v] for budget %v", d, earliest, latest, timeout)
 	}
 }
 
@@ -45,12 +59,20 @@ func checkServiceDeadline(t *testing.T, r *http.Request, start time.Time, timeou
 // 在传输边界等待真实的服务时限，确认超时不会转成一次新的上游请求。
 func TestServiceDeadlineBeforeUpstream(t *testing.T) {
 	route := RouteConfig{Type: "auto", Algorithm: twoStageVersion, Candidates: []string{"one", "two"}, MultiModel: "never"}
-	const timeout = 120 * time.Millisecond
+	// 此例需要实际进入传输层，再等待服务时限到期。给准入和起始记录留出调度余量。
+	const timeout = 1250 * time.Millisecond
 	s, calls := managedStreamFixture(t, route, map[string]APIKind{"one": APIChat, "two": APIChat}, ServiceSpec{MaxCalls: 2, DeadlineMS: int(timeout.Milliseconds())}, nil)
+	sink := NewBoundedRecordingSink(20)
+	s.SetEventSink(sink)
+	request := budgetRequest(t, s, APIChat, true)
+	w := httptest.NewRecorder()
+	handler := s.routes()
+	var roundTrips atomic.Int32
 	start := time.Now()
 	s.streamClient.Transport = cleanupTransport(func(r *http.Request) (*http.Response, error) {
+		roundTrips.Add(1)
 		defer r.Body.Close()
-		checkServiceDeadline(t, r, start, timeout)
+		checkServiceDeadline(t, r, start, timeout, sink)
 		select {
 		case <-r.Context().Done():
 			if r.Context().Err() != context.DeadlineExceeded {
@@ -62,12 +84,12 @@ func TestServiceDeadlineBeforeUpstream(t *testing.T) {
 			return nil, context.Canceled
 		}
 	})
-	w := runBudgetRequest(t, s, APIChat, true)
+	handler.ServeHTTP(w, request)
 	page, err := s.journal.Read(0, 10)
-	if w.Code != 504 || !strings.Contains(w.Body.String(), "request_deadline_exceeded") || calls.Load() != 0 ||
+	if w.Code != 504 || !strings.Contains(w.Body.String(), "request_deadline_exceeded") || roundTrips.Load() != 1 || calls.Load() != 0 ||
 		err != nil || len(page.Records) != 2 || page.Records[0].Phase != "started" || page.Records[1].Phase != "failed" ||
 		page.Records[0].AttemptID != page.Records[1].AttemptID || page.Records[1].Status != 0 || page.Records[1].UsageState != "unknown" {
-		t.Fatalf("HTTP %d calls=%d records=%+v err=%v", w.Code, calls.Load(), page.Records, err)
+		t.Fatalf("HTTP %d roundTrips=%d calls=%d records=%+v err=%v", w.Code, roundTrips.Load(), calls.Load(), page.Records, err)
 	}
 }
 
@@ -144,9 +166,11 @@ func TestServiceDeadlineBeforeAndAfterCommit(t *testing.T) {
 						client = s.streamClient
 					}
 					base := client.Transport
+					var roundTrips atomic.Int32
 					start := time.Now()
 					client.Transport = cleanupTransport(func(req *http.Request) (*http.Response, error) {
-						checkServiceDeadline(t, req, start, time.Duration(budget.DeadlineMS)*time.Millisecond)
+						roundTrips.Add(1)
+						checkServiceDeadline(t, req, start, time.Duration(budget.DeadlineMS)*time.Millisecond, sink)
 						return base.RoundTrip(req)
 					})
 					s.routes().ServeHTTP(w, request)
@@ -171,8 +195,9 @@ func TestServiceDeadlineBeforeAndAfterCommit(t *testing.T) {
 						t.Errorf("request status mismatch: %+v", final)
 					}
 					page, err := s.journal.Read(0, 10)
-					if err != nil || calls.Load() != 1 || len(page.Records) != 2 || page.Records[1].Phase != "failed" {
-						t.Errorf("calls=%d records=%+v err=%v", calls.Load(), page.Records, err)
+					if err != nil || roundTrips.Load() != 1 || calls.Load() != 1 || len(page.Records) != 2 ||
+						page.Records[0].Phase != "started" || page.Records[1].Phase != "failed" || page.Records[0].AttemptID != page.Records[1].AttemptID {
+						t.Errorf("roundTrips=%d calls=%d records=%+v err=%v", roundTrips.Load(), calls.Load(), page.Records, err)
 					}
 				})
 			}
